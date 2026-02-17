@@ -1,0 +1,6 @@
+[submodule "nanogui"]
+	path = nanogui
+	url = git@github.com:DaleGia/nanogui.git
+[submodule "openeb"]
+	path = openeb
+	url = git@github.com:DaleGia/openeb.git
