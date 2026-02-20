@@ -13,7 +13,9 @@ set(CMAKE_BUILD_TYPE Debug)
 # Add source files for executable 1
 set(EBCSyncCapture_SOURCES
     EBCSyncCapture.cpp
-    GUIControl.cpp)
+    GUIControl.cpp
+    PPSSync.cpp
+    GNSS.cpp)
 add_executable(EBCSyncCapture ${EBCSyncCapture_SOURCES})
 
 find_package(Threads REQUIRED)
@@ -64,4 +66,13 @@ ENDIF(GPSD_FOUND)
 include_directories( ${GPSD_INCLUDE_DIRS} )
 target_link_libraries(EBCSyncCapture ${GPSD_LIBS} )
 ##################################################################
+##############    OpenEB stuff
+find_package(MetavisionSDK COMPONENTS core stream ui REQUIRED)
+target_link_libraries(EBCSyncCapture MetavisionSDK::core MetavisionSDK::stream MetavisionSDK::ui)
 
+
+############## OpenCV STUFF ########################################
+find_package(OpenCV REQUIRED )
+include_directories( ${OpenCV_INCLUDE_DIRS} )
+target_link_libraries(EBCSyncCapture ${OpenCV_LIBS} )
+####################################################

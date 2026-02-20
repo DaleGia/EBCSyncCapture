@@ -38,14 +38,14 @@ public:
 
         new nanogui::Label(this, "GNSS Time (UTC):", "sans-bold");
         this->TimeUTCBox = new nanogui::TextBox(this, "");
-        new nanogui::Label(this, "Camera PPS (UTC)", "sans-bold");
-        this->CameraSystemUTCPPS = new nanogui::TextBox(this, "");
-        new nanogui::Label(this, "Camera PPS (Local)", "sans-bold");
-        this->CameraSystemLocalPPS = new nanogui::TextBox(this, "");
-        new nanogui::Label(this, "Camera PPS Jitter (us)", "sans-bold");
-        this->CameraPPSJitter = new nanogui::TextBox(this, "");
+        new nanogui::Label(this, "PPS (UTC)", "sans-bold");
+        this->SystemUTCPPS = new nanogui::TextBox(this, "");
+        new nanogui::Label(this, "PPS (Local)", "sans-bold");
+        this->SystemLocalPPS = new nanogui::TextBox(this, "");
+        new nanogui::Label(this, "PPS Jitter (us)", "sans-bold");
+        this->PPSJitter = new nanogui::TextBox(this, "");
         new nanogui::Label(this, "System PPS Jitter (us)", "sans-bold");
-        this->CameraSystemPPSJitter = new nanogui::TextBox(this, "");
+        this->SystemPPSJitter = new nanogui::TextBox(this, "");
         new nanogui::Label(this, "Location (WGS84):", "sans-bold");
         this->LocationBox = new nanogui::TextBox(this, "");
         new nanogui::Label(this, "Altitude MSL:", "sans-bold");
@@ -53,10 +53,10 @@ public:
     };
 
     nanogui::TextBox *TimeUTCBox = nullptr;
-    nanogui::TextBox *CameraSystemLocalPPS;
-    nanogui::TextBox *CameraSystemUTCPPS;
-    nanogui::TextBox *CameraPPSJitter;
-    nanogui::TextBox *CameraSystemPPSJitter;
+    nanogui::TextBox *SystemLocalPPS;
+    nanogui::TextBox *SystemUTCPPS;
+    nanogui::TextBox *PPSJitter;
+    nanogui::TextBox *SystemPPSJitter;
     nanogui::TextBox *LocationBox = nullptr;
     nanogui::TextBox *altitudeMSLBox = nullptr;
 

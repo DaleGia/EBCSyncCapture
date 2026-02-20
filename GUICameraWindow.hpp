@@ -52,15 +52,18 @@ public:
         
         new nanogui::Label(this, "Refactory Period [uS] (refr):", "sans-bold");
         this->refr = new nanogui::IntBox<int>(this, 0);
-        
+            this->refr->setEditable(true);
+
         new nanogui::Label(this, "Event Rate (hz):", "sans-bold");
         this->eventRate = new nanogui::IntBox<int>(this, 0);
         this->eventRate->setEditable(false);
 
         new nanogui::Label(this, "Tau (ms):", "sans-bold");
-        this->tau = new nanogui::Slider(this);
-        this->tau->setRange(std::pair<int, int>(1, 100000));
-        this->tau->setValue(1);
+        this->tau = new nanogui::IntBox<int>(this, 100000);
+        this->tau->setMinValue(1000);
+        this->tau->setMaxValue(1000000000);
+        this->tau->setEditable(true);
+
     };
 
     nanogui::IntBox<int> *diffOn = nullptr;
@@ -69,7 +72,7 @@ public:
     nanogui::IntBox<int> *bandwidth = nullptr;
     nanogui::IntBox<int> *hpf = nullptr;
     nanogui::IntBox<int> *eventRate = nullptr;
-    nanogui::Slider *tau = nullptr;
+    nanogui::IntBox<int> *tau = nullptr;
 
 private:
 };

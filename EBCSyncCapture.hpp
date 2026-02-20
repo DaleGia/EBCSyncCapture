@@ -14,15 +14,18 @@
 #include <iostream>
 #include <atomic>
 #include <mutex>
+#include "GNSS.hpp"
 #include "GUIControl.hpp"
+#include <metavision/sdk/stream/camera.h>
 
 /*****************************************************************************/
 /*MACROS                                                             */
 /*****************************************************************************/
 
 /*****************************************************************************/
-/* CLASS DECLARATION                                                                      */
+/* CLASS DECLARATION                                                         */
 /*****************************************************************************/
+
 class EBCSyncCapture
 {
 public:
@@ -36,6 +39,7 @@ public:
     void run();
 
 private:
+    // Metavision::Camera cam; // create the camera
     GUIControl controlScreen;
     std::string cameraName;
 
@@ -47,14 +51,14 @@ private:
     uint64_t savedPacketsCount = 0;
     std::string currentRootSavePath;
     std::string currentSavePath;
+    std::string currentSaveName;
 
 
-    int64_t lastGNSSTime = 0;
-    double lastLatitude = 0;
-    double lastLongitude = 0;
-    double lastAltitudeMSL = 0;
-    std::mutex gnssMutex;
+    GNSS gnss;
+    Metavision::Camera camera; 
 
+    uint32_t accumulationTimeUs = 100000;
+    uint32_t fps = 10;
     void stop(void);
 
     void updateGUI(void);
@@ -126,14 +130,15 @@ private:
      * @return true
      * @return false
      */
-    bool createNewSaveDirectory(std::string directoryName);
+    bool createRecordingDirectory(void);
 
 
     /**
      * @brief
      *
      * @param now
-     * @return uint64_t
+     * @return uint64_t    // open the first available camera
+
      */
     static uint64_t systemClockToUTC(std::chrono::system_clock::time_point now);
 
