@@ -78,6 +78,7 @@ void GNSS::GNSS_loop(void *arg)
         }
         else
         {
+            std::cout << "Time not set" << std::endl;
             allgood = false;
         }
 

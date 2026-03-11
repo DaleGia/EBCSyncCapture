@@ -44,8 +44,6 @@ public:
         this->SystemLocalPPS = new nanogui::TextBox(this, "");
         new nanogui::Label(this, "PPS Jitter (us)", "sans-bold");
         this->PPSJitter = new nanogui::TextBox(this, "");
-        new nanogui::Label(this, "System PPS Jitter (us)", "sans-bold");
-        this->SystemPPSJitter = new nanogui::TextBox(this, "");
         new nanogui::Label(this, "Location (WGS84):", "sans-bold");
         this->LocationBox = new nanogui::TextBox(this, "");
         new nanogui::Label(this, "Altitude MSL:", "sans-bold");
@@ -56,7 +54,6 @@ public:
     nanogui::TextBox *SystemLocalPPS;
     nanogui::TextBox *SystemUTCPPS;
     nanogui::TextBox *PPSJitter;
-    nanogui::TextBox *SystemPPSJitter;
     nanogui::TextBox *LocationBox = nullptr;
     nanogui::TextBox *altitudeMSLBox = nullptr;
 

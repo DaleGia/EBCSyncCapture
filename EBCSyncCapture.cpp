@@ -60,10 +60,10 @@ void EBCSyncCapture::run()
             // Convert to a time_t object
             double timeTotal = timeSeconds + timeNanoseconds;
             time_t gnss_unix_timestamp = timeTotal;
-            tm *tm_obj = gmtime(&gnss_unix_timestamp);
+            tm *tm_obj_ = gmtime(&gnss_unix_timestamp);
             // Format the time using stringstream
             std::stringstream ss;
-            ss << std::put_time(tm_obj, "%Y-%m-%d %H:%M:%S");
+            ss << std::put_time(tm_obj_, "%Y-%m-%d %H:%M:%S");
 
             this->controlScreen.gnssWindow->TimeUTCBox->setValue(ss.str());
             this->controlScreen.gnssWindow->LocationBox->setValue(location);
@@ -140,28 +140,56 @@ void EBCSyncCapture::run()
         gnss timestamp and jitter from ppssync. We have to hope that usually there are only two events each time this is
         called.*/
     
-        Metavision::EventExtTrigger *lastRisingEdge = nullptr;
-        for (const Metavision::EventExtTrigger *ev = end; ev != begin; --ev) 
+        const double MICRO_PER_SEC = 1000000.0;
+
+        if (begin != end)
         {
-            if(ev->p == 1)
+            for (const Metavision::EventExtTrigger *ev = begin; ev < end; ++ev)
             {
-                ppsSync.set(ev->t);
-                break;
+                if (ev->p == 1)
+                {
+                    ppsSync.set(ev->t);
+
+                    int64_t gnssTimestamp, ppsTimestamp, ppsJitter;
+                    ppsSync.get(gnssTimestamp, ppsTimestamp, ppsJitter);
+
+                    // Calculate drift and round to nearest whole second
+                    double drift = (static_cast<double>(ev->t) - ppsTimestamp) / MICRO_PER_SEC;
+                    int64_t timeTotal = gnssTimestamp + static_cast<int64_t>(std::round(drift));
+
+                    char buffer[64];
+                    tm tm_utc, tm_local;
+                    time_t t_total = static_cast<time_t>(timeTotal);
+
+                    // Format UTC string
+                    gmtime_r(&t_total, &tm_utc);
+                    strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M:%S", &tm_utc);
+                    this->controlScreen.gnssWindow->SystemUTCPPS->setValue(buffer);
+
+                    // Format Local string
+                    localtime_r(&t_total, &tm_local);
+                    strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M:%S", &tm_local);
+                    this->controlScreen.gnssWindow->SystemLocalPPS->setValue(buffer);
+                    
+                    this->controlScreen.gnssWindow->PPSJitter->setValue(std::to_string(ppsJitter));
+
+                    if (!this->currentSavePath.empty())
+                    {
+                        std::string path = this->currentSavePath + "/trigger.csv";
+                        std::ofstream ofs(path, std::ios::app);
+                        if (ofs)
+                        {
+                            ofs << ppsTimestamp << "," << gnssTimestamp << "," << ppsJitter << "\n";
+                        }
+                        else
+                        {
+                            std::cerr << "Failed to open trigger file: " << path << std::endl;
+                        }
+                    }
+                    break;
+                }
             }
         }
-
-        int64_t gnssTimestamp, ppsTimestamp, ppsJitter;
-        ppsSync.get(gnssTimestamp, ppsTimestamp, ppsJitter);
-        ofs.open(this->currentSavePath + "/trigger.csv", std::ofstream::out | std::ofstream::app);
-
-        if(false == ofs.is_open())
-        {
-            std::cerr << "Failed to open trigger file" << std::endl;
-            return;
-        }
-
-        ofs << ppsTimestamp << "," << gnssTimestamp << "," << ppsJitter << std::endl;
-        ofs.close();
     });
 
 

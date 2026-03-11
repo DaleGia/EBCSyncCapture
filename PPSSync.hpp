@@ -22,9 +22,9 @@ public:
 private:
     GNSS gnss;
     /* Some variables used to GNSS synchonisation */
-    int64_t GNSSTimestampAtLastPPS = 0;
-    int64_t PPSTimestampAtLastPPS = 0;
-    int64_t previousSystemTimestamp = 0;
+    time_t GNSSTimestamp = 0;
+    int64_t ppsTimestampLatchedToGNSS = 0;
+    int64_t ppsTimestampInWaiting = 0;
     int64_t previousPPSTimestamp = 0;
 
     int64_t PPSJitterAtLastPPSInMicroseconds = 0;

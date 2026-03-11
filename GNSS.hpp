@@ -57,8 +57,8 @@ private:
     double latitude = 0.0;
     double longitude = 0.0;
     double altitudeMSL = 0.0;
-    double timeSeconds = 0.0;
-    double timeNanoSeconds = 0.0;
+    time_t timeSeconds = 0.0;
+    time_t timeNanoSeconds = 0.0;
     double timeUncertantitySeconds = 0.0;
 
     std::string mode;
@@ -67,8 +67,8 @@ private:
         double,
         double,
         double,
-        double,
-        double,
+        time_t,
+        time_t,
         void *)>
         callback = nullptr;
 };
