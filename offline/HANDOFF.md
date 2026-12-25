@@ -1,0 +1,51 @@
+# Offline test bench and hardware handoff
+
+This directory builds independently of the camera application at c80c96b. It never opens a camera or changes hardware biases. Use Python 3.10+ with development headers, a C++17 compiler and Make. Run inside offline in a fresh Python environment.
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r requirements.txt
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j2
+ctest --test-dir build --output-on-failure
+export PYTHONPATH="$PWD/build"
+python replay.py night.h5 --save-profile night.json
+python replay.py day.h5 --profile day
+python replay.py meteor.h5 --profile meteor
+python diagnostics.py
+python benchmark.py
+```
+
+Use fresh output names. Edit a saved profile and pass its path to --profile. Times are integer microseconds. Polarity -1 means either, 0 OFF and 1 ON. A replay uses one immutable profile. Radius is inclusive and Euclidean. Support counts distinct previous neighbouring pixels within lookback, excluding self. Components join supported pixels inside one bin, independent of the original event stream. The lunar baseline uses one bin size at a time. The single-target meteor baseline follows the strongest cluster and requires three consecutive positions. Neither is calibrated for field data.
+
+## Recording contract
+
+Pass --input events.npy for decoded data. Use C contiguous int64 rows [t_us,x,y,p], sorted stably within one stream segment. The CLI assumes 1280 by 720 and camera origin zero. Call replay.replay with geometry and origin overrides when necessary. A reset requires a fresh segment. NumPy inputs are memory mapped. To convert a decoded structured array e use:
+
+```python
+import numpy as np
+np.save('events.npy',np.column_stack([e[k] for k in ('t','x','y','p')]).astype('int64'))
+```
+
+Default output selects complete half-open bins. Pre/post times round up. The ring holds original views and raises BufferError on excess retained events. Repeated triggers extend coverage. --continuous writes every row and keeps detection active. Inspect detections/requested_bins and edge_truncated for windows extending past the observed data. Source extent uses the last observed timestamp as a conservative bound. An incomplete write is rejected by the reader. The offline writer accumulates block indexes until close, so the ring limit is not a whole-process memory limit.
+
+```python
+from archive import read
+for block in read('night.h5'):
+    print(block['segment'],block['source'],block['events'].shape,block['gnss_ns'][:3])
+```
+
+EBC-offline-1 is a custom schema. events/data has three little-endian uint16 columns for x, y with polarity in bit 15, and dt_us. Each block spans less than 10 ms. events/blocks retains segment, file offset, original index, count and camera base. Segment mapping supplies session time. Original timestamps and identical events are preserved. Host estimates are None without a receipt. GNSS -1 means unavailable. Synthetic runs never claim UTC.
+
+For clock tests use Archive.segment(id, camera_origin_us, session_start_us, pulses(camera_us, matched_utc_ns)) and Archive.append(rows, source_index, receipt=(monotonic_ns, receipt_utc_ns)). Source indices are segment-local. Only pass externally validated UTC associations. The reader interpolates within adjacent anchors separated by 1 s UTC and 1 s ±1 ms camera time. This tolerance is a sanity check, not an accuracy guarantee. Host time is referenced to the last event in the submitted batch and includes transport latency.
+
+## Hardware handoff by issue
+
+- #2–#5, #9. Wire one SDK callback into owned immutable Block instances. Ensure no references survive buffer reuse. Use a queue per worker. Compare live CD and PPS with decoded RAW, checking shifting, wraps, segment starts and host jumps. Establish GNSS epoch association independently. Add reconnect, holdover, session management and native recording. Do not replace the current recorder with this prototype.
+- #6, #7, #14. Compare continuous and triggered data by source index. Port the offline ring and writer to the production worker, bound total retained bytes including pinned blocks and indexes, and measure sustained disk speed. No cropping and no filtered science stream.
+- #8, #11, #13, #15. Monitor.sample returns policy suggestions only. Wire queue telemetry, gap logs and warnings to the UI. PID uses a normalised index and synthetic rate law. Calibrate both hardware bias directions, limits, latency and readback before enabling writes. Use separate controllers if needed. diagnostics.py exports a simulated trace and static plots. Live plotting, auto-tune lock and device control remain separate.
+- #10, #12, #16, #17. Compare real recordings with replay, including LIFEBC_7.raw. Measure false alarms and recovery over bin boundaries. Add multi-window and multi-track handling before scientific use. Implement profile management in the GUI.
+- #18. Benchmark target hardware under load and compare optical timing with independent reference pulses. No hardware validation is implied by synthetic tests.
+
+The native filter benchmark reports median throughput across three trials, excluding allocation. Full pipeline timing includes Python clustering and continuous HDF5 close. Random uniform data is a repeatable workload, not a model of the lunar background.
