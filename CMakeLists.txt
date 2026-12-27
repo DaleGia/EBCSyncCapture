@@ -19,6 +19,11 @@ add_library(ebc_acquisition INTERFACE)
 target_compile_features(ebc_acquisition INTERFACE cxx_std_17)
 target_include_directories(ebc_acquisition INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 
+add_library(ebc_json INTERFACE)
+target_compile_features(ebc_json INTERFACE cxx_std_17)
+target_include_directories(ebc_json INTERFACE
+    "${CMAKE_CURRENT_SOURCE_DIR}/openeb/utils/cpp/3rdparty/json")
+
 find_package(Threads REQUIRED)
 
 if(BUILD_TESTING)
@@ -61,6 +66,11 @@ if(BUILD_TESTING)
     target_link_libraries(ebc_spatiotemporal_detector_test PRIVATE ebc_acquisition)
     target_compile_options(ebc_spatiotemporal_detector_test PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME spatiotemporal_detector COMMAND ebc_spatiotemporal_detector_test)
+
+    add_executable(ebc_detection_profile_test tests/detection_profile_test.cpp)
+    target_link_libraries(ebc_detection_profile_test PRIVATE ebc_acquisition ebc_json)
+    target_compile_options(ebc_detection_profile_test PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME detection_profiles COMMAND ebc_detection_profile_test)
 
     add_executable(ebc_pps_sync_test tests/pps_sync_test.cpp PPSSync.cpp)
     target_compile_features(ebc_pps_sync_test PRIVATE cxx_std_17)
