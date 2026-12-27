@@ -55,6 +55,10 @@ cmake -S . -B build/camera -DCMAKE_BUILD_TYPE=Release \
 cmake --build build/camera -j2
 ./build/camera/ebc_camera_info
 ./build/camera/ebc_camera_info --cycles 100 --stream-ms 250
+
+recording_test_dir=$(mktemp -d)
+./build/camera/ebc_camera_recording_test "$recording_test_dir" \
+  --cycles 10 --record-ms 250 --gap-ms 50
 ```
 
 The OpenEB build uses a small compatibility header for GCC 15/Boost 1.90 and
@@ -68,6 +72,14 @@ checks do not pull in GUI/OpenCV runtime dependencies. It is read-only unless
 writes a bias or changes trigger enable state.
 It reports the serial, firmware, encoding, geometry, available bias ranges and
 trigger channels. Cycle output exposes whether decoded camera timestamps reset.
+
+`ebc_camera_recording_test` is intentionally separate because it writes RAW
+data. It keeps one live stream active while repeatedly starting and stopping
+the writer, refuses to overwrite any existing cycle file, then reopens every
+file with RAW timestamp shifting disabled. The test fails unless replay
+recovers the exact live CD event count and first/last camera timestamps for
+each recording. Use a temporary directory with adequate free space; a bright
+or moving scene can produce substantially more data than the audit run.
 
 The IDS udev rule and membership in `ueye-evs-users` are still system-level
 requirements. Review the vendor rule before installing it. A logout/login or

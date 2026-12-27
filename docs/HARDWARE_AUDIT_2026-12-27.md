@@ -27,7 +27,8 @@ The downloaded IDS uEye EVS 4.6.2.2 plugin links against
 `libmetavision_hal.so.4` and `libmetavision_sdk_base.so.4`. OpenEB 5.x is ABI
 incompatible, so the source dependency is pinned to OpenEB 4.6.2. The plugin
 contains support for IMX636 and IMX646 and advertises EVT2, EVT2.1 and EVT3 in
-its binary; the format actually selected by this camera remains to be measured.
+its binary. The live HAL query confirms that this camera currently selects
+EVT3 and offers EVT3 and EVT2.1.
 
 The vendor udev rule is installed. The USB node is `0660
 root:ueye-evs-users`, and the acquisition user is a member of that group. The
@@ -69,6 +70,26 @@ reconnected. This experiment does not distinguish sensor-clock reset from HAL
 decoder reinitialisation below the first decoded event; either way, the exposed
 timestamp domain resets on device reopen.
 
+### RAW recording restart experiment
+
+Ten 250 ms RAW recordings were started and stopped while one HAL stream stayed
+active, with a nominal 50 ms unrecorded gap between files. Each live recording
+window continued the same camera epoch: the first timestamps advanced from
+48,000 to 2,768,000 microseconds, and no boundary reset occurred. The ten files
+contained 4,982,317 CD events in total. Each file was reopened and reproduced
+its live decoded event count, first timestamp and last timestamp exactly when
+`RawFileConfig::do_time_shifting_` was explicitly set to `false`.
+
+The default OpenEB 4.6 HAL RAW configuration sets
+`do_time_shifting_ = true`. In a separate ten-file run, default replay shifted
+every file independently to its first EVT timer-high origin. For example, a
+live first timestamp of 48,000 microseconds decoded as 7,040 microseconds, and
+the second file's live 352,000 microseconds decoded as 7,936 microseconds.
+This is decoder timestamp shifting, not a physical camera-clock reset. All
+scientific replay paths must request timestamp preservation explicitly and
+must retain recording/session anchors; independently shifted RAW files cannot
+be concatenated as though their decoded timestamps shared an epoch.
+
 ## GNSS and PPS
 
 - Serial adapter: QinHeng CH340 (`1a86:7523`) at `/dev/ttyUSB0`
@@ -97,6 +118,8 @@ a kernel PPS source.
 - Ten same-device 500 ms and 100 same-device 100 ms stream start/stop cycles
   completed without an error.
 - Three device close/reopen cycles completed and reproduced timestamp reset.
+- Ten continuous-stream RAW writer start/stop cycles completed; preserve-time
+  replay recovered every event and both timestamp endpoints exactly.
 - Camera-enabled build: 13/13 automated tests passed.
 - Fresh Release offline build: 17/17 automated tests passed, including native
   pipeline validation and scientific HDF5 round-trip tests.
