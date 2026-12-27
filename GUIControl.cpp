@@ -29,7 +29,7 @@ GUIControl::GUIControl()
     nanogui::init();
 
     controlScreen =
-        new nanogui::Screen(
+        new EBCControlScreen(
             Eigen::Vector2i(
                 600,
                 925),
@@ -55,8 +55,19 @@ GUIControl::GUIControl()
     controlScreen->performLayout();
 }
 
+GUIControl::~GUIControl()
+{
+    delete controlScreen;
+    controlScreen = nullptr;
+    nanogui::shutdown();
+}
+
 void GUIControl::start()
 {
     nanogui::mainloop();
-    nanogui::shutdown();
+}
+
+void GUIControl::setRefreshCallback(std::function<void()> callback)
+{
+    controlScreen->setRefreshCallback(std::move(callback));
 }

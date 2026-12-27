@@ -13,6 +13,8 @@ Start with [the build guide](docs/BUILDING.md) and
 [the PR 19 handoff](offline/HANDOFF.md). Hardware observations from the current
 development machine are recorded in
 [the hardware audit](docs/HARDWARE_AUDIT_2026-12-27.md).
+The timestamp domains, PPS association rules and current validation limits are
+documented in [the timing architecture](docs/TIMING.md).
 
 ## Hardware-independent build
 

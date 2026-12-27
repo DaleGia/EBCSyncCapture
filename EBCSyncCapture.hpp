@@ -15,6 +15,7 @@
 #include <atomic>
 #include <mutex>
 #include "GNSS.hpp"
+#include "PPSSync.hpp"
 #include "GUIControl.hpp"
 #include <metavision/sdk/driver/camera.h>
 
@@ -55,6 +56,7 @@ private:
 
 
     GNSS gnss;
+    PPSSync ppsSync;
     Metavision::Camera camera; 
 
     uint32_t accumulationTimeUs = 100000;
@@ -62,6 +64,7 @@ private:
     void stop(void);
 
     void updateGUI(void);
+    void updateTimingGUI(void);
 
     /**
      * @brief

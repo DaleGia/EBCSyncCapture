@@ -1,56 +1,56 @@
-
 #include "PPSSync.hpp"
-#include <iostream>
-PPSSync::PPSSync()
-{
-    this->gnss.start(
-        [this]
-        (
-            double latitude, 
-            double longitude, 
-            double altitude, 
-            time_t timeSeconds, 
-            time_t timeNanoseconds, 
-            void *arg) 
-        {
 
-            
-            double totalTime = timeSeconds + timeNanoseconds;
-            this->mutex.lock();
-            this->GNSSTimestamp = totalTime;
-            this->ppsTimestampLatchedToGNSS = ppsTimestampInWaiting;
-            this->mutex.unlock();
-        });
-};
-
-PPSSync::~PPSSync() {
-};
-
-
-void PPSSync::get(
-    int64_t &GNSSTimestampAtLastPPS,
-    int64_t &PPSTimestampAtLastPPS,
-    int64_t &PPSJitterAtLastPPS)
-{
-    this->mutex.lock();
-    GNSSTimestampAtLastPPS = this->GNSSTimestamp;
-    PPSTimestampAtLastPPS = this->ppsTimestampLatchedToGNSS;
-    PPSJitterAtLastPPS = this->PPSJitterAtLastPPSInMicroseconds;
-    this->mutex.unlock();
+PPSSync::PPSSync() {
+    startSegment(0);
 }
 
+void PPSSync::startSegment(std::uint64_t segment) {
+    std::lock_guard<std::mutex> guard(mutex_);
+    clock_.start_segment(segment);
+    associator_.start_segment(segment);
+    latest_ = {};
+}
 
-void PPSSync::set(int64_t ppsTimestamp)
-{
-    this->mutex.lock();
-    /* Store the old PPS timestamps for jitter calculation*/
-    this->previousPPSTimestamp = this->ppsTimestampLatchedToGNSS;
+PPSSnapshot PPSSync::observeRisingEdge(std::int64_t cameraTimestampUs,
+                                       std::int64_t receiptMonotonicNanoseconds) {
+    std::lock_guard<std::mutex> guard(mutex_);
+    const auto edge = clock_.observe_rising_edge(cameraTimestampUs);
+    if (edge.accepted) {
+        associator_.observe_rising_edge(cameraTimestampUs, receiptMonotonicNanoseconds);
+    }
+    latest_.edgeAccepted = edge.accepted;
+    latest_.duplicateEdge = edge.duplicate;
+    latest_.cameraTimestampUs = cameraTimestampUs;
+    latest_.intervalUs = edge.interval_us;
+    latest_.jitterUs = edge.jitter_us;
+    latest_.missedPulses = clock_.missed_edges();
+    latest_.time = clock_.estimate(cameraTimestampUs);
+    return latest_;
+}
 
-    /* Now update to the new PPS timestamp values*/
-    this->ppsTimestampInWaiting = ppsTimestamp;
+ebc::timing::AssociationStatus PPSSync::associateEpoch(const ebc::timing::PpsEpochMessage &message) {
+    std::lock_guard<std::mutex> guard(mutex_);
+    const auto association = associator_.associate(message);
+    if (association.anchor) {
+        if (!clock_.add_anchor(association.anchor->camera_us, association.anchor->utc_ns,
+                               association.anchor->uncertainty_ns)) {
+            return ebc::timing::AssociationStatus::ClockRejected;
+        }
+        if (latest_.cameraTimestampUs) {
+            latest_.time = clock_.estimate(*latest_.cameraTimestampUs);
+        }
+    }
+    return association.status;
+}
 
-    /* Now calculate the latest jitter */
-    this->PPSJitterAtLastPPSInMicroseconds =
-        (ppsTimestampInWaiting - this->previousPPSTimestamp - 1000000);
-    this->mutex.unlock();
+PPSSnapshot PPSSync::latest() const {
+    std::lock_guard<std::mutex> guard(mutex_);
+    return latest_;
+}
+
+PPSSnapshot PPSSync::snapshot(std::int64_t cameraTimestampUs) const {
+    std::lock_guard<std::mutex> guard(mutex_);
+    auto result = latest_;
+    result.time = clock_.estimate(cameraTimestampUs);
+    return result;
 }

@@ -245,7 +245,14 @@ private:
     std::uint64_t rejected_anchors_{0};
 };
 
-enum class AssociationStatus { Matched, NoCandidate, Ambiguous, DuplicateEpoch, InvalidMessage };
+enum class AssociationStatus {
+    Matched,
+    NoCandidate,
+    Ambiguous,
+    DuplicateEpoch,
+    InvalidMessage,
+    ClockRejected
+};
 
 struct PpsEpochMessage {
     std::int64_t utc_seconds{0};

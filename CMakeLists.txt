@@ -20,6 +20,8 @@ target_compile_features(ebc_acquisition INTERFACE cxx_std_17)
 target_include_directories(ebc_acquisition INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 
 if(BUILD_TESTING)
+    find_package(Threads REQUIRED)
+
     add_executable(ebc_timing_test tests/timing_test.cpp)
     target_link_libraries(ebc_timing_test PRIVATE ebc_timing)
     target_compile_options(ebc_timing_test PRIVATE -Wall -Wextra -Wpedantic)
@@ -29,6 +31,13 @@ if(BUILD_TESTING)
     target_link_libraries(ebc_lifecycle_test PRIVATE ebc_acquisition)
     target_compile_options(ebc_lifecycle_test PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME acquisition_lifecycle COMMAND ebc_lifecycle_test)
+
+    add_executable(ebc_pps_sync_test tests/pps_sync_test.cpp PPSSync.cpp)
+    target_compile_features(ebc_pps_sync_test PRIVATE cxx_std_17)
+    target_compile_options(ebc_pps_sync_test PRIVATE -Wall -Wextra -Wpedantic)
+    target_include_directories(ebc_pps_sync_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(ebc_pps_sync_test PRIVATE ebc_timing Threads::Threads)
+    add_test(NAME pps_sync_integration COMMAND ebc_pps_sync_test)
 endif()
 
 if(EBC_BUILD_OFFLINE)
@@ -51,7 +60,6 @@ if(EBC_BUILD_CAMERA_TOOLS)
 endif()
 
 if(EBC_BUILD_APP)
-    find_package(Threads REQUIRED)
     find_package(GPSD REQUIRED)
     find_package(OpenCV REQUIRED COMPONENTS core imgproc)
 
@@ -82,6 +90,8 @@ if(EBC_BUILD_APP)
         ${NANOGUI_EXTRA_INCS})
     target_compile_definitions(EBCSyncCapture PRIVATE ${NANOGUI_EXTRA_DEFS})
     target_link_libraries(EBCSyncCapture PRIVATE
+        ebc_timing
+        ebc_acquisition
         Threads::Threads
         GPSD::GPSD
         MetavisionSDK::core
@@ -91,6 +101,7 @@ if(EBC_BUILD_APP)
         ${NANOGUI_EXTRA_LIBS}
         opencv_core
         opencv_imgproc)
+
 endif()
 
 if(EBC_BUILD_APP)

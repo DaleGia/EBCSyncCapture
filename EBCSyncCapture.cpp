@@ -10,17 +10,18 @@
 /*****************************************************************************/
 #include <metavision/sdk/driver/camera.h>
 #include <metavision/sdk/core/algorithms/periodic_frame_generation_algorithm.h>
-#include <metavision/sdk/ui/utils/window.h>
 #include <metavision/sdk/ui/utils/mt_window.h>
-#include <metavision/sdk/ui/utils/event_loop.h>
 #include <metavision/hal/facilities/i_ll_biases.h>
 #include <metavision/hal/facilities/i_trigger_in.h>
 
-#include <unistd.h>
+#include <chrono>
+#include <ctime>
+#include <filesystem>
 #include <string>
 #include <cstdlib>
-#include <thread>
-#include <fstream>
+#include <iomanip>
+#include <sstream>
+#include <stdexcept>
 
 #include "EBCSyncCapture.hpp"
 #include "PPSSync.hpp"
@@ -39,54 +40,31 @@ EBCSyncCapture::~EBCSyncCapture()
 };
 void EBCSyncCapture::run()
 {
-    /* While the GNSS will potentially help keep the computer time in sync, this 
-    is really used as a monitoring tool too make sure the PPS is in sync with the system clock, 
-    and give the user a visual aid of this */
-    /* START GNSS STUFF */
-    this->gnss.start(
-        [this](
-            double latitude,
-            double longitude,
-            double altitude,
-            double timeSeconds,
-            double timeNanoseconds,
-            void *arg)
-        {
-            std::string location;
-            location = std::to_string(latitude);
-            location += " ";
-            location += std::to_string(longitude);
-
-            // Convert to a time_t object
-            double timeTotal = timeSeconds + timeNanoseconds;
-            time_t gnss_unix_timestamp = timeTotal;
-            tm *tm_obj_ = gmtime(&gnss_unix_timestamp);
-            // Format the time using stringstream
-            std::stringstream ss;
-            ss << std::put_time(tm_obj_, "%Y-%m-%d %H:%M:%S");
-
-            this->controlScreen.gnssWindow->TimeUTCBox->setValue(ss.str());
-            this->controlScreen.gnssWindow->LocationBox->setValue(location);
-            this->controlScreen.gnssWindow->altitudeMSLBox->setValue(std::to_string(altitude));
-
-        });
-
-
-    PPSSync ppsSync;
+    // GPSD updates only the thread-safe model. NanoGUI widgets are refreshed by
+    // EBCControlScreen on the UI thread. A generic GPSD TPV timestamp is not
+    // assumed to identify a PPS epoch.
+    this->gnss.start();
+    this->ppsSync.startSegment(0);
+    this->controlScreen.setRefreshCallback([this] { this->updateTimingGUI(); });
 
     /* CONNECT TO CAMERA */
     // open the first available camera
-    this->camera = Metavision::Camera::from_first_available();    
+    this->camera = Metavision::Camera::from_first_available();
+    auto *biases = this->camera.get_device().get_facility<Metavision::I_LL_Biases>();
+    if (biases == nullptr)
+    {
+        throw std::runtime_error("camera does not expose the low-level bias facility");
+    }
 
     /* Setup the way to generate the display of the frames */
     auto frame_gen = Metavision::PeriodicFrameGenerationAlgorithm(
-        camera.geometry().get_width(),
-        camera.geometry().get_height(), 
+        camera.geometry().width(),
+        camera.geometry().height(),
         this->accumulationTimeUs, 
         this->fps);
     // 
     camera.cd().add_callback(
-    [this, &ppsSync, &frame_gen]
+    [this, &frame_gen]
     (const Metavision::EventCD *begin, 
     const Metavision::EventCD *end)
     {
@@ -97,100 +75,50 @@ void EBCSyncCapture::run()
     });
 
         // to render the frames, we create a window using the Window class of the UI module
-    Metavision::Window window(
+    Metavision::MTWindow window(
         "Metavision SDK Get Started", 
-        camera.geometry().get_width(), 
-        camera.geometry().get_height(),
+        camera.geometry().width(),
+        camera.geometry().height(),
         Metavision::BaseWindow::RenderMode::BGR);
-
-    // The window 1 will be rendered in a separate thread
-    auto renderingThread = std::thread(
-        [&window]
-        () 
-    {
-        /* Do this every 30 milliseconds to avoid a high CPU usage */
-        Metavision::EventLoop::poll_and_dispatch(30);
-    });
 
     // we set a callback on the frame generator so that it calls the window object to display the generated frames
     frame_gen.set_output_callback(
         [&window]
-        (Metavision::timestamp timestamp, cv::Mat &frame) 
+        (Metavision::timestamp, cv::Mat &frame)
     { 
-        window.show(frame);
+        // The MTWindow owns its rendering thread. Event polling is left to the
+        // NanoGUI main loop on the application thread.
+        window.show_async(frame, false);
     });
 
     /* ENABLE CAMERA PPS */
-    this->camera.get_device().get_facility<Metavision::I_TriggerIn>()->enable(Metavision::I_TriggerIn::Channel::Main);
-    /* Setup the camera trigger input here, and inside of the callback
-     Update the ppsSync by calling ppsSync.set(ppsTimestamp).
-     Also update the GUI in the same callback using ppsSync.get().
-     Then, everytime new packets have arrived for saving, use ppsSync.get()
-     to get the pps timestamp values to save with the event data. 
-     */
-    this->camera.ext_trigger().add_callback(
-        [this, &ppsSync]
-        (const Metavision::EventExtTrigger *begin, 
-        const Metavision::EventExtTrigger *end)
+    auto *triggerIn = this->camera.get_device().get_facility<Metavision::I_TriggerIn>();
+    if (triggerIn == nullptr)
     {
-        std::ofstream ofs;
-        
-        
-        /* What do we want to do? We want to report the pps timestamp to ppsSync. We then want to get the assoccisated 
-        gnss timestamp and jitter from ppssync. We have to hope that usually there are only two events each time this is
-        called.*/
-    
-        const double MICRO_PER_SEC = 1000000.0;
-
-        if (begin != end)
+        std::cerr << "Camera does not expose an external trigger input facility" << std::endl;
+    }
+    else if (!triggerIn->enable(Metavision::I_TriggerIn::Channel::Main))
+    {
+        std::cerr << "Failed to enable the main external trigger input" << std::endl;
+    }
+    if (triggerIn != nullptr)
+    {
+        this->camera.ext_trigger().add_callback(
+            [this](const Metavision::EventExtTrigger *begin,
+                   const Metavision::EventExtTrigger *end)
         {
             for (const Metavision::EventExtTrigger *ev = begin; ev < end; ++ev)
             {
                 if (ev->p == 1)
                 {
-                    ppsSync.set(ev->t);
-
-                    int64_t gnssTimestamp, ppsTimestamp, ppsJitter;
-                    ppsSync.get(gnssTimestamp, ppsTimestamp, ppsJitter);
-
-                    // Calculate drift and round to nearest whole second
-                    double drift = (static_cast<double>(ev->t) - ppsTimestamp) / MICRO_PER_SEC;
-                    int64_t timeTotal = gnssTimestamp + static_cast<int64_t>(std::round(drift));
-
-                    char buffer[64];
-                    tm tm_utc, tm_local;
-                    time_t t_total = static_cast<time_t>(timeTotal);
-
-                    // Format UTC string
-                    gmtime_r(&t_total, &tm_utc);
-                    strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M:%S", &tm_utc);
-                    this->controlScreen.gnssWindow->SystemUTCPPS->setValue(buffer);
-
-                    // Format Local string
-                    localtime_r(&t_total, &tm_local);
-                    strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M:%S", &tm_local);
-                    this->controlScreen.gnssWindow->SystemLocalPPS->setValue(buffer);
-                    
-                    this->controlScreen.gnssWindow->PPSJitter->setValue(std::to_string(ppsJitter));
-
-                    if (!this->currentSavePath.empty())
-                    {
-                        std::string path = this->currentSavePath + "/trigger.csv";
-                        std::ofstream ofs(path, std::ios::app);
-                        if (ofs)
-                        {
-                            ofs << ppsTimestamp << "," << gnssTimestamp << "," << ppsJitter << "\n";
-                        }
-                        else
-                        {
-                            std::cerr << "Failed to open trigger file: " << path << std::endl;
-                        }
-                    }
-                    break;
+                    const auto receipt = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                             std::chrono::steady_clock::now().time_since_epoch())
+                                             .count();
+                    this->ppsSync.observeRisingEdge(ev->t, receipt);
                 }
             }
-        }
-    });
+        });
+    }
 
 
     /* Set the camera name */
@@ -262,11 +190,11 @@ void EBCSyncCapture::run()
 
     /* Diff On Callback*/
     this->controlScreen.cameraWindow->diffOn->setCallback(
-        [this](int value)
+        [this, biases](int value)
         {
             bool ret = true;
             /* Set the diff on value */
-            if(false ==this->camera.get_facility<Metavision::I_LL_Biases>().set("bias_diff_on", value))
+            if(false == biases->set("bias_diff_on", value))
             {
                 std::cerr << "Failed to set bias_diff_on to " << value << std::endl;
                 ret = false;
@@ -278,11 +206,11 @@ void EBCSyncCapture::run()
 
     /* Diff Off Callback*/
     this->controlScreen.cameraWindow->diffOff->setCallback(
-        [this](int value)
+        [this, biases](int value)
         {
             bool ret = true;
             /* Set the diff on value */
-            if(false ==this->camera.get_facility<Metavision::I_LL_Biases>().set("bias_diff_off", value))
+            if(false == biases->set("bias_diff_off", value))
             {
                 std::cerr << "Failed to set bias_diff_off to " << value << std::endl;
                 ret = false;
@@ -294,11 +222,11 @@ void EBCSyncCapture::run()
 
     /* bandwidth Callback*/
     this->controlScreen.cameraWindow->bandwidth->setCallback(
-        [this](int value)
+        [this, biases](int value)
         {
             bool ret = true;
             /* Set the diff on value */
-            if(false ==this->camera.get_facility<Metavision::I_LL_Biases>().set("bias_fo", value))
+            if(false == biases->set("bias_fo", value))
             {
                 std::cerr << "Failed to set bias_fo to " << value << std::endl;
                 ret = false;
@@ -310,11 +238,11 @@ void EBCSyncCapture::run()
 
     /* hdf Callback*/
     this->controlScreen.cameraWindow->hpf->setCallback(
-        [this](int value)
+        [this, biases](int value)
         {    
             bool ret = true;
             /* Set the diff on value */
-            if(false ==this->camera.get_facility<Metavision::I_LL_Biases>().set("bias_hpf", value))
+            if(false == biases->set("bias_hpf", value))
             {
                 std::cerr << "Failed to set bias_hpf to " << value << std::endl;
                 ret = false;
@@ -326,18 +254,18 @@ void EBCSyncCapture::run()
 
     /* refr Callback*/
     this->controlScreen.cameraWindow->refr->setCallback(
-        [this](int value)
+        [this, biases](int value)
         {
             bool ret = true;
             /* Set the diff on value */
-            if(false ==this->camera.get_facility<Metavision::I_LL_Biases>().set("bias_refr", value))
+            if(false == biases->set("bias_refr", value))
             {
                 std::cerr << "Failed to set bias_refr to " << value << std::endl;
                 ret = false;
             }
 
             this->updateGUI();
-            return true;
+            return ret;
         });
 
     this->controlScreen.cameraWindow->tau->setValue(this->accumulationTimeUs);
@@ -353,24 +281,20 @@ void EBCSyncCapture::run()
         });
 
 
-    std::thread imageThread(
-    [this]
-    {
-
-        while (!this->exitFlag.load())
-        {
-            /* Display image here */
-
-
-            usleep(this->controlScreen.cameraWindow->tau->value() * 1000);
-        }
-    });
-
     /* Start the GUI*/
     this->controlScreen.start();
-    
-    // Note: we will never get here with a live camera
-    //camera.stop();
+
+    this->exitFlag.store(true);
+    this->controlScreen.setRefreshCallback({});
+    if (this->isRecordingEnabled.load())
+    {
+        this->stopRecording();
+    }
+    if (this->camera.is_running())
+    {
+        this->camera.stop();
+    }
+    this->gnss.stop();
 }
 
 void EBCSyncCapture::stop()
@@ -381,23 +305,13 @@ void EBCSyncCapture::stop()
 
 bool EBCSyncCapture::startTransmission()
 {
-    bool ret;
-    ret = true;
-
-    if(true == this->camera.is_running())
+    if (!this->camera.is_running() && !this->camera.start())
     {
-        // Do nothin'
-    }
-    else if(false == this->camera.start())
-    {
-
         this->isTransmissionEnabled.store(false);
-        ret = false;
+        return false;
     }
-    
     this->isTransmissionEnabled.store(true);
-    return ret;  
-
+    return true;
 }
 
 bool EBCSyncCapture::stopTransmission()
@@ -413,28 +327,25 @@ bool EBCSyncCapture::stopTransmission()
 
 bool EBCSyncCapture::startRecording()
 {
-    bool ret;
-    ret = true;
-
     this->isTransmissionEnabled.store(false);
 
+    if (!this->camera.is_running() && !this->camera.start())
+    {
+        std::cerr << "Failed to start camera for recording" << std::endl;
+        return false;
+    }
     if(false == this->createRecordingDirectory())
     {
         std::cerr << "Failed to create recording directory" << std::endl;
-        ret = false;
+        return false;
     }
     else if(false == this->camera.start_recording(this->currentSaveName))
     {
         std::cerr << "Failed to start recording" << std::endl;
-        ret = false;
+        return false;
     }
-    else
-    {
-        this->isRecordingEnabled.store(true);
-        ret = true;
-    }
-
-    return ret;
+    this->isRecordingEnabled.store(true);
+    return true;
 }
 
 bool EBCSyncCapture::stopRecording()
@@ -488,16 +399,67 @@ void EBCSyncCapture::updateGUI()
             "Start Recording");
     }
 
-    this->controlScreen.cameraWindow->diffOn->setValue(
-        this->camera.get_facility<Metavision::I_LL_Biases>().get("bias_diff_on"));
-    this->controlScreen.cameraWindow->diffOff->setValue(
-        this->camera.get_facility<Metavision::I_LL_Biases>().get("bias_diff_off"));
-    this->controlScreen.cameraWindow->bandwidth->setValue(
-        this->camera.get_facility<Metavision::I_LL_Biases>().get("bias_fo"));
-    this->controlScreen.cameraWindow->hpf->setValue(
-        this->camera.get_facility<Metavision::I_LL_Biases>().get("bias_hpf"));
-    this->controlScreen.cameraWindow->refr->setValue(
-        this->camera.get_facility<Metavision::I_LL_Biases>().get("bias_refr"));
+    auto *biases = this->camera.get_device().get_facility<Metavision::I_LL_Biases>();
+    if (biases != nullptr)
+    {
+        this->controlScreen.cameraWindow->diffOn->setValue(biases->get("bias_diff_on"));
+        this->controlScreen.cameraWindow->diffOff->setValue(biases->get("bias_diff_off"));
+        this->controlScreen.cameraWindow->bandwidth->setValue(biases->get("bias_fo"));
+        this->controlScreen.cameraWindow->hpf->setValue(biases->get("bias_hpf"));
+        this->controlScreen.cameraWindow->refr->setValue(biases->get("bias_refr"));
+    }
+}
+
+void EBCSyncCapture::updateTimingGUI()
+{
+    const auto formatUtc = [](std::int64_t utcNanoseconds) {
+        const auto seconds = static_cast<time_t>(utcNanoseconds / 1'000'000'000LL);
+        const auto nanoseconds = utcNanoseconds % 1'000'000'000LL;
+        std::tm utc{};
+        char date[32]{};
+        gmtime_r(&seconds, &utc);
+        std::strftime(date, sizeof(date), "%Y-%m-%d %H:%M:%S", &utc);
+        std::ostringstream stream;
+        stream << date << '.' << std::setfill('0') << std::setw(9) << nanoseconds << " Z";
+        return stream.str();
+    };
+
+    const auto gps = this->gnss.snapshot();
+    this->controlScreen.gnssWindow->TimeUTCBox->setValue(
+        gps.timeValid ? formatUtc(gps.utcNanoseconds) : "UNAVAILABLE");
+    if (gps.positionValid)
+    {
+        std::ostringstream location;
+        location << std::fixed << std::setprecision(7) << gps.latitude << ' ' << gps.longitude;
+        this->controlScreen.gnssWindow->LocationBox->setValue(location.str());
+    }
+    else
+    {
+        this->controlScreen.gnssWindow->LocationBox->setValue("NO FIX");
+    }
+    this->controlScreen.gnssWindow->altitudeMSLBox->setValue(
+        gps.altitudeValid ? std::to_string(gps.altitudeMSL) : "UNAVAILABLE");
+
+    const auto pps = this->ppsSync.latest();
+    this->controlScreen.gnssWindow->PPSJitter->setValue(
+        pps.jitterUs ? std::to_string(*pps.jitterUs) : "UNAVAILABLE");
+    if (pps.time.utc_ns)
+    {
+        this->controlScreen.gnssWindow->SystemUTCPPS->setValue(formatUtc(*pps.time.utc_ns));
+        const auto seconds = static_cast<time_t>(*pps.time.utc_ns / 1'000'000'000LL);
+        std::tm local{};
+        char date[64]{};
+        localtime_r(&seconds, &local);
+        std::strftime(date, sizeof(date), "%Y-%m-%d %H:%M:%S %Z", &local);
+        this->controlScreen.gnssWindow->SystemLocalPPS->setValue(date);
+    }
+    else
+    {
+        const std::string status = std::string("UNAVAILABLE (") +
+                                   std::string(ebc::timing::to_string(pps.time.quality)) + ')';
+        this->controlScreen.gnssWindow->SystemUTCPPS->setValue(status);
+        this->controlScreen.gnssWindow->SystemLocalPPS->setValue(status);
+    }
 }
 
 bool EBCSyncCapture::createRecordingDirectory()
@@ -510,24 +472,31 @@ bool EBCSyncCapture::createRecordingDirectory()
         return false;
     }
 
-    // Get current time with milliseconds
-    auto now = std::chrono::system_clock::now();
-    auto now_c = std::chrono::system_clock::to_time_t(now);
-    // Format date and time string (YYYYMMDD_HHMMSS_mmm)
+    const auto now = std::chrono::system_clock::now();
+    const auto now_c = std::chrono::system_clock::to_time_t(now);
+    const auto nanoseconds = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 now.time_since_epoch())
+                                 .count() %
+                             1'000'000'000LL;
+    std::tm utc{};
+    gmtime_r(&now_c, &utc);
     std::stringstream filename_stream;
-    filename_stream << std::put_time(std::localtime(&now_c), "%Y%m%d_%H%M%S");
+    filename_stream << std::put_time(&utc, "%Y%m%dT%H%M%S") << '.' << std::setfill('0')
+                    << std::setw(9) << nanoseconds << 'Z';
 
     this->currentSavePath = this->currentRootSavePath + "/" + filename_stream.str();
     this->currentSaveName = this->currentSavePath + "/" + filename_stream.str() + ".raw";
     /* Create the images and detections subfolders */
-    if (true == std::filesystem::exists(this->currentSavePath))
+    std::error_code error;
+    if (true == std::filesystem::exists(this->currentSavePath, error))
     {
-        // Directory already exists...
         std::cerr << "Directory already exists: " << this->currentSavePath << std::endl;
+        return false;
     }
-    else if (false == std::filesystem::create_directories(this->currentSavePath))
+    else if (error || false == std::filesystem::create_directories(this->currentSavePath, error))
     {
-        std::cerr << "Could not create directory" << this->currentSavePath << std::endl;
+        std::cerr << "Could not create directory " << this->currentSavePath << ": "
+                  << error.message() << std::endl;
         return false;
     }
 
@@ -536,9 +505,17 @@ bool EBCSyncCapture::createRecordingDirectory()
 
 
 
-int main(int argc, const char **argv)
+int main()
 {
-    EBCSyncCapture EBCSyncCapture;
-    EBCSyncCapture.run();
-    return 1;
+    try
+    {
+        EBCSyncCapture application;
+        application.run();
+        return EXIT_SUCCESS;
+    }
+    catch (const std::exception &error)
+    {
+        std::cerr << "EBCSyncCapture failed: " << error.what() << std::endl;
+        return EXIT_FAILURE;
+    }
 }

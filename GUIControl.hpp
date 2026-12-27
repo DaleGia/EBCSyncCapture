@@ -8,10 +8,37 @@
 /*****************************************************************************/
 /*INLCUDES                                                                   */
 /*****************************************************************************/
+#pragma once
+
 #include "nanogui/include/nanogui/nanogui.h"
 #include "GUICameraWindow.hpp"
 #include "GUIGNSSWindow.hpp"
 #include "GUICaptureWindow.hpp"
+
+#include <functional>
+#include <utility>
+
+class EBCControlScreen final : public nanogui::Screen
+{
+public:
+    using nanogui::Screen::Screen;
+
+    void setRefreshCallback(std::function<void()> callback)
+    {
+        refreshCallback = std::move(callback);
+    }
+
+    void drawContents() override
+    {
+        if (refreshCallback)
+        {
+            refreshCallback();
+        }
+    }
+
+private:
+    std::function<void()> refreshCallback;
+};
 
 /**************************s***************************************************/
 /*MACROS                                                             */
@@ -24,17 +51,17 @@ class GUIControl
 {
 public:
     GUIControl();
+    ~GUIControl();
 
-    ~GUIControl()
-    {
-        nanogui::shutdown();
-    };
+    GUIControl(const GUIControl &) = delete;
+    GUIControl &operator=(const GUIControl &) = delete;
 
-    nanogui::Screen *controlScreen;
+    EBCControlScreen *controlScreen;
     GUICaptureWindow *capture;
     GUICameraWindow *cameraWindow;
     GUIGNSSWindow *gnssWindow;
     void start();
+    void setRefreshCallback(std::function<void()> callback);
 
 private:
 };
