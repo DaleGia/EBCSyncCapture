@@ -77,6 +77,11 @@ if(BUILD_TESTING)
     target_compile_options(ebc_triggered_windows_test PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME triggered_unfiltered_windows COMMAND ebc_triggered_windows_test)
 
+    add_executable(ebc_lunar_flash_test tests/lunar_flash_test.cpp)
+    target_link_libraries(ebc_lunar_flash_test PRIVATE ebc_acquisition)
+    target_compile_options(ebc_lunar_flash_test PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME lunar_flash_confirmation COMMAND ebc_lunar_flash_test)
+
     add_executable(ebc_pps_sync_test tests/pps_sync_test.cpp PPSSync.cpp)
     target_compile_features(ebc_pps_sync_test PRIVATE cxx_std_17)
     target_compile_options(ebc_pps_sync_test PRIVATE -Wall -Wextra -Wpedantic)

@@ -27,6 +27,9 @@ scientific HDF5 candidate are documented in
 Exact half-open bin selection, overlap merging and full-sensor event recovery
 are documented in
 [the triggered recording contract](docs/TRIGGERED_RECORDING.md).
+Stationary multi-timescale ON/OFF confirmation and its real-data validation
+limits are documented in
+[the lunar flash detection contract](docs/LUNAR_FLASH_DETECTION.md).
 RAW decoder policy, pacing, callback-boundary comparison and deterministic
 fault injection are documented in
 [the replay and fault guide](docs/REPLAY_AND_FAULTS.md).
