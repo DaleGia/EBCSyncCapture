@@ -4,6 +4,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <map>
 #include <thread>
@@ -183,7 +184,11 @@ int main(int argc, char **argv) {
     auto start = Clock::now();
     thread writer([&] {
       try {
-        File f(argv[1]);
+        const filesystem::path final_path(argv[1]);
+        const filesystem::path partial_path = final_path.string() + ".partial";
+        if (filesystem::exists(final_path))
+          throw runtime_error("output already exists");
+        File f(partial_path.c_str());
         f.attr("schema", "EBC-stream-1");
         string config;
         for (int i = 2; i < argc; i++)
@@ -211,12 +216,27 @@ int main(int argc, char **argv) {
         blocks.close();
         candidates.close();
         checked(H5Fflush(f.id, H5F_SCOPE_GLOBAL));
+        bool publish = false;
         {
           lock_guard<mutex> g(guard);
-          if (!error)
+          if (!error) {
             f.attr("complete", "yes");
+            publish = true;
+          }
         }
         f.close();
+        if (!publish)
+          return;
+        error_code publish_error;
+        filesystem::create_hard_link(partial_path, final_path, publish_error);
+        if (publish_error)
+          throw runtime_error("failed to publish completed recording: " +
+                              publish_error.message());
+        error_code cleanup_error;
+        filesystem::remove(partial_path, cleanup_error);
+        if (cleanup_error)
+          throw runtime_error("completed recording published but partial link remains: " +
+                              cleanup_error.message());
       } catch (...) {
         fail();
       }

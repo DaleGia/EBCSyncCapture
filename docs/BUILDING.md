@@ -1,0 +1,82 @@
+# Building EBCSyncCapture
+
+## Supported and observed platforms
+
+The pinned IDS uEye EVS plugin 4.6.2.2 uses the Metavision 4 ABI. The OpenEB
+submodule is therefore pinned to tag 4.6.2. Do not update OpenEB independently of
+the IDS plugin: a mismatched major ABI prevents camera discovery.
+
+- Ubuntu 22.04 is the vendor target for the pinned IDS plugin.
+- Ubuntu 24.04 must be checked separately and is not yet hardware-validated here.
+- The current development host is Ubuntu 26.04.1 with GCC 15.2. This combination
+  is outside the vendor-tested target and remains a compatibility experiment.
+
+Run `scripts/setup_ubuntu.sh` explicitly to install build dependencies. Pass
+`--with-gpsd` only when this computer should run the GPSD daemon. The script does
+not edit daemon configuration or install NTP configuration.
+
+```sh
+./scripts/setup_ubuntu.sh
+git submodule update --init --recursive
+```
+
+## Offline Debug and Release builds
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r offline/requirements.txt
+
+for mode in Debug Release; do
+  cmake -S . -B "build/$mode-offline" -DCMAKE_BUILD_TYPE="$mode" \
+    -DEBC_BUILD_APP=OFF -DEBC_BUILD_CAMERA_TOOLS=OFF
+  cmake --build "build/$mode-offline" -j2
+  ctest --test-dir "build/$mode-offline" --output-on-failure
+done
+```
+
+## Camera stack and headless diagnostics
+
+Build OpenEB locally and unpack the matching IDS plugin without changing system
+library paths:
+
+```sh
+./scripts/build_openeb.sh
+./scripts/install_ueye_evs_local.sh
+
+mv_prefix="$PWD/.local/metavision-4.6.2"
+ids_prefix="$PWD/.local/ueye-evs-4.6.2.2"
+export LD_LIBRARY_PATH="$mv_prefix/lib:${LD_LIBRARY_PATH:-}"
+export MV_HAL_PLUGIN_PATH="$ids_prefix/lib/ids/ueye_evs/hal/plugins"
+
+cmake -S . -B build/camera -DCMAKE_BUILD_TYPE=Release \
+  -DEBC_BUILD_APP=OFF -DEBC_BUILD_OFFLINE=OFF \
+  -DCMAKE_PREFIX_PATH="$mv_prefix"
+cmake --build build/camera -j2
+./build/camera/ebc_camera_info
+./build/camera/ebc_camera_info --cycles 100 --stream-ms 250
+```
+
+The diagnostic is read-only unless `--cycles` is supplied. Cycling starts and
+stops event streaming, but never writes a bias or changes trigger enable state.
+It reports the serial, firmware, encoding, geometry, available bias ranges and
+trigger channels. Cycle output exposes whether decoded camera timestamps reset.
+
+The IDS udev rule and membership in `ueye-evs-users` are still system-level
+requirements. Review the vendor rule before installing it. A logout/login or
+replug is required after changing group membership. This repository deliberately
+does not install the rule automatically.
+
+## Full GUI build
+
+With the local Metavision environment active and GPSD/OpenCV development packages
+installed:
+
+```sh
+cmake -S . -B build/Release -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_PREFIX_PATH="$PWD/.local/metavision-4.6.2"
+cmake --build build/Release -j2
+```
+
+The old `install.sh` entry point now installs dependencies only. It no longer
+copies repository files into `/etc` or restarts services.

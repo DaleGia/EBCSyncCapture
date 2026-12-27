@@ -1,0 +1,30 @@
+# EBCSyncCapture
+
+EBCSyncCapture is a C++17 event-camera acquisition application for lunar impact
+flash and meteor observations. The production camera application is under active
+integration. The `offline/` targets are testable reference implementations; they
+are not yet a substitute for live RAW acquisition.
+
+Scientific recordings must always retain the original full-sensor event stream
+for selected time intervals. Detection filters may select intervals, but must
+never replace, crop, deduplicate, or polarity-filter the recorded events.
+
+Start with [the build guide](docs/BUILDING.md) and
+[the PR 19 handoff](offline/HANDOFF.md). Hardware observations from the current
+development machine are recorded in
+[the hardware audit](docs/HARDWARE_AUDIT_2026-12-27.md).
+
+## Hardware-independent build
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r offline/requirements.txt
+cmake -S . -B build/offline -DCMAKE_BUILD_TYPE=Release \
+  -DEBC_BUILD_APP=OFF -DEBC_BUILD_CAMERA_TOOLS=OFF
+cmake --build build/offline -j2
+ctest --test-dir build/offline --output-on-failure
+```
+
+No setup script in this repository overwrites GPSD, NTP, udev, or other system
+configuration automatically.

@@ -16,7 +16,7 @@
 #include <mutex>
 #include "GNSS.hpp"
 #include "GUIControl.hpp"
-#include <metavision/sdk/stream/camera.h>
+#include <metavision/sdk/driver/camera.h>
 
 /*****************************************************************************/
 /*MACROS                                                             */

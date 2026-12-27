@@ -1,0 +1,34 @@
+#!/bin/sh
+set -eu
+
+with_gpsd=0
+if [ "${1:-}" = "--with-gpsd" ]; then
+    with_gpsd=1
+elif [ "$#" -ne 0 ]; then
+    echo "usage: $0 [--with-gpsd]" >&2
+    exit 2
+fi
+
+. /etc/os-release
+case "${VERSION_ID:-}" in
+    22.04|24.04) ;;
+    *) echo "warning: Ubuntu ${VERSION_ID:-unknown} is not a validated camera target" >&2 ;;
+esac
+
+packages="
+    build-essential cmake ninja-build pkg-config git curl ca-certificates
+    libopencv-dev libboost-all-dev libusb-1.0-0-dev
+    libprotobuf-dev protobuf-compiler libhdf5-dev hdf5-tools
+    libglew-dev libglfw3-dev libcanberra-gtk-module
+    libgps-dev gpsd-clients zenity
+    python3 python3-dev python3-venv
+"
+
+sudo apt-get update
+# shellcheck disable=SC2086
+sudo apt-get install --no-install-recommends $packages
+if [ "$with_gpsd" -eq 1 ]; then
+    sudo apt-get install --no-install-recommends gpsd
+fi
+
+echo "Dependencies installed. No service or /etc configuration was changed by this script."

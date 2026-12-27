@@ -1,6 +1,6 @@
 [submodule "nanogui"]
 	path = nanogui
-	url = git@github.com:DaleGia/nanogui.git
+	url = https://github.com/DaleGia/nanogui.git
 [submodule "openeb"]
 	path = openeb
-	url = git@github.com:DaleGia/openeb.git
+	url = https://github.com/prophesee-ai/openeb.git

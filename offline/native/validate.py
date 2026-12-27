@@ -54,14 +54,14 @@ class Tests(unittest.TestCase):
     def test_overflow(self):
         with self.assertRaises(subprocess.CalledProcessError):
             run(exe, source(np.arange(100)), self.out, limit=10)
-        with self.assertRaises(ValueError):
-            list(read(self.out))
+        self.assertFalse(self.out.exists())
+        self.assertTrue(Path(str(self.out) + ".partial").exists())
 
     def test_corrupt(self):
         with self.assertRaises(subprocess.CalledProcessError):
             run(exe, source([3, 2]), self.out)
-        with self.assertRaises(ValueError):
-            list(read(self.out))
+        self.assertFalse(self.out.exists())
+        self.assertTrue(Path(str(self.out) + ".partial").exists())
 
     def test_collision(self):
         run(exe, source([0]), self.out, True)
