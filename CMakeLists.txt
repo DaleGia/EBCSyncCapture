@@ -82,6 +82,11 @@ if(BUILD_TESTING)
     target_compile_options(ebc_lunar_flash_test PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME lunar_flash_confirmation COMMAND ebc_lunar_flash_test)
 
+    add_executable(ebc_meteor_tracker_test tests/meteor_tracker_test.cpp)
+    target_link_libraries(ebc_meteor_tracker_test PRIVATE ebc_acquisition)
+    target_compile_options(ebc_meteor_tracker_test PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME meteor_tracking COMMAND ebc_meteor_tracker_test)
+
     add_executable(ebc_pps_sync_test tests/pps_sync_test.cpp PPSSync.cpp)
     target_compile_features(ebc_pps_sync_test PRIVATE cxx_std_17)
     target_compile_options(ebc_pps_sync_test PRIVATE -Wall -Wextra -Wpedantic)

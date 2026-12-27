@@ -30,6 +30,9 @@ are documented in
 Stationary multi-timescale ON/OFF confirmation and its real-data validation
 limits are documented in
 [the lunar flash detection contract](docs/LUNAR_FLASH_DETECTION.md).
+Bounded constant-velocity association and full-sensor recording-extension
+semantics are documented in
+[the meteor tracking contract](docs/METEOR_TRACKING.md).
 RAW decoder policy, pacing, callback-boundary comparison and deterministic
 fault injection are documented in
 [the replay and fault guide](docs/REPLAY_AND_FAULTS.md).
