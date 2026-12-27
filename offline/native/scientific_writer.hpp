@@ -1,0 +1,487 @@
+#pragma once
+
+#include "../../src/acquisition/event_block.hpp"
+#include "writer.hpp"
+
+#include <array>
+#include <algorithm>
+#include <cerrno>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <memory>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <system_error>
+#include <vector>
+
+#include <fcntl.h>
+#include <unistd.h>
+
+namespace scientific {
+
+using ebc::acquisition::EventBlockRef;
+using stream::File;
+using stream::Group;
+using stream::Table;
+using stream::checked;
+
+class Writer final {
+public:
+    Writer(const std::filesystem::path &final_path, std::uint16_t width,
+           std::uint16_t height, int compression = 1,
+           std::int64_t nominal_block_us = 10'000)
+        : final_path_(final_path), partial_path_(final_path.string() + ".partial"),
+          width_(width), height_(height), nominal_block_us_(nominal_block_us) {
+        if (width_ == 0 || height_ == 0 || compression < -1 || compression > 9 ||
+            nominal_block_us_ <= 0 || nominal_block_us_ > 65'536 ||
+            std::filesystem::exists(final_path_) || std::filesystem::exists(partial_path_)) {
+            throw std::invalid_argument("invalid or colliding scientific HDF5 output");
+        }
+        file_ = std::make_unique<File>(partial_path_.c_str());
+        create_group("events");
+        create_group("timing");
+        create_group("camera");
+        create_group("camera/configuration");
+        create_group("processing");
+        create_group("processing/filter_configuration");
+        create_group("detections");
+        create_group("observation");
+        file_->attr("schema", "EBC-scientific-1");
+        file_->attr("complete", "no");
+        file_->attr("/events", "data_columns", "x_u16 y_with_p_bit15_u16 dt_us_u16");
+        file_->attr("/events", "block_columns",
+                    "segment offset source_index count base_camera_us coverage_begin_us coverage_end_us");
+        file_->attr("/timing", "integer_units", "camera_us utc_ns monotonic_ns");
+        file_->attr("/timing", "segment_columns",
+                    "segment origin_camera_us session_start_us first_source_index last_source_index_exclusive");
+        file_->attr("/timing", "pps_columns",
+                    "segment camera_us utc_ns uncertainty_ns interval_us jitter_us quality_code");
+        file_->attr("/timing", "system_columns",
+                    "segment source_index count last_camera_us receipt_monotonic_ns receipt_utc_ns");
+        file_->attr("/timing", "gnss_columns",
+                    "receipt_monotonic_ns utc_ns uncertainty_ns mode latitude_nanodeg longitude_nanodeg altitude_mm");
+        file_->attr("/camera", "geometry", (std::to_string(width_) + "x" +
+                                               std::to_string(height_))
+                                                  .c_str());
+        file_->attr("/camera", "bias_history_columns",
+                    "session_us bias_code requested_value readback_value mode_code flags");
+        file_->attr("/processing", "statistics_columns",
+                    "session_us incoming_events processed_events written_events detection_lag_us recording_lag_us queue_bytes flags");
+        file_->attr("/detections", "candidate_columns",
+                    "segment camera_us x y supported_events unique_pixels window_us profile_revision");
+        file_->attr("/detections", "event_range_columns",
+                    "segment begin_camera_us end_camera_us first_source_index last_source_index_exclusive");
+
+        data_ = std::make_unique<Table<std::uint16_t, 3>>(
+            *file_, "events/data", H5T_NATIVE_USHORT, 32768, compression);
+        blocks_ = std::make_unique<Table<std::int64_t, 7>>(
+            *file_, "events/blocks", H5T_NATIVE_LLONG, 512);
+        segments_ = std::make_unique<Table<std::int64_t, 5>>(
+            *file_, "timing/segments", H5T_NATIVE_LLONG, 64);
+        pps_ = std::make_unique<Table<std::int64_t, 7>>(
+            *file_, "timing/pps", H5T_NATIVE_LLONG, 256);
+        system_ = std::make_unique<Table<std::int64_t, 6>>(
+            *file_, "timing/system", H5T_NATIVE_LLONG, 256);
+        gnss_ = std::make_unique<Table<std::int64_t, 7>>(
+            *file_, "timing/gnss", H5T_NATIVE_LLONG, 256);
+        biases_ = std::make_unique<Table<std::int64_t, 6>>(
+            *file_, "camera/bias_history", H5T_NATIVE_LLONG, 256);
+        camera_configurations_ = std::make_unique<Table<std::int64_t, 2>>(
+            *file_, "camera/configuration/history", H5T_NATIVE_LLONG, 64);
+        statistics_ = std::make_unique<Table<std::int64_t, 8>>(
+            *file_, "processing/statistics", H5T_NATIVE_LLONG, 256);
+        filter_configurations_ = std::make_unique<Table<std::int64_t, 2>>(
+            *file_, "processing/filter_configuration/history", H5T_NATIVE_LLONG, 64);
+        candidates_ = std::make_unique<Table<std::int64_t, 8>>(
+            *file_, "detections/candidates", H5T_NATIVE_LLONG, 256);
+        ranges_ = std::make_unique<Table<std::int64_t, 5>>(
+            *file_, "detections/event_ranges", H5T_NATIVE_LLONG, 256);
+        // Configuration strings remain attributes so an empty valid file still
+        // exposes every required group without inventing numeric rows.
+        file_->attr("/camera/configuration", "current_json", "{}");
+        file_->attr("/processing/filter_configuration", "current_json", "{}");
+        file_->attr("/observation", "metadata_json", "{}");
+    }
+
+    ~Writer() = default;
+    Writer(const Writer &) = delete;
+    Writer &operator=(const Writer &) = delete;
+
+    void add_segment(std::uint64_t segment, std::int64_t origin_camera_us,
+                     std::int64_t session_start_us, std::uint64_t first_source_index,
+                     std::uint64_t last_source_index_exclusive) {
+        ensure_open();
+        if (origin_camera_us < 0 || session_start_us < 0 ||
+            last_source_index_exclusive < first_source_index || find_segment(segment)) {
+            throw std::invalid_argument("invalid or duplicate timing segment");
+        }
+        segments_->add({to_i64(segment), origin_camera_us, session_start_us,
+                        to_i64(first_source_index),
+                        to_i64(last_source_index_exclusive)});
+        segment_states_.push_back({segment, origin_camera_us, first_source_index,
+                                   last_source_index_exclusive, -1, -1, -1});
+    }
+
+    void append(const EventBlockRef &block) {
+        ensure_open();
+        if (!block || block->metadata().sensor_width != width_ ||
+            block->metadata().sensor_height != height_) {
+            throw std::invalid_argument("event block does not match HDF5 geometry");
+        }
+        auto *segment = find_segment(block->metadata().segment);
+        if (!segment || block->metadata().first_event_index < segment->first_source ||
+            block->end_event_index() > segment->last_source_exclusive ||
+            (have_source_events_ &&
+             block->metadata().first_event_index < last_source_exclusive_) ||
+            block->first_camera_us() < segment->origin_camera_us ||
+            (segment->last_camera_us >= 0 &&
+             block->first_camera_us() < segment->last_camera_us)) {
+            throw std::invalid_argument("event block is outside its timing segment");
+        }
+        const auto &events = block->events();
+        std::size_t begin = 0;
+        while (begin < events.size()) {
+            const auto base = events[begin].camera_us;
+            std::size_t end = begin + 1;
+            while (end < events.size() && events[end].camera_us - base < nominal_block_us_ &&
+                   events[end].camera_us - base <= 65'535) {
+                ++end;
+            }
+            packed_.clear();
+            packed_.reserve(end - begin);
+            for (std::size_t index = begin; index < end; ++index) {
+                const auto &event = events[index];
+                packed_.push_back({event.x,
+                                   static_cast<std::uint16_t>(event.y |
+                                                              (event.polarity << 15)),
+                                   static_cast<std::uint16_t>(event.camera_us - base)});
+            }
+            data_->append(packed_.data(), packed_.size());
+            blocks_->add({to_i64(block->metadata().segment), to_i64(event_offset_),
+                          to_i64(block->metadata().first_event_index + begin),
+                          to_i64(end - begin), base,
+                          block->metadata().software_coverage_begin_us,
+                          block->metadata().software_coverage_end_us});
+            event_offset_ += end - begin;
+            begin = end;
+        }
+        segment->last_camera_us = block->last_camera_us();
+        last_source_exclusive_ = block->end_event_index();
+        have_source_events_ = true;
+    }
+
+    void add_pps(std::uint64_t segment, std::int64_t camera_us, std::int64_t utc_ns,
+                 std::int64_t uncertainty_ns, std::int64_t interval_us,
+                 std::int64_t jitter_us, std::int64_t quality_code) {
+        ensure_open();
+        auto *state = find_segment(segment);
+        if (camera_us < 0 || utc_ns < 0 || uncertainty_ns < 0 || interval_us < 0 ||
+            jitter_us < 0 || quality_code <= 0 || !state ||
+            camera_us < state->origin_camera_us ||
+            (state->last_pps_camera_us >= 0 &&
+             (camera_us <= state->last_pps_camera_us || utc_ns <= state->last_pps_utc_ns))) {
+            throw std::invalid_argument("invalid associated PPS anchor");
+        }
+        pps_->add({to_i64(segment), camera_us, utc_ns, uncertainty_ns, interval_us,
+                   jitter_us, quality_code});
+        state->last_pps_camera_us = camera_us;
+        state->last_pps_utc_ns = utc_ns;
+    }
+
+    void add_system_receipt(std::uint64_t segment, std::uint64_t source_index,
+                            std::uint64_t count, std::int64_t last_camera_us,
+                            std::int64_t receipt_monotonic_ns,
+                            std::int64_t receipt_utc_ns) {
+        ensure_open();
+        if (count == 0 || last_camera_us < 0 || receipt_monotonic_ns < 0 ||
+            receipt_utc_ns < -1 || !find_segment(segment)) {
+            throw std::invalid_argument("invalid system receipt");
+        }
+        system_->add({to_i64(segment), to_i64(source_index), to_i64(count),
+                      last_camera_us, receipt_monotonic_ns, receipt_utc_ns});
+    }
+
+    void add_gnss(std::int64_t receipt_monotonic_ns, std::int64_t utc_ns,
+                  std::int64_t uncertainty_ns, std::int64_t mode,
+                  std::int64_t latitude_nanodeg, std::int64_t longitude_nanodeg,
+                  std::int64_t altitude_mm) {
+        ensure_open();
+        if (receipt_monotonic_ns < 0 || utc_ns < 0 || uncertainty_ns < 0 || mode < 0) {
+            throw std::invalid_argument("invalid GNSS sample");
+        }
+        gnss_->add({receipt_monotonic_ns, utc_ns, uncertainty_ns, mode,
+                    latitude_nanodeg, longitude_nanodeg, altitude_mm});
+    }
+
+    void add_bias(std::int64_t session_us, std::int64_t bias_code,
+                  std::int64_t requested_value, std::int64_t readback_value,
+                  std::int64_t mode_code, std::int64_t flags) {
+        ensure_open();
+        if (session_us < 0 || bias_code < 0 || mode_code < 0 || flags < 0) {
+            throw std::invalid_argument("invalid bias history row");
+        }
+        biases_->add({session_us, bias_code, requested_value, readback_value,
+                      mode_code, flags});
+    }
+
+    void add_statistics(std::int64_t session_us, std::int64_t incoming_events,
+                        std::int64_t processed_events, std::int64_t written_events,
+                        std::int64_t detection_lag_us, std::int64_t recording_lag_us,
+                        std::int64_t queue_bytes, std::int64_t flags) {
+        ensure_open();
+        if (session_us < 0 || incoming_events < 0 || processed_events < 0 ||
+            written_events < 0 || detection_lag_us < -1 || recording_lag_us < -1 ||
+            queue_bytes < 0 || flags < 0) {
+            throw std::invalid_argument("invalid processing statistics row");
+        }
+        statistics_->add({session_us, incoming_events, processed_events, written_events,
+                          detection_lag_us, recording_lag_us, queue_bytes, flags});
+    }
+
+    void add_candidate(std::uint64_t segment, std::int64_t camera_us,
+                       std::uint16_t x, std::uint16_t y,
+                       std::int64_t supported_events, std::int64_t unique_pixels,
+                       std::int64_t window_us, std::int64_t profile_revision) {
+        ensure_open();
+        if (camera_us < 0 || x >= width_ || y >= height_ || supported_events < 0 ||
+            unique_pixels < 0 || window_us <= 0 || profile_revision < 0 ||
+            !find_segment(segment)) {
+            throw std::invalid_argument("invalid detection candidate");
+        }
+        candidates_->add({to_i64(segment), camera_us, x, y, supported_events,
+                          unique_pixels, window_us, profile_revision});
+    }
+
+    void add_event_range(std::uint64_t segment, std::int64_t begin_camera_us,
+                         std::int64_t end_camera_us,
+                         std::uint64_t first_source_index,
+                         std::uint64_t last_source_index_exclusive) {
+        ensure_open();
+        if (begin_camera_us < 0 || end_camera_us < begin_camera_us ||
+            last_source_index_exclusive < first_source_index ||
+            !find_segment(segment)) {
+            throw std::invalid_argument("invalid detection event range");
+        }
+        ranges_->add({to_i64(segment), begin_camera_us, end_camera_us,
+                      to_i64(first_source_index), to_i64(last_source_index_exclusive)});
+    }
+
+    void set_camera_configuration(const std::string &json) {
+        set_json_attribute("/camera/configuration", "current_json", json);
+    }
+
+    void set_filter_configuration(const std::string &json) {
+        set_json_attribute("/processing/filter_configuration", "current_json", json);
+    }
+
+    void set_observation_metadata(const std::string &json) {
+        set_json_attribute("/observation", "metadata_json", json);
+    }
+
+    void add_camera_configuration(std::int64_t session_us, std::int64_t revision,
+                                  const std::string &json) {
+        add_configuration(*camera_configurations_, camera_configuration_revisions_,
+                          "/camera/configuration", session_us, revision, json);
+    }
+
+    void add_filter_configuration(std::int64_t session_us, std::int64_t revision,
+                                  const std::string &json) {
+        add_configuration(*filter_configurations_, filter_configuration_revisions_,
+                          "/processing/filter_configuration", session_us, revision,
+                          json);
+    }
+
+    void append_empty_coverage(std::uint64_t segment, std::uint64_t source_index,
+                               std::int64_t coverage_begin_us,
+                               std::int64_t coverage_end_us) {
+        ensure_open();
+        if (coverage_begin_us < 0 || coverage_end_us < coverage_begin_us) {
+            throw std::invalid_argument("invalid empty coverage block");
+        }
+        const auto *state = find_segment(segment);
+        if (!state || source_index < state->first_source ||
+            source_index > state->last_source_exclusive) {
+            throw std::invalid_argument("empty coverage is outside its timing segment");
+        }
+        blocks_->add({to_i64(segment), to_i64(event_offset_), to_i64(source_index), 0,
+                      coverage_begin_us, coverage_begin_us, coverage_end_us});
+    }
+
+    void finalize() {
+        ensure_open();
+        close_tables();
+        checked(H5Fflush(file_->id, H5F_SCOPE_GLOBAL));
+        sync_file(partial_path_);
+        std::error_code error;
+        std::filesystem::create_hard_link(partial_path_, final_path_, error);
+        if (error) {
+            throw std::runtime_error("failed to publish scientific HDF5: " + error.message());
+        }
+        sync_directory(output_directory());
+        // The final name is first published as incomplete. As both names refer
+        // to the same inode, the following attribute update atomically gives
+        // readers a conservative crash state: a crash can expose an incomplete
+        // file, never a falsely complete one.
+        file_->attr("complete", "yes");
+        checked(H5Fflush(file_->id, H5F_SCOPE_GLOBAL));
+        sync_file(partial_path_);
+        file_->close();
+        file_.reset();
+        std::filesystem::remove(partial_path_, error);
+        if (error) {
+            throw std::runtime_error("published HDF5 retains partial link: " + error.message());
+        }
+        sync_directory(output_directory());
+        finalized_ = true;
+    }
+
+private:
+    static std::int64_t to_i64(std::uint64_t value) {
+        if (value > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+            throw std::overflow_error("HDF5 integer field overflow");
+        }
+        return static_cast<std::int64_t>(value);
+    }
+
+    static void sync_file(const std::filesystem::path &path) {
+        const int descriptor = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (descriptor < 0) {
+            throw std::runtime_error("cannot open HDF5 for sync: " +
+                                     std::string(std::strerror(errno)));
+        }
+        const int result = ::fsync(descriptor);
+        const int saved_errno = errno;
+        ::close(descriptor);
+        if (result != 0) {
+            throw std::runtime_error("cannot sync HDF5: " +
+                                     std::string(std::strerror(saved_errno)));
+        }
+    }
+
+    static void sync_directory(const std::filesystem::path &path) {
+        const int descriptor = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (descriptor < 0) {
+            throw std::runtime_error("cannot open HDF5 directory for sync: " +
+                                     std::string(std::strerror(errno)));
+        }
+        const int result = ::fsync(descriptor);
+        const int saved_errno = errno;
+        ::close(descriptor);
+        if (result != 0) {
+            throw std::runtime_error("cannot sync HDF5 directory: " +
+                                     std::string(std::strerror(saved_errno)));
+        }
+    }
+
+    std::filesystem::path output_directory() const {
+        const auto parent = final_path_.parent_path();
+        return parent.empty() ? std::filesystem::path(".") : parent;
+    }
+
+    void ensure_open() const {
+        if (!file_ || finalized_) {
+            throw std::logic_error("scientific HDF5 writer is closed");
+        }
+    }
+
+    void create_group(const char *path) {
+        Group group(*file_, path);
+        group.close();
+    }
+
+    void set_json_attribute(const char *path, const char *key,
+                            const std::string &json) {
+        ensure_open();
+        if (json.empty()) {
+            throw std::invalid_argument("JSON metadata cannot be empty");
+        }
+        file_->attr(path, key, json.c_str());
+    }
+
+    void add_configuration(Table<std::int64_t, 2> &table,
+                           std::vector<std::int64_t> &revisions,
+                           const char *path, std::int64_t session_us,
+                           std::int64_t revision, const std::string &json) {
+        ensure_open();
+        if (session_us < 0 || revision < 0 || json.empty() ||
+            std::find(revisions.begin(), revisions.end(), revision) != revisions.end()) {
+            throw std::invalid_argument("invalid or duplicate configuration revision");
+        }
+        const auto key = "revision_" + std::to_string(revision) + "_json";
+        file_->attr(path, key.c_str(), json.c_str());
+        table.add({session_us, revision});
+        revisions.push_back(revision);
+    }
+
+    struct SegmentState {
+        std::uint64_t id;
+        std::int64_t origin_camera_us;
+        std::uint64_t first_source;
+        std::uint64_t last_source_exclusive;
+        std::int64_t last_camera_us;
+        std::int64_t last_pps_camera_us;
+        std::int64_t last_pps_utc_ns;
+    };
+
+    SegmentState *find_segment(std::uint64_t id) {
+        const auto found = std::find_if(segment_states_.begin(), segment_states_.end(),
+                                        [id](const SegmentState &state) {
+                                            return state.id == id;
+                                        });
+        return found == segment_states_.end() ? nullptr : &*found;
+    }
+
+    const SegmentState *find_segment(std::uint64_t id) const {
+        const auto found = std::find_if(segment_states_.begin(), segment_states_.end(),
+                                        [id](const SegmentState &state) {
+                                            return state.id == id;
+                                        });
+        return found == segment_states_.end() ? nullptr : &*found;
+    }
+
+    void close_tables() {
+        ranges_->close();
+        candidates_->close();
+        filter_configurations_->close();
+        statistics_->close();
+        camera_configurations_->close();
+        biases_->close();
+        gnss_->close();
+        system_->close();
+        pps_->close();
+        segments_->close();
+        blocks_->close();
+        data_->close();
+    }
+
+    std::filesystem::path final_path_;
+    std::filesystem::path partial_path_;
+    std::uint16_t width_{0};
+    std::uint16_t height_{0};
+    std::int64_t nominal_block_us_{0};
+    std::unique_ptr<File> file_;
+    std::unique_ptr<Table<std::uint16_t, 3>> data_;
+    std::unique_ptr<Table<std::int64_t, 7>> blocks_;
+    std::unique_ptr<Table<std::int64_t, 5>> segments_;
+    std::unique_ptr<Table<std::int64_t, 7>> pps_;
+    std::unique_ptr<Table<std::int64_t, 6>> system_;
+    std::unique_ptr<Table<std::int64_t, 7>> gnss_;
+    std::unique_ptr<Table<std::int64_t, 6>> biases_;
+    std::unique_ptr<Table<std::int64_t, 2>> camera_configurations_;
+    std::unique_ptr<Table<std::int64_t, 8>> statistics_;
+    std::unique_ptr<Table<std::int64_t, 2>> filter_configurations_;
+    std::unique_ptr<Table<std::int64_t, 8>> candidates_;
+    std::unique_ptr<Table<std::int64_t, 5>> ranges_;
+    std::vector<std::array<std::uint16_t, 3>> packed_;
+    std::vector<SegmentState> segment_states_;
+    std::vector<std::int64_t> camera_configuration_revisions_;
+    std::vector<std::int64_t> filter_configuration_revisions_;
+    std::uint64_t event_offset_{0};
+    std::uint64_t last_source_exclusive_{0};
+    bool have_source_events_{false};
+    bool finalized_{false};
+};
+
+} // namespace scientific

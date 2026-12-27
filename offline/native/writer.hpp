@@ -14,6 +14,8 @@ extern hid_t H5T_NATIVE_LLONG_g, H5T_NATIVE_USHORT_g;
 hid_t H5Fcreate(const char *, unsigned, hid_t, hid_t);
 int H5Fclose(hid_t);
 int H5Fflush(hid_t, int);
+hid_t H5Gcreate2(hid_t, const char *, hid_t, hid_t, hid_t);
+int H5Gclose(hid_t);
 hid_t H5Tarray_create2(hid_t, unsigned, const hsize_t *);
 int H5Tclose(hid_t);
 hid_t H5PTcreate_fl(hid_t, const char *, hid_t, hsize_t, int);
@@ -23,6 +25,7 @@ int H5LTset_attribute_string(hid_t, const char *, const char *, const char *);
 }
 constexpr unsigned H5F_ACC_EXCL = 4;
 constexpr int H5F_SCOPE_GLOBAL = 1;
+constexpr hid_t H5P_DEFAULT = 0;
 #define H5T_NATIVE_LLONG H5T_NATIVE_LLONG_g
 #define H5T_NATIVE_USHORT H5T_NATIVE_USHORT_g
 #else
@@ -44,6 +47,9 @@ struct File {
   void attr(const char *key, const char *value) {
     checked(H5LTset_attribute_string(id, "/", key, value));
   }
+  void attr(const char *path, const char *key, const char *value) {
+    checked(H5LTset_attribute_string(id, path, key, value));
+  }
   void close() {
     if (id >= 0) {
       auto r = H5Fclose(id);
@@ -54,6 +60,23 @@ struct File {
   ~File() {
     if (id >= 0)
       H5Fclose(id);
+  }
+};
+struct Group {
+  hid_t id;
+  Group(File &f, const char *path) {
+    id = checked(H5Gcreate2(f.id, path, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
+  }
+  void close() {
+    if (id >= 0) {
+      auto r = H5Gclose(id);
+      id = -1;
+      checked(r);
+    }
+  }
+  ~Group() {
+    if (id >= 0)
+      H5Gclose(id);
   }
 };
 template <typename T, size_t N> class Table {

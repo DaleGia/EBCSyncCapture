@@ -1,0 +1,151 @@
+# Scientific HDF5 format
+
+`EBC-scientific-1` is the compact, lossless scientific event format under
+development for EBCSyncCapture. It is separate from the earlier
+`EBC-stream-1` experiment. The native writer is currently a production
+candidate: it has cross-language round-trip tests, but is not yet connected to
+the live camera recording worker or validated during a long hardware run.
+
+## Publication and integrity
+
+The writer creates `NAME.h5.partial` with root attributes
+`schema=EBC-scientific-1` and `complete=no`. On normal finalisation it flushes
+and closes all packet tables, synchronises data to the filesystem, creates the
+requested final name using a no-overwrite hard link, synchronises the directory,
+changes the shared inode to `complete=yes`, synchronises it, and removes the
+partial name. A crash can therefore expose an incomplete file, but cannot label
+an unpublished file complete. Existing final or partial names are refused.
+
+The current `complete=yes` indicator proves only that the writer completed its
+normal close sequence. It does not prove that the camera or USB transport
+delivered every physical sensor event. Hardware loss is unknown unless a
+device-specific counter says otherwise.
+
+## Event representation
+
+`/events/data` contains three unsigned 16-bit values per event:
+
+1. `x`
+2. `y | (polarity << 15)`
+3. elapsed camera microseconds from the block base
+
+`/events/blocks` contains signed 64-bit rows:
+
+1. timing segment
+2. row offset in `/events/data`
+3. original observation-wide source event index
+4. event count
+5. camera-local base time in integer microseconds
+6. software coverage begin in camera microseconds
+7. software coverage end in camera microseconds
+
+Blocks are split before the elapsed time exceeds 65,535 microseconds and may be
+split sooner by the configured nominal block duration. The split does not
+filter, crop, sort, merge, or deduplicate events. Source indices preserve gaps
+between selected trigger windows. A zero-count block explicitly records a time
+interval known to contain no events; absence of a block does not make that
+claim. HDF5 records numeric datatype metadata, so readers need not assume host
+byte order.
+
+Triggered recordings must receive merged, full-sensor event windows from the
+unfiltered history pipeline. Detection output belongs in `/detections`; it must
+never replace `/events/data`.
+
+## Timing
+
+All camera and session timestamps are integer microseconds. All UTC and host
+timestamps are integer nanoseconds. Floating-point Unix seconds are not stored.
+
+`/timing/segments` maps a camera clock domain to the continuous observation
+session:
+
+`session_us = camera_us - origin_camera_us + session_start_us`
+
+A camera reset starts a new segment. Clock interpolation never crosses segment
+boundaries. The source-index bounds are half-open. `/timing/pps` stores only
+explicitly associated PPS rising edges: segment, camera microseconds, UTC
+nanoseconds, uncertainty, measured interval, jitter, and a positive quality
+code. `/timing/system` stores acquisition callback receipt observations, and
+`/timing/gnss` stores GNSS reports separately. A GNSS report is not implicitly
+paired with a PPS edge.
+
+The Python reader linearly interpolates UTC only between two valid PPS anchors
+in the same segment and returns a validity mask and uncertainty array. Host
+receipt estimates are exposed separately and are not GNSS-synchronised UTC.
+PPS interval stability alone is not evidence of absolute accuracy; antenna,
+receiver, association, trigger, camera, and optical latency all require physical
+validation. The present computer has no satellite view or physical PPS, so no
+absolute timing accuracy is claimed.
+
+## Metadata and diagnostics
+
+The required top-level groups are:
+
+- `/events`: packed events and temporal/source index
+- `/timing`: segments, associated PPS, system receipts, and GNSS reports
+- `/camera`: geometry, revisioned JSON configuration, and bias history
+- `/processing`: revisioned JSON filter configuration and periodic statistics
+- `/detections`: candidates and selected full-sensor event ranges
+- `/observation`: observation metadata JSON
+
+Column declarations are stored as group attributes. Numeric code dictionaries,
+camera serial/firmware, bias limits and defaults, profile revisions, software
+revision, observer/site information, and calibration provenance belong in the
+corresponding JSON attributes. `/camera/configuration/history` and
+`/processing/filter_configuration/history` map session time to JSON revision
+attributes on those groups. Configuration changes must be represented in these
+timestamped history tables; a final snapshot alone is insufficient.
+
+## Python use
+
+From the repository root:
+
+```python
+from offline.scientific import ScientificRecording
+
+for block in ScientificRecording("observation.h5").blocks():
+    events = block["events"]       # camera_us, x, y, polarity
+    session_us = block["session_us"]
+    utc_ns = block["utc_ns"]
+    valid = block["utc_valid"]
+```
+
+The reader rejects an unknown schema, a non-complete file, and a missing
+required hierarchy. A final name that is absent while its `.partial` name is
+present is reported as an incomplete recording.
+
+## Outstanding validation
+
+- Connect the writer to the bounded recording queue without doing HDF5 work in
+  the camera callback.
+- Add per-dataset checksums or chunk integrity records and recovery tooling.
+- Benchmark compression levels against Metavision RAW and sustained IMX636
+  traffic on the target disk.
+- Simulate disk-full and mid-finalisation failures on a disposable filesystem.
+- Confirm exact triggered-window recovery against an independent continuous
+  hardware recording.
+- Validate real PPS association and uncertainty with an external time reference.
+
+## 2026-12-27 synthetic storage benchmark
+
+The Release writer was run for three trials of 10,000,000 deterministic events
+per setting on the development computer's ext4 NVMe filesystem. Each writer
+measurement includes event generation, packing, HDF5 finalisation, `fsync`, and
+directory publication. Values below are medians. The machine was an Intel
+i5-1135G7 (4 cores/8 threads), Ubuntu kernel 7.0.0-43, using the Ubuntu HDF5
+1.14.6 runtime. The HDF5 deflate filter was available.
+
+| Deflate level | Write MEv/s | Writer CPU s | Bytes/event | Packed read MEv/s |
+| ---: | ---: | ---: | ---: | ---: |
+| disabled (`-1`) | 61.798 | 0.134 | 6.0227 | 656.259 |
+| 1 | 7.550 | 1.295 | 4.5046 | 37.616 |
+| 6 | 3.877 | 2.550 | 4.4919 | 37.688 |
+
+The read immediately followed the write and was therefore cache-favoured; it
+materialised packed rows but did not reconstruct timestamps. The synthetic
+coordinate pattern is more compressible than an uncharacterised sky stream.
+These are storage microbenchmarks, not sustained USB-camera measurements.
+Deflate level 1 does not yet meet the 10 MEv/s application target on this CPU;
+uncompressed output does. Native Metavision RAW, ECF/native HDF5, cold-cache
+reads, long-duration thermal behaviour, and real IMX636 traffic remain to be
+measured after the camera SDK and udev access are available.

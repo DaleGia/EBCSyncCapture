@@ -21,6 +21,9 @@ Performance, loss and recording-health labels are defined in
 [the integrity semantics](docs/PERFORMANCE_INTEGRITY.md).
 RAW/HDF5 directory publication and incomplete-output recovery are documented in
 [the recording session lifecycle](docs/RECORDING_SESSIONS.md).
+The compact event layout, clock tables and reader contract for the native
+scientific HDF5 candidate are documented in
+[the scientific HDF5 format](docs/SCIENTIFIC_HDF5.md).
 
 ## Hardware-independent build
 
