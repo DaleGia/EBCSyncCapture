@@ -57,6 +57,11 @@ if(BUILD_TESTING)
     target_compile_options(ebc_bias_controller_test PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME automatic_bias_controller COMMAND ebc_bias_controller_test)
 
+    add_executable(ebc_spatiotemporal_detector_test tests/spatiotemporal_detector_test.cpp)
+    target_link_libraries(ebc_spatiotemporal_detector_test PRIVATE ebc_acquisition)
+    target_compile_options(ebc_spatiotemporal_detector_test PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME spatiotemporal_detector COMMAND ebc_spatiotemporal_detector_test)
+
     add_executable(ebc_pps_sync_test tests/pps_sync_test.cpp PPSSync.cpp)
     target_compile_features(ebc_pps_sync_test PRIVATE cxx_std_17)
     target_compile_options(ebc_pps_sync_test PRIVATE -Wall -Wextra -Wpedantic)
@@ -67,6 +72,10 @@ endif()
 
 if(EBC_BUILD_OFFLINE)
     add_subdirectory(offline)
+
+    add_executable(ebc_detection_bench tools/detection_bench.cpp)
+    target_link_libraries(ebc_detection_bench PRIVATE ebc_acquisition)
+    target_compile_options(ebc_detection_bench PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
 if(EBC_BUILD_APP OR EBC_BUILD_CAMERA_TOOLS)
