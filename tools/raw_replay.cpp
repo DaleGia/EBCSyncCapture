@@ -1,11 +1,17 @@
 #include "acquisition/bounded_queue.hpp"
 #include "replay/replay.hpp"
 
+#include <metavision/hal/device/device.h>
+#include <metavision/hal/device/device_discovery.h>
+#include <metavision/hal/facilities/i_event_decoder.h>
+#include <metavision/hal/facilities/i_events_stream.h>
+#include <metavision/hal/facilities/i_events_stream_decoder.h>
+#include <metavision/hal/facilities/i_geometry.h>
+#include <metavision/hal/utils/raw_file_config.h>
 #include <metavision/sdk/base/events/event_cd.h>
 #include <metavision/sdk/base/events/event_ext_trigger.h>
-#include <metavision/sdk/driver/camera.h>
-#include <metavision/sdk/driver/file_config_hints.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -29,7 +35,10 @@ struct Options {
     double speed{1.0};
     bool shift_to_zero{false};
     std::size_t max_read_bytes{4 * 1024 * 1024};
-    std::size_t queue_blocks{64};
+    // HAL decoders may emit many small callbacks from one raw input buffer.
+    // Keep a generous block bound while the independent byte bound prevents
+    // unbounded event memory growth.
+    std::size_t queue_blocks{4096};
     std::size_t queue_bytes{512 * 1024 * 1024};
     std::int64_t worker_delay_us{0};
 };
@@ -125,14 +134,28 @@ void hash_value(std::uint64_t &hash, std::uint64_t value) {
 int main(int argc, char **argv) {
     try {
         const auto options = parse(argc, argv);
-        const bool sdk_realtime = options.pace == "realtime";
-        auto hints = Metavision::FileConfigHints()
-                         .real_time_playback(sdk_realtime)
-                         .time_shift(options.shift_to_zero)
-                         .max_read_per_op(options.max_read_bytes);
-        auto camera = Metavision::Camera::from_file(options.input.string(), hints);
-        const auto width = camera.geometry().width();
-        const auto height = camera.geometry().height();
+        Metavision::RawFileConfig file_config;
+        file_config.do_time_shifting_ = options.shift_to_zero;
+        file_config.build_index_ = false;
+        // OpenEB expresses the read size as a count of four-byte RAW events.
+        file_config.n_events_to_read_ =
+            std::max<std::size_t>(1, options.max_read_bytes / 4);
+        auto device = Metavision::DeviceDiscovery::open_raw_file(
+            options.input.string(), file_config);
+        if (!device) {
+            throw std::runtime_error("could not open RAW file");
+        }
+        auto *stream = device->get_facility<Metavision::I_EventsStream>();
+        auto *stream_decoder =
+            device->get_facility<Metavision::I_EventsStreamDecoder>();
+        auto *geometry = device->get_facility<Metavision::I_Geometry>();
+        auto *cd_decoder =
+            device->get_facility<Metavision::I_EventDecoder<Metavision::EventCD>>();
+        if (!stream || !stream_decoder || !geometry || !cd_decoder) {
+            throw std::runtime_error("RAW file lacks required HAL facilities");
+        }
+        const auto width = geometry->get_width();
+        const auto height = geometry->get_height();
         if (width <= 0 || height <= 0 ||
             width > std::numeric_limits<std::uint16_t>::max() ||
             height > std::numeric_limits<std::uint16_t>::max()) {
@@ -152,7 +175,10 @@ int main(int argc, char **argv) {
             });
 
         std::unique_ptr<ebc::replay::Pacer> pacer;
-        if (options.pace == "scaled") {
+        if (options.pace == "realtime") {
+            pacer = std::make_unique<ebc::replay::Pacer>(
+                ebc::replay::PaceMode::ScaledRealtime, 1.0);
+        } else if (options.pace == "scaled") {
             pacer = std::make_unique<ebc::replay::Pacer>(
                 ebc::replay::PaceMode::ScaledRealtime, options.speed);
         } else if (options.pace == "step") {
@@ -163,11 +189,7 @@ int main(int argc, char **argv) {
                 });
         }
 
-        std::atomic<bool> runtime_error{false};
-        camera.add_runtime_error_callback([&](const Metavision::CameraException &) {
-            runtime_error.store(true);
-        });
-        camera.cd().add_callback(
+        cd_decoder->add_event_buffer_callback(
             [&](const Metavision::EventCD *begin, const Metavision::EventCD *end) {
                 if (begin == end) {
                     return;
@@ -190,8 +212,10 @@ int main(int argc, char **argv) {
 
         std::atomic<std::uint64_t> trigger_count{0};
         std::atomic<std::uint64_t> unassociated_triggers{0};
-        try {
-            camera.ext_trigger().add_callback(
+        auto *trigger_decoder = device->get_facility<
+            Metavision::I_EventDecoder<Metavision::EventExtTrigger>>();
+        if (trigger_decoder) {
+            trigger_decoder->add_event_buffer_callback(
                 [&](const Metavision::EventExtTrigger *begin,
                     const Metavision::EventExtTrigger *end) {
                     std::lock_guard<std::mutex> guard(source_mutex);
@@ -204,8 +228,6 @@ int main(int argc, char **argv) {
                         ++trigger_count;
                     }
                 });
-        } catch (const Metavision::CameraException &) {
-            // RAW formats without an external-trigger facility remain valid CD sources.
         }
 
         std::thread worker([&] {
@@ -224,11 +246,22 @@ int main(int argc, char **argv) {
             }
         });
         try {
-            camera.start();
-            while (camera.is_running()) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            stream->start();
+            while (true) {
+                const short available = stream->wait_next_buffer();
+                if (available < 0) {
+                    break;
+                }
+                if (available == 0) {
+                    continue;
+                }
+                const auto buffer = stream->get_latest_raw_data();
+                stream_decoder->decode(buffer->data(),
+                                       buffer->data() + buffer->size());
             }
+            stream->stop();
         } catch (...) {
+            stream->stop();
             queue.close();
             worker.join();
             throw;
@@ -249,8 +282,7 @@ int main(int argc, char **argv) {
                   << trigger_count.load() << " unassociated_triggers="
                   << unassociated_triggers.load() << " queue_high_water_blocks="
                   << metrics.high_water_blocks << " loss_intervals=" << losses.size()
-                  << " hash=" << hash
-                  << " runtime_error=" << runtime_error.load() << '\n';
+                  << " hash=" << hash << '\n';
         for (const auto &loss : losses) {
             std::cerr << "loss segment=" << loss.segment
                       << " first_sequence=" << loss.first_sequence
@@ -261,7 +293,7 @@ int main(int argc, char **argv) {
                       << " last_camera_us=" << loss.last_camera_us << '\n';
         }
 
-        if (runtime_error.load() || metrics.rejected_events != 0 ||
+        if (metrics.rejected_events != 0 ||
             written_events != metrics.accepted_events) {
             return EXIT_FAILURE;
         }

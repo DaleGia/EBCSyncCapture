@@ -8,10 +8,11 @@ covered in CI even when a camera SDK is unavailable.
 ## Timestamp policy
 
 `ebc_raw_replay` defaults to `--time-shift preserve`. This passes
-`FileConfigHints.time_shift(false)` to OpenEB and retains decoded camera-local
-timestamps. `--time-shift zero` requests OpenEB's per-file decoder shift and is
-provided only for explicit comparison with older workflows. A shifted replay is
-not a substitute for the original camera-local timestamp.
+`RawFileConfig::do_time_shifting_ = false` directly to the HAL file decoder and
+retains decoded camera-local timestamps. `--time-shift zero` explicitly enables
+OpenEB's per-file decoder shift and is provided only for comparison with older
+workflows. A shifted replay is not a substitute for the original camera-local
+timestamp.
 
 Any backwards decoded timestamp starts a new timing segment. Source event
 indices remain observation-wide and increasing. Logical detection bins are
@@ -29,10 +30,12 @@ After installing OpenEB/Metavision and building the camera tools:
   --time-shift preserve --pace fast --max-read-bytes 4194304
 ```
 
-The tool reports decoded, queue-accepted, queue-rejected and consumed event
-counts, segments, external triggers, queue high-water mark and an event hash. It
-returns failure on a decoder runtime error, any queue rejection, or a consumed
-count mismatch. It does not write beside or modify the source RAW file.
+The tool uses HAL directly rather than the high-level camera driver, so headless
+replay does not acquire the camera application's OpenCV/UI dependency chain. It
+reports decoded, queue-accepted, queue-rejected and consumed event counts,
+segments, external triggers, queue high-water mark and an event hash. It returns
+failure on a decode exception, any queue rejection, or a consumed count
+mismatch. It does not write beside or modify the source RAW file.
 
 To check decoder callback-boundary invariance, run the same file with several
 read sizes and compare decoded count, segment table and hash:
@@ -43,10 +46,14 @@ read sizes and compare decoded count, segment table and hash:
 ./build/ebc_raw_replay /private/path/observation.raw --max-read-bytes 4194304
 ```
 
-Use `--pace realtime` for SDK real-time playback, `--pace scaled --speed 10`
+Use `--pace realtime` for timestamp-paced playback, `--pace scaled --speed 10`
 for ten-times accelerated replay, and `--pace step` to advance one decoded
 callback per Enter key. `--pace fast` is unpaced. The read size controls decoder
 I/O and is not guaranteed to produce an exact event count per callback.
+
+The default queue permits 4096 blocks and 512 MiB. HAL can emit many small
+decoded callbacks from one input buffer, so both independent bounds are needed:
+the block limit bounds object overhead and the byte limit bounds event storage.
 
 Queue pressure can be reproduced without a camera by combining a deliberately
 small queue with a worker delay. Rejections are expected and make the command
@@ -85,12 +92,15 @@ This scenario tests software behaviour. It is not evidence of astronomical
 sensitivity, camera transport completeness, PPS accuracy or on-sky false-alarm
 rate.
 
-## Pending physical checks
+## Physical validation
 
-The OpenEB RAW adapter passes a C++17 `-Werror` syntax check against the pinned
-4.6.2 headers. It has not yet decoded a local RAW file because the host SDK and
-camera permissions are not installed for the current user. Once available,
-repeat boundary/hash comparisons on native IMX636 RAW, compare decoder shift
-policies, replay external triggers, and feed the output through simultaneous
-RAW/scientific-HDF5 validation.
+The direct-HAL adapter was exercised against an IMX636 RAW file recorded on
+this host. Twenty unpaced runs (ten preserve-time and ten shifted) each decoded,
+accepted and consumed all 818,853 CD events with zero loss intervals. Event
+hashes were deterministic within each timestamp policy. The preserve-time hash
+was `6064897453840454685`; the deliberately shifted hash was
+`6698865423895468029`.
 
+The overload audit was also reproduced using a deliberately constrained queue:
+rejections produced explicit loss intervals and a failing exit status. External
+trigger replay and simultaneous RAW/scientific-HDF5 comparison remain pending.
