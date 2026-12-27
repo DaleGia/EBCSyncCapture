@@ -37,6 +37,11 @@ if(BUILD_TESTING)
     target_compile_options(ebc_event_transport_test PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME event_transport COMMAND ebc_event_transport_test)
 
+    add_executable(ebc_performance_monitor_test tests/performance_monitor_test.cpp)
+    target_link_libraries(ebc_performance_monitor_test PRIVATE ebc_acquisition Threads::Threads)
+    target_compile_options(ebc_performance_monitor_test PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME performance_monitor COMMAND ebc_performance_monitor_test)
+
     add_executable(ebc_pps_sync_test tests/pps_sync_test.cpp PPSSync.cpp)
     target_compile_features(ebc_pps_sync_test PRIVATE cxx_std_17)
     target_compile_options(ebc_pps_sync_test PRIVATE -Wall -Wextra -Wpedantic)
