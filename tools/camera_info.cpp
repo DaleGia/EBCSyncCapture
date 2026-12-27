@@ -1,3 +1,5 @@
+#include <cstdint>
+
 #include <metavision/hal/facilities/i_hw_identification.h>
 #include <metavision/hal/facilities/i_ll_biases.h>
 #include <metavision/hal/facilities/i_trigger_in.h>
@@ -5,7 +7,6 @@
 
 #include <atomic>
 #include <chrono>
-#include <cstdint>
 #include <cstdlib>
 #include <exception>
 #include <iostream>
@@ -69,8 +70,8 @@ int main(int argc, char **argv) {
                   << "integrator=" << config.integrator << '\n'
                   << "encoding=" << config.data_encoding_format << '\n'
                   << "firmware=" << config.firmware_version << '\n'
-                  << "geometry=" << camera.geometry().get_width() << 'x'
-                  << camera.geometry().get_height() << '\n';
+                  << "geometry=" << camera.geometry().width() << 'x'
+                  << camera.geometry().height() << '\n';
 
         auto &device = camera.get_device();
         if (auto *hardware = device.get_facility<Metavision::I_HW_Identification>()) {
@@ -100,7 +101,11 @@ int main(int argc, char **argv) {
                               << recommended.second << '\n'
                               << "bias." << item.first << ".allowed=" << allowed.first << ':' << allowed.second
                               << '\n'
-                              << "bias." << item.first << ".modifiable=" << info.is_modifiable() << '\n';
+                              << "bias." << item.first << ".modifiable=" << info.is_modifiable() << '\n'
+                              << "bias." << item.first << ".category=" << info.get_category() << '\n'
+                              << "bias." << item.first << ".description=" << info.get_description() << '\n'
+                              << "bias." << item.first
+                              << ".automatic_rate_direction=unverified\n";
                 }
             }
         } else {
