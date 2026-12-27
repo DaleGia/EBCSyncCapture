@@ -15,6 +15,8 @@ development machine are recorded in
 [the hardware audit](docs/HARDWARE_AUDIT_2026-12-27.md).
 The timestamp domains, PPS association rules and current validation limits are
 documented in [the timing architecture](docs/TIMING.md).
+The immutable event-block, bounded-queue and unfiltered-history guarantees are
+described in [the acquisition pipeline](docs/ACQUISITION_PIPELINE.md).
 
 ## Hardware-independent build
 

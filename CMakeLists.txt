@@ -32,6 +32,11 @@ if(BUILD_TESTING)
     target_compile_options(ebc_lifecycle_test PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME acquisition_lifecycle COMMAND ebc_lifecycle_test)
 
+    add_executable(ebc_event_transport_test tests/event_transport_test.cpp)
+    target_link_libraries(ebc_event_transport_test PRIVATE ebc_acquisition Threads::Threads)
+    target_compile_options(ebc_event_transport_test PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME event_transport COMMAND ebc_event_transport_test)
+
     add_executable(ebc_pps_sync_test tests/pps_sync_test.cpp PPSSync.cpp)
     target_compile_features(ebc_pps_sync_test PRIVATE cxx_std_17)
     target_compile_options(ebc_pps_sync_test PRIVATE -Wall -Wextra -Wpedantic)
