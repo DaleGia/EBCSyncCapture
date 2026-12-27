@@ -158,11 +158,18 @@ private:
         }
         const auto first = events.front().camera_us;
         const auto last = events.back().camera_us;
+        // A callback boundary is not a coverage gap. With sequential decoder
+        // input, the absence of events between the previous callback's last
+        // event and this callback's first event is itself known information.
+        // Start a new coverage interval only when a new timing segment starts.
+        const auto coverage_begin =
+            current_sequence_ == 0 ? first : previous_output_coverage_end_us_;
         sink_(std::make_shared<const EventBlock>(
             BlockMetadata{current_segment_, current_sequence_++, first_source,
-                          first, last, receipt_monotonic_ns,
+                          coverage_begin, last, receipt_monotonic_ns,
                           options_.sensor_width, options_.sensor_height},
             events));
+        previous_output_coverage_end_us_ = last;
     }
 
     ReplayOptions options_;
@@ -174,6 +181,7 @@ private:
     std::uint64_t current_sequence_{0};
     std::int64_t current_decoded_origin_us_{0};
     std::int64_t previous_decoded_us_{0};
+    std::int64_t previous_output_coverage_end_us_{0};
     bool have_segment_{false};
     bool have_previous_{false};
 };

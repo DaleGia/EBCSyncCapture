@@ -1,4 +1,5 @@
 #include "acquisition/bounded_queue.hpp"
+#include "acquisition/ring_buffer.hpp"
 #include "replay/fault_scenario.hpp"
 #include "replay/replay.hpp"
 
@@ -11,6 +12,7 @@ using ebc::acquisition::BoundedEventQueue;
 using ebc::acquisition::Event;
 using ebc::acquisition::EventBlockRef;
 using ebc::acquisition::PushResult;
+using ebc::acquisition::UnfilteredRingBuffer;
 using ebc::replay::LogicalBin;
 using ebc::replay::LogicalBinner;
 using ebc::replay::PaceMode;
@@ -165,6 +167,18 @@ int main() {
     require(one_callback.bins == one_event_callbacks.bins &&
                 one_callback.bins == irregular_callbacks.bins,
             "logical bins are invariant to replay callback boundaries");
+    UnfilteredRingBuffer one_event_ring(10'000, 1 << 20);
+    for (const auto &block : one_event_callbacks.blocks) {
+        if (block->metadata().segment == 0) {
+            one_event_ring.append(block);
+        }
+    }
+    const auto callback_independent_window =
+        one_event_ring.select_half_open(0, 100, 2501);
+    require(callback_independent_window.software_coverage_complete &&
+                !callback_independent_window.known_gap &&
+                callback_independent_window.blocks.size() == 6,
+            "decoder callback boundaries do not create false coverage gaps");
     require(one_callback.segments.size() == 2 &&
                 one_callback.segments[0].decoded_origin_us == 100 &&
                 one_callback.segments[0].first_source_index == 0 &&

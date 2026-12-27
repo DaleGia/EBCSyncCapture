@@ -21,6 +21,11 @@ callback boundaries. External-trigger events are retained with their assigned
 segment; a trigger that arrives before a segment can be associated is counted
 as unassociated rather than silently paired.
 
+Software coverage is continuous between sequential decoded callbacks in the
+same segment. A callback boundary is an implementation detail, not evidence of
+missing time or events. Only an explicit queue/ring rejection, source-index gap,
+segment boundary or known transport fault makes coverage incomplete.
+
 ## RAW commands
 
 After installing OpenEB/Metavision and building the camera tools:
