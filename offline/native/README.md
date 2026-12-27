@@ -37,7 +37,10 @@ EBC-stream-1 uses HDF5 packet tables, independent of the parent Python format. e
 indices, explicit empty coverage, timing segments, PPS/GNSS/system observations,
 configuration histories and detection ranges. See
 [`../../docs/SCIENTIFIC_HDF5.md`](../../docs/SCIENTIFIC_HDF5.md) for its exact
-contract and current physical-validation limits.
+contract and current physical-validation limits. The writer also accepts exact
+offset slices of immutable acquisition blocks for unfiltered triggered output;
+the half-open bin, overlap and integrity contract is documented in
+[`../../docs/TRIGGERED_RECORDING.md`](../../docs/TRIGGERED_RECORDING.md).
 
 Run a bounded local storage benchmark with, for example:
 

@@ -47,11 +47,13 @@ int main(int argc, char **argv) {
         writer.add_statistics(70'000, 6, 6, 6, 500, 750, 4096, 0);
         writer.add_candidate(0, 70'000, 914, 605, 80, 24, 10'000, 1);
         writer.add_event_range(0, 0, 90'000, 0, 12);
-        writer.append(block(0, 0, 0, 0, 65'536,
-                            {{0, 0, 0, 0},
-                             {0, 1279, 719, 1},
-                             {65'535, 10, 20, 1},
-                             {65'536, 11, 21, 0}}));
+        const auto sliced = block(0, 0, 0, 0, 65'536,
+                                  {{0, 0, 0, 0},
+                                   {0, 1279, 719, 1},
+                                   {65'535, 10, 20, 1},
+                                   {65'536, 11, 21, 0}});
+        writer.append_slice(sliced, 0, 2, 0, 65'536);
+        writer.append_slice(sliced, 2, 4, 0, 65'536);
         writer.append(block(0, 1, 10, 70'000, 70'000,
                             {{70'000, 914, 605, 1}, {70'000, 914, 605, 0}}));
         writer.append_empty_coverage(0, 12, 80'000, 90'000);

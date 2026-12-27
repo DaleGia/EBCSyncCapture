@@ -24,6 +24,9 @@ RAW/HDF5 directory publication and incomplete-output recovery are documented in
 The compact event layout, clock tables and reader contract for the native
 scientific HDF5 candidate are documented in
 [the scientific HDF5 format](docs/SCIENTIFIC_HDF5.md).
+Exact half-open bin selection, overlap merging and full-sensor event recovery
+are documented in
+[the triggered recording contract](docs/TRIGGERED_RECORDING.md).
 RAW decoder policy, pacing, callback-boundary comparison and deterministic
 fault injection are documented in
 [the replay and fault guide](docs/REPLAY_AND_FAULTS.md).

@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -143,8 +144,19 @@ public:
 
     PinnedWindow select(std::uint64_t segment, std::int64_t begin_us,
                         std::int64_t end_us) {
-        if (begin_us < 0 || end_us < begin_us) {
+        if (begin_us < 0 || end_us < begin_us ||
+            end_us == std::numeric_limits<std::int64_t>::max()) {
             throw std::invalid_argument("invalid ring selection interval");
+        }
+        return select_half_open(segment, begin_us, end_us + 1);
+    }
+
+    // Scientific recording uses half-open intervals throughout. This avoids
+    // double-writing events exactly on adjacent bin boundaries.
+    PinnedWindow select_half_open(std::uint64_t segment, std::int64_t begin_us,
+                                  std::int64_t end_exclusive_us) {
+        if (begin_us < 0 || end_exclusive_us <= begin_us) {
+            throw std::invalid_argument("invalid half-open ring selection interval");
         }
         std::lock_guard<std::mutex> guard(mutex_);
         PinnedWindow result;
@@ -152,23 +164,41 @@ public:
             const auto &metadata = block->metadata();
             if (metadata.segment == segment &&
                 metadata.software_coverage_end_us >= begin_us &&
-                metadata.software_coverage_begin_us <= end_us) {
+                metadata.software_coverage_begin_us < end_exclusive_us) {
                 result.pinned_bytes += block->storage_bytes();
                 result.blocks.push_back(block);
             }
         }
         for (const auto &gap : gaps_) {
             if (gap.segment == segment && gap.last_camera_us >= begin_us &&
-                gap.first_camera_us <= end_us) {
+                gap.first_camera_us < end_exclusive_us) {
                 result.known_gap = true;
                 break;
             }
         }
         if (!result.blocks.empty()) {
+            auto covered_through = begin_us;
+            for (const auto &block : result.blocks) {
+                const auto &metadata = block->metadata();
+                if (metadata.software_coverage_begin_us > covered_through) {
+                    result.known_gap = true;
+                    break;
+                }
+                if (metadata.software_coverage_end_us ==
+                    std::numeric_limits<std::int64_t>::max()) {
+                    covered_through = metadata.software_coverage_end_us;
+                } else {
+                    covered_through = std::max(
+                        covered_through, metadata.software_coverage_end_us + 1);
+                }
+                if (covered_through >= end_exclusive_us) {
+                    break;
+                }
+            }
             result.software_coverage_complete =
                 !result.known_gap &&
                 result.blocks.front()->metadata().software_coverage_begin_us <= begin_us &&
-                result.blocks.back()->metadata().software_coverage_end_us >= end_us;
+                covered_through >= end_exclusive_us;
         }
 
         std::vector<const EventBlock *> leased_blocks;

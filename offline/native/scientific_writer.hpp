@@ -125,27 +125,49 @@ public:
     }
 
     void append(const EventBlockRef &block) {
+        if (!block) {
+            throw std::invalid_argument("cannot append a null event block");
+        }
+        append_slice(block, 0, block->events().size(),
+                     block->metadata().software_coverage_begin_us,
+                     block->metadata().software_coverage_end_us);
+    }
+
+    void append_slice(const EventBlockRef &block, std::size_t begin_offset,
+                      std::size_t end_offset, std::int64_t coverage_begin_us,
+                      std::int64_t coverage_end_us) {
         ensure_open();
         if (!block || block->metadata().sensor_width != width_ ||
-            block->metadata().sensor_height != height_) {
+            block->metadata().sensor_height != height_ || begin_offset >= end_offset ||
+            end_offset > block->events().size() || coverage_begin_us < 0 ||
+            coverage_end_us < coverage_begin_us ||
+            coverage_begin_us < block->metadata().software_coverage_begin_us ||
+            coverage_end_us > block->metadata().software_coverage_end_us ||
+            (block && begin_offset < block->events().size() &&
+             (block->events()[begin_offset].camera_us < coverage_begin_us ||
+              block->events()[end_offset - 1].camera_us > coverage_end_us))) {
             throw std::invalid_argument("event block does not match HDF5 geometry");
         }
         auto *segment = find_segment(block->metadata().segment);
-        if (!segment || block->metadata().first_event_index < segment->first_source ||
-            block->end_event_index() > segment->last_source_exclusive ||
+        const auto first_source_index =
+            block->metadata().first_event_index + begin_offset;
+        const auto last_source_index_exclusive =
+            block->metadata().first_event_index + end_offset;
+        const auto &events = block->events();
+        if (!segment || first_source_index < segment->first_source ||
+            last_source_index_exclusive > segment->last_source_exclusive ||
             (have_source_events_ &&
-             block->metadata().first_event_index < last_source_exclusive_) ||
-            block->first_camera_us() < segment->origin_camera_us ||
+             first_source_index < last_source_exclusive_) ||
+            events[begin_offset].camera_us < segment->origin_camera_us ||
             (segment->last_camera_us >= 0 &&
-             block->first_camera_us() < segment->last_camera_us)) {
+             events[begin_offset].camera_us < segment->last_camera_us)) {
             throw std::invalid_argument("event block is outside its timing segment");
         }
-        const auto &events = block->events();
-        std::size_t begin = 0;
-        while (begin < events.size()) {
+        std::size_t begin = begin_offset;
+        while (begin < end_offset) {
             const auto base = events[begin].camera_us;
             std::size_t end = begin + 1;
-            while (end < events.size() && events[end].camera_us - base < nominal_block_us_ &&
+            while (end < end_offset && events[end].camera_us - base < nominal_block_us_ &&
                    events[end].camera_us - base <= 65'535) {
                 ++end;
             }
@@ -162,13 +184,12 @@ public:
             blocks_->add({to_i64(block->metadata().segment), to_i64(event_offset_),
                           to_i64(block->metadata().first_event_index + begin),
                           to_i64(end - begin), base,
-                          block->metadata().software_coverage_begin_us,
-                          block->metadata().software_coverage_end_us});
+                          coverage_begin_us, coverage_end_us});
             event_offset_ += end - begin;
             begin = end;
         }
-        segment->last_camera_us = block->last_camera_us();
-        last_source_exclusive_ = block->end_event_index();
+        segment->last_camera_us = events[end_offset - 1].camera_us;
+        last_source_exclusive_ = last_source_index_exclusive;
         have_source_events_ = true;
     }
 
