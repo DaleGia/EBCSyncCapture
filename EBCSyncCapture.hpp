@@ -13,9 +13,11 @@
 /*****************************************************************************/
 #include <iostream>
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include "GNSS.hpp"
 #include "PPSSync.hpp"
+#include "recording/session.hpp"
 #include "GUIControl.hpp"
 #include <metavision/sdk/driver/camera.h>
 
@@ -53,6 +55,7 @@ private:
     std::string currentRootSavePath;
     std::string currentSavePath;
     std::string currentSaveName;
+    std::unique_ptr<ebc::recording::ObservationSession> recordingSession;
 
 
     GNSS gnss;

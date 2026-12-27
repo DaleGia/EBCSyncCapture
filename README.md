@@ -19,6 +19,8 @@ The immutable event-block, bounded-queue and unfiltered-history guarantees are
 described in [the acquisition pipeline](docs/ACQUISITION_PIPELINE.md).
 Performance, loss and recording-health labels are defined in
 [the integrity semantics](docs/PERFORMANCE_INTEGRITY.md).
+RAW/HDF5 directory publication and incomplete-output recovery are documented in
+[the recording session lifecycle](docs/RECORDING_SESSIONS.md).
 
 ## Hardware-independent build
 

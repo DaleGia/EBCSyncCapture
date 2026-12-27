@@ -1,0 +1,332 @@
+#pragma once
+
+#include <cerrno>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <limits>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <system_error>
+#include <utility>
+
+#include <fcntl.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE (1 << 0)
+#endif
+
+namespace ebc::recording {
+
+struct ObservationMetadata {
+    std::string camera_serial;
+    std::string camera_firmware;
+    std::string event_encoding;
+    std::uint16_t sensor_width{0};
+    std::uint16_t sensor_height{0};
+    std::string software_version;
+    std::string git_commit;
+    std::string target;
+    std::string telescope;
+    std::string filter;
+};
+
+class ObservationSession final {
+public:
+    ObservationSession(const std::filesystem::path &root, std::int64_t start_utc_ns,
+                       ObservationMetadata metadata, std::uintmax_t minimum_free_bytes = 0)
+        : root_(root), start_utc_ns_(start_utc_ns), metadata_(std::move(metadata)) {
+        if (root_.empty() || start_utc_ns_ < 0) {
+            throw std::invalid_argument("invalid observation session request");
+        }
+        std::error_code error;
+        if (!std::filesystem::is_directory(root_, error) || error) {
+            throw std::runtime_error("recording root is not an accessible directory");
+        }
+        const auto space = std::filesystem::space(root_, error);
+        if (error) {
+            throw std::runtime_error("cannot query recording filesystem: " + error.message());
+        }
+        if (space.available < minimum_free_bytes) {
+            throw std::runtime_error("insufficient free space for recording admission");
+        }
+
+        allocate_unique_directory();
+        try {
+            create_logs();
+            write_status("active", -1, {});
+        } catch (...) {
+            try {
+                write_status("failed", -1, "session initialisation failed");
+            } catch (...) {
+            }
+            throw;
+        }
+    }
+
+    ~ObservationSession() {
+        if (active_) {
+            try {
+                write_status("interrupted", -1, "session destroyed before finalisation");
+            } catch (...) {
+            }
+        }
+    }
+
+    ObservationSession(const ObservationSession &) = delete;
+    ObservationSession &operator=(const ObservationSession &) = delete;
+    ObservationSession(ObservationSession &&) = delete;
+    ObservationSession &operator=(ObservationSession &&) = delete;
+
+    const std::string &name() const noexcept { return name_; }
+    const std::filesystem::path &working_directory() const noexcept { return partial_path_; }
+    const std::filesystem::path &final_directory() const noexcept { return final_path_; }
+    std::filesystem::path raw_path() const { return partial_path_ / (name_ + ".raw"); }
+    std::filesystem::path hdf5_path() const { return partial_path_ / (name_ + ".h5"); }
+
+    std::filesystem::path log_path(const std::string &name) const {
+        if (name.empty() || name.find('/') != std::string::npos ||
+            name.find("..") != std::string::npos) {
+            throw std::invalid_argument("invalid log name");
+        }
+        return partial_path_ / (name + ".csv");
+    }
+
+    void require_free_space(std::uintmax_t required_bytes) const {
+        std::error_code error;
+        const auto space = std::filesystem::space(partial_path_, error);
+        if (error || space.available < required_bytes) {
+            throw std::runtime_error(error ? "disk-space query failed: " + error.message()
+                                           : "recording filesystem free-space threshold reached");
+        }
+    }
+
+    void mark_failed(const std::string &reason, std::int64_t end_utc_ns = -1) {
+        if (!active_) {
+            throw std::logic_error("observation session is not active");
+        }
+        write_status("failed", end_utc_ns, reason);
+        active_ = false;
+    }
+
+    void finalize(std::int64_t end_utc_ns) {
+        if (!active_ || end_utc_ns < start_utc_ns_) {
+            throw std::logic_error("invalid observation finalisation");
+        }
+        write_status("finalizing", end_utc_ns, {});
+        atomic_rename_no_replace(partial_path_, final_path_);
+        partial_path_ = final_path_;
+        sync_directory(root_);
+        write_status("complete", end_utc_ns, {});
+        active_ = false;
+    }
+
+private:
+    static std::string escape_json(const std::string &value) {
+        std::ostringstream result;
+        for (const unsigned char character : value) {
+            switch (character) {
+            case '"':
+                result << "\\\"";
+                break;
+            case '\\':
+                result << "\\\\";
+                break;
+            case '\b':
+                result << "\\b";
+                break;
+            case '\f':
+                result << "\\f";
+                break;
+            case '\n':
+                result << "\\n";
+                break;
+            case '\r':
+                result << "\\r";
+                break;
+            case '\t':
+                result << "\\t";
+                break;
+            default:
+                if (character < 0x20) {
+                    result << "\\u" << std::hex << std::setw(4) << std::setfill('0')
+                           << static_cast<int>(character) << std::dec;
+                } else {
+                    result << character;
+                }
+            }
+        }
+        return result.str();
+    }
+
+    static std::string utc_name(std::int64_t utc_ns) {
+        const auto seconds = static_cast<time_t>(utc_ns / 1'000'000'000LL);
+        const auto nanoseconds = utc_ns % 1'000'000'000LL;
+        std::tm utc{};
+        if (gmtime_r(&seconds, &utc) == nullptr) {
+            throw std::runtime_error("UTC timestamp is outside platform range");
+        }
+        std::ostringstream result;
+        result << std::put_time(&utc, "%Y%m%dT%H%M%S") << '.' << std::setw(9)
+               << std::setfill('0') << nanoseconds << 'Z';
+        return result.str();
+    }
+
+    static void sync_file(const std::filesystem::path &path) {
+        const int descriptor = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (descriptor < 0) {
+            throw std::runtime_error("cannot open file for sync: " +
+                                     std::string(std::strerror(errno)));
+        }
+        const int result = ::fsync(descriptor);
+        const int saved_errno = errno;
+        ::close(descriptor);
+        if (result != 0) {
+            throw std::runtime_error("cannot sync file: " +
+                                     std::string(std::strerror(saved_errno)));
+        }
+    }
+
+    static void sync_directory(const std::filesystem::path &path) {
+        const int descriptor = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (descriptor < 0) {
+            throw std::runtime_error("cannot open directory for sync: " +
+                                     std::string(std::strerror(errno)));
+        }
+        const int result = ::fsync(descriptor);
+        const int saved_errno = errno;
+        ::close(descriptor);
+        if (result != 0) {
+            throw std::runtime_error("cannot sync directory: " +
+                                     std::string(std::strerror(saved_errno)));
+        }
+    }
+
+    static void atomic_rename_no_replace(const std::filesystem::path &source,
+                                         const std::filesystem::path &destination) {
+#ifdef SYS_renameat2
+        if (::syscall(SYS_renameat2, AT_FDCWD, source.c_str(), AT_FDCWD,
+                      destination.c_str(), RENAME_NOREPLACE) == 0) {
+            return;
+        }
+        const int error = errno;
+        throw std::runtime_error("cannot publish observation without overwrite: " +
+                                 std::string(std::strerror(error)));
+#else
+        (void)source;
+        (void)destination;
+        throw std::runtime_error("atomic no-replace directory rename is unavailable");
+#endif
+    }
+
+    void allocate_unique_directory() {
+        const auto base = utc_name(start_utc_ns_);
+        for (unsigned suffix = 0; suffix < 10'000; ++suffix) {
+            std::ostringstream candidate;
+            candidate << base;
+            if (suffix != 0) {
+                candidate << '-' << std::setw(4) << std::setfill('0') << suffix;
+            }
+            name_ = candidate.str();
+            final_path_ = root_ / name_;
+            partial_path_ = root_ / (name_ + ".partial");
+            std::error_code error;
+            if (std::filesystem::exists(final_path_, error)) {
+                continue;
+            }
+            if (error) {
+                throw std::runtime_error("cannot inspect recording destination: " +
+                                         error.message());
+            }
+            if (std::filesystem::create_directory(partial_path_, error)) {
+                sync_directory(root_);
+                return;
+            }
+            if (error && error != std::errc::file_exists) {
+                throw std::runtime_error("cannot allocate recording directory: " +
+                                         error.message());
+            }
+        }
+        throw std::runtime_error("unable to allocate a unique observation name");
+    }
+
+    void create_logs() {
+        create_log("timing_segments",
+                   "segment,origin_camera_us,session_start_us,start_source_index,end_source_index");
+        create_log("pps",
+                   "segment,camera_us,receipt_monotonic_ns,utc_ns,uncertainty_ns,interval_us,jitter_us,quality,association_status");
+        create_log("gnss",
+                   "receipt_monotonic_ns,utc_ns,time_uncertainty_ns,mode,latitude_deg,longitude_deg,altitude_msl_m,time_valid,position_valid");
+        create_log("system_clock",
+                   "segment,source_index,camera_us,receipt_monotonic_ns,receipt_utc_ns,host_step_detected");
+        create_log("bias_history",
+                   "camera_us,receipt_monotonic_ns,bias_name,requested_value,readback_value,mode,reason");
+        create_log("detection_configuration",
+                   "camera_us,receipt_monotonic_ns,profile_name,profile_revision,json_sha256");
+        create_log("diagnostics",
+                   "receipt_monotonic_ns,segment,latest_camera_us,incoming_ev_s,processed_ev_s,written_ev_s,processing_lag_us,recording_lag_us,queue_fill,software_dropped_events,transport_dropped_events,transport_loss_known,recording_integrity");
+    }
+
+    void create_log(const std::string &name, const std::string &header) {
+        const auto path = log_path(name);
+        std::ofstream output(path, std::ios::out | std::ios::binary);
+        output.exceptions(std::ios::failbit | std::ios::badbit);
+        output << header << '\n';
+        output.flush();
+        output.close();
+        sync_file(path);
+    }
+
+    void write_status(const std::string &state, std::int64_t end_utc_ns,
+                      const std::string &reason) const {
+        const auto temporary = partial_path_ / "observation.json.tmp";
+        const auto status = partial_path_ / "observation.json";
+        std::ofstream output(temporary, std::ios::out | std::ios::binary | std::ios::trunc);
+        output.exceptions(std::ios::failbit | std::ios::badbit);
+        output << "{\n"
+               << "  \"schema\": \"EBC-observation-session-1\",\n"
+               << "  \"state\": \"" << escape_json(state) << "\",\n"
+               << "  \"name\": \"" << escape_json(name_) << "\",\n"
+               << "  \"start_utc_ns\": " << start_utc_ns_ << ",\n"
+               << "  \"end_utc_ns\": " << end_utc_ns << ",\n"
+               << "  \"camera_serial\": \"" << escape_json(metadata_.camera_serial) << "\",\n"
+               << "  \"camera_firmware\": \"" << escape_json(metadata_.camera_firmware) << "\",\n"
+               << "  \"event_encoding\": \"" << escape_json(metadata_.event_encoding) << "\",\n"
+               << "  \"sensor_width\": " << metadata_.sensor_width << ",\n"
+               << "  \"sensor_height\": " << metadata_.sensor_height << ",\n"
+               << "  \"software_version\": \"" << escape_json(metadata_.software_version) << "\",\n"
+               << "  \"git_commit\": \"" << escape_json(metadata_.git_commit) << "\",\n"
+               << "  \"target\": \"" << escape_json(metadata_.target) << "\",\n"
+               << "  \"telescope\": \"" << escape_json(metadata_.telescope) << "\",\n"
+               << "  \"filter\": \"" << escape_json(metadata_.filter) << "\",\n"
+               << "  \"reason\": \"" << escape_json(reason) << "\"\n"
+               << "}\n";
+        output.flush();
+        output.close();
+        sync_file(temporary);
+        std::error_code error;
+        std::filesystem::rename(temporary, status, error);
+        if (error) {
+            throw std::runtime_error("cannot commit observation status: " + error.message());
+        }
+        sync_directory(partial_path_);
+    }
+
+    std::filesystem::path root_;
+    std::filesystem::path partial_path_;
+    std::filesystem::path final_path_;
+    std::int64_t start_utc_ns_{0};
+    ObservationMetadata metadata_;
+    std::string name_;
+    bool active_{true};
+};
+
+} // namespace ebc::recording

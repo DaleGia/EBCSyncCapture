@@ -20,6 +20,7 @@
 #include <string>
 #include <cstdlib>
 #include <iomanip>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 
@@ -339,9 +340,29 @@ bool EBCSyncCapture::startRecording()
         std::cerr << "Failed to create recording directory" << std::endl;
         return false;
     }
-    else if(false == this->camera.start_recording(this->currentSaveName))
+    bool recordingStarted = false;
+    try
+    {
+        recordingStarted = this->camera.start_recording(this->currentSaveName);
+    }
+    catch (const std::exception &error)
+    {
+        std::cerr << "Metavision RAW writer threw while starting: " << error.what() << std::endl;
+    }
+    if (!recordingStarted)
     {
         std::cerr << "Failed to start recording" << std::endl;
+        if (this->recordingSession)
+        {
+            try
+            {
+                this->recordingSession->mark_failed("Metavision RAW writer failed to start");
+            }
+            catch (...)
+            {
+            }
+            this->recordingSession.reset();
+        }
         return false;
     }
     this->isRecordingEnabled.store(true);
@@ -353,15 +374,54 @@ bool EBCSyncCapture::stopRecording()
     bool ret;
     ret = true;
 
-    if(false == this->camera.stop_recording(this->currentSaveName))
+    bool recordingStopped = false;
+    try
+    {
+        recordingStopped = this->camera.stop_recording(this->currentSaveName);
+    }
+    catch (const std::exception &error)
+    {
+        std::cerr << "Metavision RAW writer threw while stopping: " << error.what() << std::endl;
+    }
+    if (!recordingStopped)
     {
         std::cerr << "Failed to stop recording" << std::endl;
         ret = false;
     }
     else
     {
-        this->isRecordingEnabled.store(false);
-        ret = true;
+        try
+        {
+            const auto endUtcNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                      std::chrono::system_clock::now().time_since_epoch())
+                                      .count();
+            if (!this->recordingSession)
+            {
+                throw std::logic_error("recording session metadata is missing");
+            }
+            this->recordingSession->finalize(endUtcNs);
+            this->recordingSession.reset();
+            this->isRecordingEnabled.store(false);
+            ret = true;
+        }
+        catch (const std::exception &error)
+        {
+            std::cerr << "RAW data stopped but observation finalisation failed: "
+                      << error.what() << std::endl;
+            if (this->recordingSession)
+            {
+                try
+                {
+                    this->recordingSession->mark_failed(error.what());
+                }
+                catch (...)
+                {
+                }
+                this->recordingSession.reset();
+            }
+            this->isRecordingEnabled.store(false);
+            ret = false;
+        }
     }
 
     return ret;
@@ -472,35 +532,37 @@ bool EBCSyncCapture::createRecordingDirectory()
         return false;
     }
 
-    const auto now = std::chrono::system_clock::now();
-    const auto now_c = std::chrono::system_clock::to_time_t(now);
-    const auto nanoseconds = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                 now.time_since_epoch())
-                                 .count() %
-                             1'000'000'000LL;
-    std::tm utc{};
-    gmtime_r(&now_c, &utc);
-    std::stringstream filename_stream;
-    filename_stream << std::put_time(&utc, "%Y%m%dT%H%M%S") << '.' << std::setfill('0')
-                    << std::setw(9) << nanoseconds << 'Z';
-
-    this->currentSavePath = this->currentRootSavePath + "/" + filename_stream.str();
-    this->currentSaveName = this->currentSavePath + "/" + filename_stream.str() + ".raw";
-    /* Create the images and detections subfolders */
-    std::error_code error;
-    if (true == std::filesystem::exists(this->currentSavePath, error))
+    try
     {
-        std::cerr << "Directory already exists: " << this->currentSavePath << std::endl;
+        const auto &configuration = this->camera.get_camera_configuration();
+        ebc::recording::ObservationMetadata metadata;
+        metadata.camera_serial = configuration.serial_number;
+        metadata.camera_firmware = configuration.firmware_version;
+        metadata.event_encoding = configuration.data_encoding_format;
+        if (this->camera.geometry().width() <= 0 || this->camera.geometry().height() <= 0 ||
+            this->camera.geometry().width() > std::numeric_limits<std::uint16_t>::max() ||
+            this->camera.geometry().height() > std::numeric_limits<std::uint16_t>::max())
+        {
+            throw std::runtime_error("camera geometry cannot be represented in metadata");
+        }
+        metadata.sensor_width = static_cast<std::uint16_t>(this->camera.geometry().width());
+        metadata.sensor_height = static_cast<std::uint16_t>(this->camera.geometry().height());
+        metadata.software_version = "0.2.0";
+        const auto startUtcNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::system_clock::now().time_since_epoch())
+                                    .count();
+        this->recordingSession = std::make_unique<ebc::recording::ObservationSession>(
+            this->currentRootSavePath, startUtcNs, std::move(metadata), 1ULL << 30);
+        this->currentSavePath = this->recordingSession->working_directory().string();
+        this->currentSaveName = this->recordingSession->raw_path().string();
+        return true;
+    }
+    catch (const std::exception &error)
+    {
+        std::cerr << "Could not allocate observation session: " << error.what() << std::endl;
+        this->recordingSession.reset();
         return false;
     }
-    else if (error || false == std::filesystem::create_directories(this->currentSavePath, error))
-    {
-        std::cerr << "Could not create directory " << this->currentSavePath << ": "
-                  << error.message() << std::endl;
-        return false;
-    }
-
-    return true;
 }
 
 

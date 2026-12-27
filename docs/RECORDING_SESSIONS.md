@@ -1,0 +1,35 @@
+# Recording session lifecycle
+
+Each observation is allocated as a unique UTC-nanosecond directory ending in
+`.partial`. The name is created atomically; rapid restarts at an identical UTC
+timestamp receive a numeric suffix. Existing final or partial observations are
+never reused.
+
+The active directory contains an `observation.json` state manifest, RAW/HDF5
+paths and CSV logs with explicit field names and units for timing segments,
+PPS, GNSS, host clock, bias history, detection configuration and performance
+diagnostics. Camera serial, firmware, event encoding, geometry, software
+version and optional observing metadata are stored in the manifest. Strings are
+JSON-escaped.
+
+Before allocation the filesystem is checked for an operator-configured free
+space reserve. Writers can repeat this check during acquisition. Empty/cancelled
+paths, non-directories, permission failures and insufficient space fail before
+a camera writer starts.
+
+On normal stop, all writers must be closed before `finalize`. The manifest is
+first changed to `finalizing`, flushed with its directory, and the complete
+directory is published with Linux `renameat2(RENAME_NOREPLACE)`. The manifest is
+then changed to `complete`. A collision can therefore never replace another
+observation. A crash in the small final-publication interval leaves a visible
+`finalizing` observation rather than a false complete result.
+
+Writer failures remain as `.partial` directories with state `failed` and a
+reason. Destruction without explicit finalisation records `interrupted`. The
+application must show both states as recording-integrity failures and must not
+automatically delete them; partial RAW data may still be scientifically useful.
+
+The current live GUI uses this session allocator for native RAW. Initial bias
+snapshots, trigger configuration and ongoing log rows still need to be wired
+from the camera workers, and disk-full/disconnect behaviour still requires live
+hardware validation.
