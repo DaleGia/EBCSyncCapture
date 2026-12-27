@@ -5,6 +5,7 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 source_dir="$root/openeb"
 build_dir="$root/build/openeb-4.6.2"
 prefix="$root/.local/metavision-4.6.2"
+compat_header="$root/cmake/openeb_4_6_compat.hpp"
 
 if [ ! -f "$source_dir/CMakeLists.txt" ]; then
     echo "OpenEB submodule missing; run git submodule update --init --recursive" >&2
@@ -16,7 +17,10 @@ if [ "$(git -C "$source_dir" rev-parse HEAD)" != "53b3618935f90dcc0f64993ccbb795
 fi
 
 cmake -S "$source_dir" -B "$build_dir" -DCMAKE_BUILD_TYPE=Release \
-    -DBUILD_TESTING=OFF -DCOMPILE_PYTHON3_BINDINGS=OFF \
+    -DBUILD_TESTING=OFF -DBUILD_SAMPLES=OFF \
+    -DCOMPILE_PYTHON3_BINDINGS=OFF -DUDEV_RULES_SYSTEM_INSTALL=OFF \
+    -DMETAVISION_SELECTED_MODULES="base;core;driver;ui" \
+    -DCMAKE_CXX_FLAGS="${CXXFLAGS:-} -include $compat_header" \
     -DCMAKE_INSTALL_PREFIX="$prefix"
 cmake --build "$build_dir" -j"$(nproc)"
 cmake --install "$build_dir"

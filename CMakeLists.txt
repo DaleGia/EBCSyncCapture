@@ -108,13 +108,18 @@ if(EBC_BUILD_APP OR EBC_BUILD_CAMERA_TOOLS)
     if(EBC_BUILD_APP)
         list(APPEND _metavision_components core ui)
     endif()
-    find_package(MetavisionSDK 4.6 REQUIRED COMPONENTS ${_metavision_components})
+    # OpenEB 4.6 generates a SamePatchVersion package configuration, so a
+    # two-component request (4.6) is rejected even by 4.6.2. Keep this exact
+    # version aligned with the pinned OpenEB submodule and IDS HAL ABI.
+    find_package(MetavisionSDK 4.6.2 EXACT REQUIRED COMPONENTS ${_metavision_components})
 endif()
 
 if(EBC_BUILD_CAMERA_TOOLS)
+    find_package(MetavisionHAL 4.6.2 EXACT REQUIRED)
+
     add_executable(ebc_camera_info tools/camera_info.cpp)
     target_compile_features(ebc_camera_info PRIVATE cxx_std_17)
-    target_link_libraries(ebc_camera_info PRIVATE MetavisionSDK::driver)
+    target_link_libraries(ebc_camera_info PRIVATE Metavision::HAL_discovery)
     target_compile_options(ebc_camera_info PRIVATE -Wall -Wextra -Wpedantic)
 
     add_executable(ebc_raw_replay tools/raw_replay.cpp)

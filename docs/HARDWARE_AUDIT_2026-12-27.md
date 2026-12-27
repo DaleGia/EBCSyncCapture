@@ -9,12 +9,19 @@ This is an observed inventory, not a timing-accuracy claim.
 - Link: USB 3.0 SuperSpeed, negotiated 5 Gbit/s
 - USB interface: vendor-specific, bulk endpoints, no kernel driver
 - USB descriptor serial: absent
-- Published sensor for UE-39B0XCP: Sony/Prophesee **IMX636**, 1280 × 720
+- HAL serial: `4108867923`
+- Sensor: Sony/Prophesee **IMX636**, 1280 × 720 (confirmed by HAL)
+- System ID: `49`
+- Camera release/firmware reported by HAL: `3.10.255`
+- Camera-reported USB speed: 5000 Mbit/s
+- IDS HAL plugin: `ueye_evs_hal_plugin` 4.6.2
+- Current event encoding: EVT3; available encodings: EVT3 and EVT2.1
+- Trigger input: Main, channel ID 0, disabled during audit
 
-The initially supplied description called the device IMX646. The physical USB
-product ID instead maps to the IMX636 model. The serial number, firmware, current
-encoding, bias values/ranges and trigger channels require the vendor HAL and are
-pending the headless `ebc_camera_info` run.
+The initially supplied description called the device IMX646. Both the physical
+USB product ID and the live HAL query identify it as IMX636. The HAL's reported
+build date is 1970-01-01 and is not credible firmware provenance; the release
+version above is retained as the useful device version identifier.
 
 The downloaded IDS uEye EVS 4.6.2.2 plugin links against
 `libmetavision_hal.so.4` and `libmetavision_sdk_base.so.4`. OpenEB 5.x is ABI
@@ -22,21 +29,74 @@ incompatible, so the source dependency is pinned to OpenEB 4.6.2. The plugin
 contains support for IMX636 and IMX646 and advertises EVT2, EVT2.1 and EVT3 in
 its binary; the format actually selected by this camera remains to be measured.
 
-Current USB node permissions are `0664 root:root`, which permits enumeration but
-not the write access required by libusb. The vendor udev rule would assign
-`0660 root:ueye-evs-users`. Installing that rule and adding the current user to
-the group needs administrator action.
+The vendor udev rule is installed. The USB node is `0660
+root:ueye-evs-users`, and the acquisition user is a member of that group. The
+camera opened and streamed without elevated privileges.
+
+### Bias facilities
+
+All six reported biases are modifiable. Values were read only; no bias was
+changed during this audit. Automatic event-rate directions remain unverified
+until a controlled optical sweep is performed.
+
+| Bias | Current | Recommended | Allowed | Category |
+|---|---:|---:|---:|---|
+| `bias_diff` | 0 | -25..23 | -150..200 | Contrast reference |
+| `bias_diff_off` | 0 | -35..190 | -150..200 | OFF contrast |
+| `bias_diff_on` | 0 | -85..140 | -150..200 | ON contrast |
+| `bias_fo` | 0 | -35..55 | -150..200 | Low-pass bandwidth |
+| `bias_hpf` | 0 | 0..120 | 0..255 | High-pass bandwidth |
+| `bias_refr` | 0 | -20..235 | -50..255 | Refractory period |
+
+### Timestamp restart experiment
+
+Ten 500 ms start/stop cycles were run on one open HAL device. Every cycle
+produced events, and the first decoded timestamp after each restart was greater
+than the preceding cycle's last timestamp. Observed inter-cycle event gaps were
+7.2--11.1 ms. Therefore stopping and restarting the event stream does **not**
+reset the decoded camera timestamp on this camera/firmware/HAL combination.
+
+A second stress run completed 100 consecutive 100 ms cycles with 6013 decoded
+events, no empty cycle, no lifecycle error and no timestamp reset. Inter-cycle
+event gaps were 7.7--32.5 ms; these are activity-dependent event gaps, not a
+measurement of clock discontinuity or USB restart latency.
+
+Closing and reopening the HAL device in three separate runs did reset the
+timestamp epoch: first event timestamps were 2081, 1545 and 2482 microseconds.
+The application must keep the device open across preview/recording state changes
+and start a new timing segment whenever the camera device is reopened or
+reconnected. This experiment does not distinguish sensor-clock reset from HAL
+decoder reinitialisation below the first decoded event; either way, the exposed
+timestamp domain resets on device reopen.
 
 ## GNSS and PPS
 
 - Serial adapter: QinHeng CH340 (`1a86:7523`) at `/dev/ttyUSB0`
-- Device permissions: `root:dialout 0660`; the current user is not in `dialout`
+- Device permissions: `root:dialout 0660`; the acquisition user is in `dialout`
 - GPSD packages/service: not installed on the audited host
 - User-provided state: receiver has no satellite view, so no GNSS fix or PPS is
   expected during this development session
 - `/dev/pps0` exists, but its kernel source name is `ptp0`, not the CH340/GNSS;
   both assert and clear counters were zero at audit time
 
-No UTC association or absolute timing accuracy can be validated from this state.
-Simulated PPS tests may validate algorithms, but PPS interval stability alone
-must never be reported as absolute UTC accuracy.
+The receiver emits NMEA 0183 at 115200 baud. A live sample contained RMC status
+`V`, GGA fix quality 0, zero satellites, and empty UTC fields, exactly matching
+the expected no-sky state. GPS, Galileo and BeiDou GSV sentences each reported
+zero satellites. No valid GNSS epoch is currently available.
+
+No UTC association or absolute timing accuracy can be validated from this
+state. Simulated PPS tests may validate algorithms, but PPS interval stability
+alone must never be reported as absolute UTC accuracy. The existing `/dev/pps0`
+must not be associated with the GNSS receiver: it is kernel source `ptp0`, its
+assert counter remains zero, and the CH340 serial adapter does not itself expose
+a kernel PPS source.
+
+## Validation performed
+
+- Headless camera capability query completed without bias or trigger writes.
+- Ten same-device 500 ms and 100 same-device 100 ms stream start/stop cycles
+  completed without an error.
+- Three device close/reopen cycles completed and reproduced timestamp reset.
+- Camera-enabled build: 13/13 automated tests passed.
+- Fresh Release offline build: 17/17 automated tests passed, including native
+  pipeline validation and scientific HDF5 round-trip tests.

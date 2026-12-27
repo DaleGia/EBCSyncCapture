@@ -1,9 +1,17 @@
 #include <cstdint>
 
+#include <metavision/hal/facilities/i_event_decoder.h>
+#include <metavision/hal/facilities/i_events_stream.h>
+#include <metavision/hal/facilities/i_events_stream_decoder.h>
+#include <metavision/hal/facilities/i_geometry.h>
 #include <metavision/hal/facilities/i_hw_identification.h>
 #include <metavision/hal/facilities/i_ll_biases.h>
+#include <metavision/hal/facilities/i_plugin_software_info.h>
 #include <metavision/hal/facilities/i_trigger_in.h>
-#include <metavision/sdk/driver/camera.h>
+#include <metavision/hal/device/device.h>
+#include <metavision/hal/device/device_discovery.h>
+#include <metavision/sdk/base/events/event_cd.h>
+#include <metavision/sdk/base/events/event_ext_trigger.h>
 
 #include <atomic>
 #include <chrono>
@@ -61,22 +69,30 @@ Options parse_options(int argc, char **argv) {
 int main(int argc, char **argv) {
     try {
         const Options options = parse_options(argc, argv);
-        auto camera           = Metavision::Camera::from_first_available();
-        const auto &config    = camera.get_camera_configuration();
+        auto device = Metavision::DeviceDiscovery::open("");
+        if (!device) {
+            throw std::runtime_error("no camera could be opened");
+        }
 
-        std::cout << "serial=" << config.serial_number << '\n'
-                  << "system_id=" << config.system_ID << '\n'
-                  << "plugin=" << config.plugin_name << '\n'
-                  << "integrator=" << config.integrator << '\n'
-                  << "encoding=" << config.data_encoding_format << '\n'
-                  << "firmware=" << config.firmware_version << '\n'
-                  << "geometry=" << camera.geometry().width() << 'x'
-                  << camera.geometry().height() << '\n';
+        if (auto *plugin = device->get_facility<Metavision::I_PluginSoftwareInfo>()) {
+            std::cout << "plugin=" << plugin->get_plugin_name() << '\n'
+                      << "integrator=" << plugin->get_plugin_integrator_name() << '\n'
+                      << "plugin_version=" << plugin->get_software_info().get_version() << '\n';
+        } else {
+            std::cout << "plugin_info=unavailable\n";
+        }
 
-        auto &device = camera.get_device();
-        if (auto *hardware = device.get_facility<Metavision::I_HW_Identification>()) {
+        if (auto *geometry = device->get_facility<Metavision::I_Geometry>()) {
+            std::cout << "geometry=" << geometry->get_width() << 'x' << geometry->get_height() << '\n';
+        } else {
+            std::cout << "geometry=unavailable\n";
+        }
+
+        if (auto *hardware = device->get_facility<Metavision::I_HW_Identification>()) {
             const auto sensor = hardware->get_sensor_info();
-            std::cout << "sensor=" << sensor.name_ << '\n'
+            std::cout << "serial=" << hardware->get_serial() << '\n'
+                      << "system_id=" << hardware->get_system_id() << '\n'
+                      << "sensor=" << sensor.name_ << '\n'
                       << "connection=" << hardware->get_connection_type() << '\n'
                       << "integrator_hal=" << hardware->get_integrator() << '\n'
                       << "current_encoding=" << hardware->get_current_data_encoding_format() << '\n';
@@ -90,7 +106,7 @@ int main(int argc, char **argv) {
             std::cout << "hardware_identification=unavailable\n";
         }
 
-        if (auto *biases = device.get_facility<Metavision::I_LL_Biases>()) {
+        if (auto *biases = device->get_facility<Metavision::I_LL_Biases>()) {
             for (const auto &item : biases->get_all_biases()) {
                 Metavision::LL_Bias_Info info;
                 std::cout << "bias." << item.first << ".value=" << item.second << '\n';
@@ -112,7 +128,7 @@ int main(int argc, char **argv) {
             std::cout << "biases=unavailable\n";
         }
 
-        if (auto *trigger = device.get_facility<Metavision::I_TriggerIn>()) {
+        if (auto *trigger = device->get_facility<Metavision::I_TriggerIn>()) {
             for (const auto &item : trigger->get_available_channels()) {
                 std::cout << "trigger." << channel_name(item.first) << ".id=" << item.second << '\n'
                           << "trigger." << channel_name(item.first)
@@ -132,7 +148,17 @@ int main(int argc, char **argv) {
         std::atomic<std::uint64_t> rising_triggers{0};
         std::atomic<std::uint64_t> falling_triggers{0};
 
-        camera.cd().add_callback([&](const Metavision::EventCD *begin, const Metavision::EventCD *end) {
+        auto *cd_decoder = device->get_facility<Metavision::I_EventDecoder<Metavision::EventCD>>();
+        auto *trigger_decoder =
+            device->get_facility<Metavision::I_EventDecoder<Metavision::EventExtTrigger>>();
+        auto *stream = device->get_facility<Metavision::I_EventsStream>();
+        auto *decoder = device->get_facility<Metavision::I_EventsStreamDecoder>();
+        if (!cd_decoder || !stream || !decoder) {
+            throw std::runtime_error("camera lacks an event decoder or stream facility");
+        }
+
+        cd_decoder->add_event_buffer_callback([&](const Metavision::EventCD *begin,
+                                                   const Metavision::EventCD *end) {
             if (begin == end) {
                 return;
             }
@@ -141,12 +167,15 @@ int main(int argc, char **argv) {
             last_timestamp.store((end - 1)->t, std::memory_order_relaxed);
             event_count.fetch_add(static_cast<std::uint64_t>(end - begin), std::memory_order_relaxed);
         });
-        camera.ext_trigger().add_callback(
-            [&](const Metavision::EventExtTrigger *begin, const Metavision::EventExtTrigger *end) {
-                for (auto event = begin; event != end; ++event) {
-                    (event->p ? rising_triggers : falling_triggers).fetch_add(1, std::memory_order_relaxed);
-                }
-            });
+        if (trigger_decoder) {
+            trigger_decoder->add_event_buffer_callback(
+                [&](const Metavision::EventExtTrigger *begin, const Metavision::EventExtTrigger *end) {
+                    for (auto event = begin; event != end; ++event) {
+                        (event->p ? rising_triggers : falling_triggers)
+                            .fetch_add(1, std::memory_order_relaxed);
+                    }
+                });
+        }
 
         std::int64_t previous_last = -1;
         for (int cycle = 0; cycle < options.cycles; ++cycle) {
@@ -156,13 +185,22 @@ int main(int argc, char **argv) {
             rising_triggers.store(0, std::memory_order_relaxed);
             falling_triggers.store(0, std::memory_order_relaxed);
 
-            if (!camera.start()) {
-                throw std::runtime_error("camera start returned false on cycle " + std::to_string(cycle));
+            stream->start();
+            const auto deadline = std::chrono::steady_clock::now() +
+                                  std::chrono::milliseconds(options.stream_ms);
+            while (std::chrono::steady_clock::now() < deadline) {
+                const short available = stream->poll_buffer();
+                if (available < 0) {
+                    throw std::runtime_error("event stream ended on cycle " + std::to_string(cycle));
+                }
+                if (available == 0) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    continue;
+                }
+                const auto buffer = stream->get_latest_raw_data();
+                decoder->decode(buffer->data(), buffer->data() + buffer->size());
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(options.stream_ms));
-            if (!camera.stop()) {
-                throw std::runtime_error("camera stop returned false on cycle " + std::to_string(cycle));
-            }
+            stream->stop();
 
             const auto first = first_timestamp.load(std::memory_order_relaxed);
             const auto last  = last_timestamp.load(std::memory_order_relaxed);

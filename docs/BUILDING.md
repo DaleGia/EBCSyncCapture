@@ -57,8 +57,15 @@ cmake --build build/camera -j2
 ./build/camera/ebc_camera_info --cycles 100 --stream-ms 250
 ```
 
-The diagnostic is read-only unless `--cycles` is supplied. Cycling starts and
-stops event streaming, but never writes a bias or changes trigger enable state.
+The OpenEB build uses a small compatibility header for GCC 15/Boost 1.90 and
+disables OpenEB's system-wide udev-rule install. It does not modify the pinned
+submodule. On Ubuntu 26.04 this stack remains outside IDS's supported platform;
+the 2026-12-27 hardware audit nevertheless built and streamed successfully.
+
+The diagnostic links directly to Metavision HAL so capability and lifecycle
+checks do not pull in GUI/OpenCV runtime dependencies. It is read-only unless
+`--cycles` is supplied. Cycling starts and stops event streaming, but never
+writes a bias or changes trigger enable state.
 It reports the serial, firmware, encoding, geometry, available bias ranges and
 trigger channels. Cycle output exposes whether decoded camera timestamps reset.
 
