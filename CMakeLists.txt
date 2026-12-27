@@ -103,6 +103,28 @@ if(EBC_BUILD_OFFLINE)
     target_compile_options(ebc_detection_bench PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
+if(EBC_BUILD_APP)
+    find_package(GPSD REQUIRED)
+    find_package(OpenCV REQUIRED COMPONENTS core imgproc)
+
+    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/nanogui/CMakeLists.txt")
+        message(FATAL_ERROR
+            "NanoGUI is missing. Run: git submodule update --init --recursive")
+    endif()
+
+    set(NANOGUI_BUILD_EXAMPLE OFF CACHE BOOL "" FORCE)
+    set(NANOGUI_BUILD_PYTHON OFF CACHE BOOL "" FORCE)
+    set(NANOGUI_INSTALL OFF CACHE BOOL "" FORCE)
+    set(NANOGUI_USE_GLAD OFF CACHE BOOL "" FORCE)
+    # NanoGUI and its bundled dependencies predate CMake 4. CMake 4 accepts
+    # their policies when this compatibility floor is set by the parent.
+    set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
+    # NanoGUI defines its bundled glfw target. Configure it before importing
+    # Metavision UI, whose glfw3 dependency reuses an existing target. Doing
+    # this in the opposite order creates a target-name collision.
+    add_subdirectory(nanogui EXCLUDE_FROM_ALL)
+endif()
+
 if(EBC_BUILD_APP OR EBC_BUILD_CAMERA_TOOLS)
     set(_metavision_components driver)
     if(EBC_BUILD_APP)
@@ -130,23 +152,6 @@ if(EBC_BUILD_CAMERA_TOOLS)
 endif()
 
 if(EBC_BUILD_APP)
-    find_package(GPSD REQUIRED)
-    find_package(OpenCV REQUIRED COMPONENTS core imgproc)
-
-    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/nanogui/CMakeLists.txt")
-        message(FATAL_ERROR
-            "NanoGUI is missing. Run: git submodule update --init --recursive")
-    endif()
-
-    set(NANOGUI_BUILD_EXAMPLE OFF CACHE BOOL "" FORCE)
-    set(NANOGUI_BUILD_PYTHON OFF CACHE BOOL "" FORCE)
-    set(NANOGUI_INSTALL OFF CACHE BOOL "" FORCE)
-    set(NANOGUI_USE_GLAD OFF CACHE BOOL "" FORCE)
-    # NanoGUI and its bundled dependencies predate CMake 4. CMake 4 accepts
-    # their policies when this compatibility floor is set by the parent.
-    set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
-    add_subdirectory(nanogui EXCLUDE_FROM_ALL)
-
     add_executable(EBCSyncCapture
         EBCSyncCapture.cpp
         GUIControl.cpp

@@ -121,23 +121,24 @@ void EBCSyncCapture::run()
         });
     }
 
+    // Keep one camera stream alive for the lifetime of the connection. Preview
+    // and RAW recording are consumers of this stream and must not reset its
+    // timestamp domain when either consumer is toggled.
+    if (!this->camera.start())
+    {
+        throw std::runtime_error("failed to start the continuous camera stream");
+    }
 
     /* Set the camera name */
-    std::string cameraName = camera.get_camera_configuration().serial_number;
-    this->controlScreen.capture->connectedCamera->setValue(cameraName);
+    this->cameraName = camera.get_camera_configuration().serial_number;
+    this->controlScreen.capture->connectedCamera->setValue(this->cameraName);
 
 
     /* Set what happens when the transmissionButton is pushed */
     this->controlScreen.capture->transmissionButton->setCallback(
         [this, &frame_gen]
         {
-            /* If we are currently recording, stop recording*/
-            if(true == isRecordingEnabled.load())
-            {
-                this->stopRecording();
-            }
-
-            /* If we are currently transmitting, stop transmitting */
+            // Transmission controls preview only. Recording remains active.
             if(true == isTransmissionEnabled.load())
             {
                 if(false == this->stopTransmission()) 
@@ -167,19 +168,12 @@ void EBCSyncCapture::run()
 
         /* Set what happens when the recording button is pushed */
     this->controlScreen.capture->recordingButton->setCallback(
-        [this, &frame_gen]
+        [this]
         {
-            /* If we are currently Transmitting, stop*/
-            if (true == this->isTransmissionEnabled.load())
-            {
-                this->stopTransmission();
-            }
-
-            /* If we are currently transmitting, stop transmitting */
+            // Recording controls the RAW writer only. Preview remains active.
             if(true == isRecordingEnabled.load())
             {
                 this->stopRecording();
-                frame_gen.reset();
             }
             else
             {
@@ -306,8 +300,10 @@ void EBCSyncCapture::stop()
 
 bool EBCSyncCapture::startTransmission()
 {
-    if (!this->camera.is_running() && !this->camera.start())
+    if (!this->camera.is_running())
     {
+        std::cerr << "Cannot enable preview: the continuous camera stream is not running"
+                  << std::endl;
         this->isTransmissionEnabled.store(false);
         return false;
     }
@@ -328,11 +324,10 @@ bool EBCSyncCapture::stopTransmission()
 
 bool EBCSyncCapture::startRecording()
 {
-    this->isTransmissionEnabled.store(false);
-
-    if (!this->camera.is_running() && !this->camera.start())
+    if (!this->camera.is_running())
     {
-        std::cerr << "Failed to start camera for recording" << std::endl;
+        std::cerr << "Cannot start recording: the continuous camera stream is not running"
+                  << std::endl;
         return false;
     }
     if(false == this->createRecordingDirectory())

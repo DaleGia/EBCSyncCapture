@@ -35,6 +35,19 @@ integrity failure. It must not label that observation complete. Preview and
 optional detection can be shed first, but their losses remain visible in their
 own counters.
 
+## Continuous live camera lifecycle
+
+The live application opens and starts the camera once per connection. Preview
+and RAW recording are independent consumers of that continuous stream. Turning
+preview off does not stop a recording, and starting or stopping a recording
+does not change preview state or stop the camera. The stream is stopped only
+during application shutdown or device disconnect.
+
+This preserves the camera timestamp domain across ordinary observing-mode
+changes. A device reopen starts a new timing segment because the IDS IMX636 was
+measured to reset its exposed timestamp epoch on reopen. See the dated hardware
+audit for the measured lifecycle results and their limits.
+
 ## Unfiltered history and triggered windows
 
 `UnfilteredRingBuffer` retains full-sensor blocks by camera-time coverage and a
