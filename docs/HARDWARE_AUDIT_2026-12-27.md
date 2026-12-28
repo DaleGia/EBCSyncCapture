@@ -141,6 +141,14 @@ the observed scene rates. They do not establish zero USB/sensor loss because
 the available hardware interface did not expose an independent transport-loss
 counter.
 
+On 2026-12-28 the optional integrated detection/trigger-selection path ran for
+five seconds on the same live camera. All 17,070,924 events in 53,989 blocks
+were accepted and processed with zero science-queue or ring rejection and zero
+final processing lag. The science queue peaked at 753,856 bytes, the two-second
+ring at 286,953,440 bytes, and process RSS at 488,740 KiB. The short scene
+produced no candidate. This validates bounded live execution of the detection
+path, not astronomical detection completeness or sensor/USB loss.
+
 ## GNSS and PPS
 
 - Serial adapter: QinHeng CH340 (`1a86:7523`) at `/dev/ttyUSB0`
@@ -177,6 +185,8 @@ a kernel PPS source.
 - Integrated live GUI runs completed with preview both disabled and enabled;
   55,204,130 total events crossed the new bounded live transport with no
   software queue or ring rejection.
+- The optional live detection/full-sensor trigger coordinator processed
+  17,070,924 additional physical-camera events without software rejection.
 - Camera-enabled build: 13/13 automated tests passed.
 - Fresh Release offline build: 17/17 automated tests passed, including native
   pipeline validation and scientific HDF5 round-trip tests.

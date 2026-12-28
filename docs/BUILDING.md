@@ -101,6 +101,12 @@ or moving scene can produce substantially more data than the audit run.
 For a bounded live GUI smoke test, `EBCSyncCapture --auto-exit-ms 5000` uses
 NanoGUI's normal leave path after five seconds. Add `--start-preview` to enable
 preview immediately and exercise the preview worker without UI interaction.
+Add `--start-detection` to run the default night timestamp-surface detector and
+exact full-sensor triggered-window coordinator on the science worker. This is a
+development switch: completed windows are integrity-counted but are not yet
+published to HDF5, so it is not a recording mode. The shutdown summary reports
+detection candidates, windows, original events selected, incomplete windows,
+queue pressure and ring loss explicitly.
 The diagnostic limit is one hour. Normal observing runs omit the auto-exit
 option and continue until the user closes the application.
 

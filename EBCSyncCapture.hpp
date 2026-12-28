@@ -41,7 +41,7 @@ public:
      *
      */
     void run(std::chrono::milliseconds autoExit = std::chrono::milliseconds{0},
-             bool startPreview = false);
+             bool startPreview = false, bool startDetection = false);
 
 private:
     // Metavision::Camera cam; // create the camera

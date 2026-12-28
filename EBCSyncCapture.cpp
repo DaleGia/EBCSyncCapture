@@ -25,6 +25,7 @@
 #include <cstdlib>
 #include <iomanip>
 #include <limits>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <thread>
@@ -37,12 +38,14 @@
 #include "acquisition/decoded_source.hpp"
 #include "acquisition/ring_buffer.hpp"
 #include "performance/monitor.hpp"
+#include "processing/live_science.hpp"
 
 namespace {
 
 struct ApplicationOptions {
     std::chrono::milliseconds auto_exit{0};
     bool start_preview{false};
+    bool start_detection{false};
 };
 
 ApplicationOptions parse_options(int argc, char **argv) {
@@ -57,9 +60,16 @@ ApplicationOptions parse_options(int argc, char **argv) {
             options.start_preview = true;
             continue;
         }
+        if (argument == "--start-detection") {
+            if (options.start_detection) {
+                throw std::invalid_argument("--start-detection was specified more than once");
+            }
+            options.start_detection = true;
+            continue;
+        }
         if (argument != "--auto-exit-ms" || have_auto_exit || index + 1 >= argc) {
             throw std::invalid_argument(
-                "usage: EBCSyncCapture [--start-preview] "
+                "usage: EBCSyncCapture [--start-preview] [--start-detection] "
                 "[--auto-exit-ms POSITIVE_INTEGER]");
         }
         const std::string value = argv[++index];
@@ -85,11 +95,12 @@ public:
 
     LiveProcessing(std::uint16_t width, std::uint16_t height,
                    Metavision::PeriodicFrameGenerationAlgorithm &frame_generator,
-                   std::atomic<bool> &preview_enabled)
+                   std::atomic<bool> &preview_enabled, bool detection_enabled)
         : frame_generator_(frame_generator), preview_enabled_(preview_enabled),
           preview_queue_(256, preview_queue_bytes),
           science_queue_(4096, science_queue_bytes),
           ring_(required_history_us, ring_bytes),
+          science_pipeline_(detection_enabled ? make_science_pipeline() : nullptr),
           source_(width, height, [this](const ebc::acquisition::EventBlockRef &block) {
               science_queue_.try_push(block);
               if (preview_enabled_.load(std::memory_order_relaxed)) {
@@ -160,7 +171,8 @@ public:
         }
         const auto preview = preview_queue_.metrics();
         const auto science = science_queue_.metrics();
-        const auto ring = ring_.metrics();
+        const auto ring = science_pipeline_ ? science_pipeline_->ring_metrics() :
+                                              ring_.metrics();
         const auto source = source_.snapshot();
         monitor_.set_stream_expected(false);
         monitor_.set_queue(
@@ -190,6 +202,15 @@ public:
                   << " ring_history_us=" << ring.retained_history_us
                   << " ring_high_water_bytes=" << ring.high_water_bytes
                   << " ring_rejected_events=" << ring.rejected_events
+                  << " detection_enabled=" << static_cast<bool>(science_pipeline_)
+                  << " detection_candidates="
+                  << (science_pipeline_ ? science_pipeline_->candidate_count() : 0)
+                  << " triggered_windows="
+                  << (science_pipeline_ ? science_pipeline_->completed_window_count() : 0)
+                  << " triggered_events="
+                  << (science_pipeline_ ? science_pipeline_->completed_event_count() : 0)
+                  << " incomplete_triggered_windows="
+                  << (science_pipeline_ ? science_pipeline_->incomplete_window_count() : 0)
                   << " incoming_ev_s=" << performance.incoming_events_per_second
                   << " processed_ev_s=" << performance.processed_events_per_second
                   << " processing_lag_us="
@@ -219,7 +240,11 @@ private:
     void science_loop() noexcept {
         while (const auto block = science_queue_.wait_pop()) {
             try {
-                ring_.append(block);
+                if (science_pipeline_) {
+                    science_pipeline_->consume(block);
+                } else {
+                    ring_.append(block);
+                }
                 monitor_.observe(
                     ebc::performance::Stage::Processed,
                     {block->metadata().segment, block->last_camera_us(),
@@ -231,6 +256,22 @@ private:
                 record_processing_error(error);
             }
         }
+        if (science_pipeline_) {
+            try {
+                science_pipeline_->finish();
+            } catch (const std::exception &error) {
+                record_processing_error(error);
+            }
+        }
+    }
+
+    static std::unique_ptr<ebc::processing::LiveSciencePipeline>
+    make_science_pipeline() {
+        ebc::detection::Profile profile;
+        profile.id = "lunar-night-live";
+        profile.revision = 1;
+        return std::make_unique<ebc::processing::LiveSciencePipeline>(
+            required_history_us, ring_bytes, std::move(profile), 100'000, 250'000);
     }
 
     void preview_loop() noexcept {
@@ -272,6 +313,7 @@ private:
     ebc::acquisition::BoundedEventQueue preview_queue_;
     ebc::acquisition::BoundedEventQueue science_queue_;
     ebc::acquisition::UnfilteredRingBuffer ring_;
+    std::unique_ptr<ebc::processing::LiveSciencePipeline> science_pipeline_;
     ebc::performance::Monitor monitor_;
     ebc::acquisition::DecodedEventSource source_;
     std::thread preview_worker_;
@@ -309,7 +351,8 @@ EBCSyncCapture::~EBCSyncCapture()
 {
     this->stop();
 };
-void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview)
+void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
+                         bool startDetection)
 {
     // GPSD updates only the thread-safe model. NanoGUI widgets are refreshed by
     // EBCControlScreen on the UI thread. A generic GPSD TPV timestamp is not
@@ -343,7 +386,7 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview)
     LiveProcessing live_processing(
         static_cast<std::uint16_t>(camera.geometry().width()),
         static_cast<std::uint16_t>(camera.geometry().height()), frame_gen,
-        this->isTransmissionEnabled);
+        this->isTransmissionEnabled, startDetection);
     CameraStopGuard camera_stop_guard{this->camera};
 
     camera.cd().add_callback(
@@ -849,7 +892,8 @@ int main(int argc, char **argv)
     {
         const auto options = parse_options(argc, argv);
         EBCSyncCapture application;
-        application.run(options.auto_exit, options.start_preview);
+        application.run(options.auto_exit, options.start_preview,
+                        options.start_detection);
         return EXIT_SUCCESS;
     }
     catch (const std::exception &error)

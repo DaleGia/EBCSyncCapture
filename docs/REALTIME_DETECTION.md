@@ -64,6 +64,23 @@ inclusive timestamps, hot pixels, sparse clusters, callback splits, bin
 crossings, timing resets, queue gaps, source onset, multiplicity, and explicit
 budget failure. It also verifies that the original event tuples are unchanged.
 
+`src/processing/live_science.hpp` now connects the detector and independent
+unfiltered ring on the live science worker. A candidate contributes only its
+segment and trigger time to `TriggeredWindowRecorder`; spatial and polarity
+fields cannot enter the recording-selection interface. The coordinator merges
+overlapping bin-aligned windows, deduplicates only by original source index,
+and emits explicit incomplete results on reset or observation stop. It flushes
+the old detector bin and materializes pending windows before appending a new
+timing segment, because the ring intentionally evicts old-segment history.
+
+`tests/live_science_test.cpp` exercises that integration end to end. Its
+detection filter accepts only a small ON cluster, while the recovered
+three-bin window is compared event-for-event with the independent original and
+includes OFF events, isolated events and events outside the cluster. Source
+indices, order, timestamps, coordinates, polarity and multiplicity are exact.
+It also verifies reset-time recovery before old-segment eviction. The test
+passes under ASan/UBSan and TSan.
+
 ## Synthetic throughput baseline
 
 `ebc_detection_bench` generates deterministic uniform full-sensor events in
@@ -87,6 +104,15 @@ time must not be presented as total trigger latency. Live rate distributions,
 hot pixels, pointing movement, queueing, multi-window confirmation, and optical
 injection still require measurement.
 
+On 2026-12-28, the optional integrated path was run for five seconds on IMX636
+serial 4108867923 using `--start-detection`. It accepted and processed all
+17,070,924 decoded events in 53,989 immutable blocks with zero science-queue or
+ring rejection, zero final processing lag, a 753,856-byte science-queue high
+water mark, and a 286,953,440-byte ring high water mark. Total process wall
+time including camera open and clean shutdown was 9.66 seconds and maximum RSS
+was 488,740 KiB. No candidate occurred in that short uncontrolled scene, so
+this is transport/performance evidence, not detection-sensitivity evidence.
+
 Run the benchmark with:
 
 ```sh
@@ -96,9 +122,10 @@ build-release/ebc_detection_bench 2000000
 
 ## Remaining integration
 
-The detector still needs atomic versioned profile loading (#12), candidate
-inhibition wiring to the automatic bias controller (#13), full-bin interval
-selection from the unfiltered ring (#14), lunar multi-window confirmation
-(#16), meteor association (#17), GUI presentation, and live/RAW validation.
-The final bin at an observation or timing-segment edge is explicitly marked
-edge-truncated.
+The live application still needs profile selection/editing (#12), candidate
+inhibition wiring to the automatic bias controller (#13), asynchronous HDF5
+publication of the now-integrated full-bin windows (#14), lunar multi-window
+confirmation (#16), meteor association (#17), GUI presentation, and optical
+plus RAW validation. The final bin at an observation or timing-segment edge is
+explicitly marked edge-truncated. `--start-detection` is therefore a bounded
+development mode, not yet a complete observing mode.
