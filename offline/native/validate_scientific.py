@@ -138,6 +138,33 @@ class ScientificWriterTests(unittest.TestCase):
         self.assertEqual(anchor_error.tolist(), [6000])
         self.assertEqual(anchor_valid.tolist(), [True])
 
+        host, host_valid = ScientificRecording._host_time(
+            np.array([0, 500, 1000], dtype="i8"),
+            np.array(
+                [
+                    [0, 0, 1, 0, 1000000, 1800000000000000000],
+                    [0, 1, 1, 1000, 2000000, 1800000000001000000],
+                ],
+                dtype="i8",
+            ),
+        )
+        self.assertEqual(host_valid.tolist(), [True, True, True])
+        self.assertEqual(
+            host.tolist(),
+            [1800000000000000000, 1800000000000500000, 1800000000001000000],
+        )
+        _, stepped_valid = ScientificRecording._host_time(
+            np.array([500], dtype="i8"),
+            np.array(
+                [
+                    [0, 0, 1, 0, 1000000, 1800000000000000000],
+                    [0, 1, 1, 1000, 2000000, 1800000000004000000],
+                ],
+                dtype="i8",
+            ),
+        )
+        self.assertEqual(stepped_valid.tolist(), [False])
+
         collision = subprocess.run([exe, self.path], capture_output=True)
         self.assertNotEqual(collision.returncode, 0)
         with h5py.File(self.path) as handle:

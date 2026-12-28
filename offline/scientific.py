@@ -73,13 +73,12 @@ class ScientificRecording:
                 for segment in segment_offset
             }
             system_rows = handle["timing/system"][:].astype("i8")
-            system = {}
-            for segment, source, count, last, _, receipt_utc in system_rows:
-                system.setdefault(int(segment), []).append(
-                    (int(source), int(count), int(last), int(receipt_utc))
-                )
-            for rows in system.values():
-                rows.sort(key=lambda row: (row[1], row[0]))
+            if system_rows.ndim != 2 or system_rows.shape[1] != 6:
+                raise ValueError("invalid system receipt table")
+            system = {
+                segment: system_rows[system_rows[:, 0] == segment]
+                for segment in segment_offset
+            }
             data = handle["events/data"]
             geometry = _attribute_text(handle["camera"].attrs.get("geometry", ""))
             try:
@@ -128,9 +127,8 @@ class ScientificRecording:
                 # A receipt describes one acquisition callback. The compact
                 # event representation may split that callback at a uint16 dt
                 # boundary, so apply the receipt to any fully contained block.
-                for receipt_source, receipt_count, receipt_last, receipt_utc in system.get(
-                    segment, ()
-                ):
+                anchors = system.get(segment, np.empty((0, 6), dtype="i8"))
+                for _, receipt_source, receipt_count, receipt_last, _, receipt_utc in anchors:
                     if (
                         receipt_utc >= 0
                         and source >= receipt_source
@@ -138,6 +136,9 @@ class ScientificRecording:
                     ):
                         host = receipt_utc + (camera - receipt_last) * 1000
                         break
+                interpolated, interpolated_valid = self._host_time(camera, anchors)
+                use_interpolated = (host < 0) & interpolated_valid
+                host[use_interpolated] = interpolated[use_interpolated]
                 yield {
                     "segment": segment,
                     "source_index": source,
@@ -177,6 +178,56 @@ class ScientificRecording:
                 ):
                     raise ValueError("invalid trigger window row")
             return rows
+
+    @staticmethod
+    def _host_time(camera, anchors, host_step_threshold_ns=1_000_000):
+        """Interpolate host-system time only between trustworthy receipt pairs."""
+        host = np.full(len(camera), -1, dtype="i8")
+        valid = np.zeros(len(camera), dtype=bool)
+        if len(camera) == 0 or len(anchors) == 0:
+            return host, valid
+        anchors = anchors[
+            (anchors[:, 2] > 0)
+            & (anchors[:, 3] >= 0)
+            & (anchors[:, 4] >= 0)
+            & (anchors[:, 5] >= 0)
+        ]
+        if len(anchors) == 0:
+            return host, valid
+        anchors = anchors[np.argsort(anchors[:, 3], kind="stable")]
+        edge, monotonic, system = anchors[:, 3], anchors[:, 4], anchors[:, 5]
+
+        # An event exactly at an observed callback endpoint needs no model.
+        exact = np.searchsorted(edge, camera, side="left")
+        for event_index, anchor_index in enumerate(exact):
+            if anchor_index < len(edge) and camera[event_index] == edge[anchor_index]:
+                host[event_index] = system[anchor_index]
+                valid[event_index] = True
+
+        if len(anchors) < 2:
+            return host, valid
+        left = np.searchsorted(edge, camera, side="right") - 1
+        for event_index, anchor_index in enumerate(left):
+            if valid[event_index] or anchor_index < 0 or anchor_index + 1 >= len(edge):
+                continue
+            delta_camera = int(edge[anchor_index + 1] - edge[anchor_index])
+            delta_monotonic = int(monotonic[anchor_index + 1] - monotonic[anchor_index])
+            delta_system = int(system[anchor_index + 1] - system[anchor_index])
+            if (
+                delta_camera <= 0
+                or delta_monotonic <= 0
+                or delta_system <= 0
+                or abs(delta_system - delta_monotonic) > host_step_threshold_ns
+            ):
+                continue
+            relative = int(camera[event_index] - edge[anchor_index])
+            estimate = int(system[anchor_index]) + (
+                relative * delta_system + delta_camera // 2
+            ) // delta_camera
+            if 0 <= estimate <= np.iinfo("i8").max:
+                host[event_index] = estimate
+                valid[event_index] = True
+        return host, valid
 
     @staticmethod
     def _pps_time(camera, anchors):

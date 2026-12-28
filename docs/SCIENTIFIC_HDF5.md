@@ -95,6 +95,14 @@ are queued independently, but observation metadata declares absolute UTC
 unavailable until an explicit PPS epoch source is associated with camera
 trigger edges.
 
+The Python reader first applies an exact callback receipt where a stored event
+block is fully contained by that callback. For other events it interpolates
+between adjacent sparse receipt endpoints using integer arithmetic. It refuses
+to extrapolate before the first or after the last anchor, and invalidates an
+interval when monotonic/system elapsed times disagree by more than 1 ms. The
+returned `host_valid` mask must be checked; a valid host estimate still carries
+unknown transport and host-clock synchronisation uncertainty.
+
 For streaming acquisition, `begin_segment` records the known origin and first
 source index without inventing a future endpoint. `end_segment` later supplies
 the observed exclusive endpoint and rejects any value before an already-written
