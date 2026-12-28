@@ -26,6 +26,10 @@ class ScientificAsyncWriterTests(unittest.TestCase):
         self.assertFalse(Path(str(self.path) + ".partial").exists())
         with h5py.File(self.path) as handle:
             self.assertEqual(handle.attrs["complete"], b"yes")
+            self.assertIn(
+                b"async-test",
+                handle["camera/configuration"].attrs["current_json"],
+            )
             np.testing.assert_array_equal(
                 handle["timing/segments"][:], [[0, 0, 0, 0, 4]]
             )
@@ -35,6 +39,9 @@ class ScientificAsyncWriterTests(unittest.TestCase):
             packed = handle["events/data"][:].astype("i8")
             self.assertEqual(packed[:, 0].tolist(), [914, 914])
             self.assertEqual((packed[:, 1] >> 15).tolist(), [1, 0])
+            np.testing.assert_array_equal(
+                handle["timing/system"][:], [[0, 0, 4, 30000, 1000000, -1]]
+            )
             np.testing.assert_array_equal(
                 handle["detections/event_ranges"][:],
                 [[0, 10000, 20000, 1, 3], [0, 20000, 30000, 3, 3]],
@@ -51,6 +58,14 @@ class ScientificAsyncWriterTests(unittest.TestCase):
 
     def test_overload_fails_closed(self):
         subprocess.run([exe, self.path, "--overload"], check=True)
+        self.assertFalse(self.path.exists())
+        partial = Path(str(self.path) + ".partial")
+        self.assertTrue(partial.exists())
+        with h5py.File(partial) as handle:
+            self.assertEqual(handle.attrs["complete"], b"no")
+
+    def test_upstream_abort_fails_closed(self):
+        subprocess.run([exe, self.path, "--abort"], check=True)
         self.assertFalse(self.path.exists())
         partial = Path(str(self.path) + ".partial")
         self.assertTrue(partial.exists())

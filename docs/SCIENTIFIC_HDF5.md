@@ -4,8 +4,10 @@
 development for EBCSyncCapture. It is separate from the earlier
 `EBC-stream-1` experiment. The native writer is currently a production
 candidate in `src/recording/scientific_writer.hpp`: it has cross-language
-round-trip tests, but is not yet connected to the live camera recording worker
-or validated during a long hardware run.
+round-trip tests and is connected to the live camera science worker through the
+bounded asynchronous adapter in `src/recording/scientific_async_writer.hpp`.
+Short covered-sensor lifecycle runs have been validated; long-duration and
+hardware-triggered event-recovery tests remain outstanding.
 
 ## Publication and integrity
 
@@ -78,6 +80,14 @@ receiver, association, trigger, camera, and optical latency all require physical
 validation. The present computer has no satellite view or physical PPS, so no
 absolute timing accuracy is claimed.
 
+The current live adapter derives each segment's `session_start_us` from the
+host-monotonic receipt delta relative to the first decoded callback. It samples
+`/timing/system` at segment start and approximately every 100 ms thereafter.
+These are sparse transport observations, not timestamps for every callback;
+the USB, buffering, decoding, and scheduling delay is uncalibrated. It stores
+`receipt_utc_ns=-1` and explicit observation metadata declaring absolute UTC
+unavailable until the GNSS/PPS association is integrated.
+
 For streaming acquisition, `begin_segment` records the known origin and first
 source index without inventing a future endpoint. `end_segment` later supplies
 the observed exclusive endpoint and rejects any value before an already-written
@@ -134,8 +144,6 @@ present is reported as an incomplete recording.
 
 ## Outstanding validation
 
-- Connect the bounded asynchronous writer to the live acquisition lifecycle;
-  HDF5 work is already isolated from the camera and science workers.
 - Add per-dataset checksums or chunk integrity records and recovery tooling.
 - Benchmark compression levels against Metavision RAW and sustained IMX636
   traffic on the target disk.
@@ -143,6 +151,20 @@ present is reported as an incomplete recording.
 - Confirm exact triggered-window recovery against an independent continuous
   hardware recording.
 - Validate real PPS association and uncertainty with an external time reference.
+
+## 2026-12-28 covered-sensor live validation
+
+The full application ran `--scientific-hdf5` for five seconds on the connected
+IMX636, serial 4108867923, with no lens and the sensor covered. It accepted and
+processed 10,991,130 decoded events in 35,078 immutable blocks, rejected no
+science-queue or ring events, ended with zero processing lag, and finalized one
+timing segment spanning source indices `[0, 10991130)`. The bounded HDF5 command
+queue reached 360 bytes and finalized successfully. The file contains 60 sparse
+system-receipt rows, camera identity/geometry, filter configuration, and the
+explicit no-absolute-UTC statement. No candidate occurred, so the file contains
+no selected event window; this validates lifecycle ordering, sparse receipt
+metadata, empty-trigger finalization, and failure accounting, not hardware
+trigger recovery or astronomical sensitivity.
 
 ## 2026-12-27 synthetic storage benchmark
 

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.18...4.5)
 
-project(EBCSyncCapture VERSION 0.2.0 LANGUAGES CXX)
+project(EBCSyncCapture VERSION 0.2.0 LANGUAGES C CXX)
 
 include(CTest)
 
@@ -111,6 +111,7 @@ endif()
 if(EBC_BUILD_APP)
     find_package(GPSD REQUIRED)
     find_package(OpenCV REQUIRED COMPONENTS core imgproc)
+    find_package(HDF5 REQUIRED COMPONENTS C HL)
 
     if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/nanogui/CMakeLists.txt")
         message(FATAL_ERROR
@@ -178,6 +179,7 @@ if(EBC_BUILD_APP)
     target_link_libraries(EBCSyncCapture PRIVATE
         ebc_timing
         ebc_acquisition
+        ebc_json
         Threads::Threads
         GPSD::GPSD
         MetavisionSDK::core
@@ -186,7 +188,10 @@ if(EBC_BUILD_APP)
         nanogui
         ${NANOGUI_EXTRA_LIBS}
         opencv_core
-        opencv_imgproc)
+        opencv_imgproc
+        ${HDF5_HL_LIBRARIES}
+        ${HDF5_LIBRARIES})
+    target_include_directories(EBCSyncCapture PRIVATE ${HDF5_INCLUDE_DIRS})
 
 endif()
 

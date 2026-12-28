@@ -61,10 +61,10 @@ int main(int argc, char **argv) {
     try {
         if (argc < 2 || argc > 3) {
             throw std::runtime_error(
-                "usage: scientific_async_writer_demo OUTPUT [--overload]");
+                "usage: scientific_async_writer_demo OUTPUT [--overload|--abort]");
         }
         const std::string mode = argc == 3 ? argv[2] : "";
-        if (!mode.empty() && mode != "--overload") {
+        if (!mode.empty() && mode != "--overload" && mode != "--abort") {
             throw std::runtime_error("unknown asynchronous writer demo mode");
         }
         if (mode == "--overload") {
@@ -74,8 +74,24 @@ int main(int argc, char **argv) {
             }
             return EXIT_SUCCESS;
         }
+        if (mode == "--abort") {
+            ScientificAsyncWriter writer(argv[1], 1280, 720, 4, 1 << 20, -1);
+            if (!writer.try_begin_segment(0, 0, 0, 0)) {
+                throw std::runtime_error("could not queue abort test segment");
+            }
+            writer.abort("simulated upstream loss");
+            if (writer.close() || writer.error() != "simulated upstream loss") {
+                throw std::runtime_error("aborted writer published output");
+            }
+            return EXIT_SUCCESS;
+        }
 
-        ScientificAsyncWriter writer(argv[1], 1280, 720, 16, 1 << 20, -1);
+        ebc::recording::ScientificWriterInitialMetadata metadata;
+        metadata.camera_configuration_json = R"({"serial":"async-test"})";
+        metadata.filter_configuration_json = R"({"profile":"async-test"})";
+        metadata.observation_json = R"({"timing":"synthetic"})";
+        ScientificAsyncWriter writer(argv[1], 1280, 720, 16, 1 << 20, -1,
+                                     metadata);
         ebc::detection::Candidate candidate;
         candidate.segment = 0;
         candidate.bin_begin_us = 10'000;
@@ -89,6 +105,7 @@ int main(int argc, char **argv) {
 
         const auto events = block();
         if (!writer.try_begin_segment(0, 0, 0, 0) ||
+            !writer.try_system_receipt(events) ||
             !writer.try_candidate(candidate) ||
             !writer.try_window(event_window(events)) ||
             !writer.try_window(empty_window()) ||
@@ -96,7 +113,7 @@ int main(int argc, char **argv) {
             throw std::runtime_error("asynchronous writer failed: " + writer.error());
         }
         const auto metrics = writer.metrics();
-        if (metrics.accepted_commands != 5 || metrics.written_events != 2 ||
+        if (metrics.accepted_commands != 6 || metrics.written_events != 2 ||
             metrics.rejected_commands != 0 || !metrics.finalized || metrics.failed) {
             throw std::runtime_error("invalid asynchronous writer metrics");
         }

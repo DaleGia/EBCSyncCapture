@@ -38,6 +38,12 @@ struct ScientificWriterMetrics {
     bool finalized{false};
 };
 
+struct ScientificWriterInitialMetadata {
+    std::string camera_configuration_json{"{}"};
+    std::string filter_configuration_json{"{}"};
+    std::string observation_json{"{}"};
+};
+
 // Bounded single-consumer publication queue. The science worker submits
 // metadata and immutable event slices without performing HDF5 calls. Queue
 // rejection and writer failure are explicit integrity failures.
@@ -45,17 +51,28 @@ class ScientificAsyncWriter final {
 public:
     ScientificAsyncWriter(const std::filesystem::path &path, std::uint16_t width,
                           std::uint16_t height, std::size_t maximum_commands,
-                          std::size_t maximum_bytes, int compression = 1)
+                          std::size_t maximum_bytes, int compression = 1,
+                          ScientificWriterInitialMetadata metadata = {})
         : maximum_commands_(maximum_commands), maximum_bytes_(maximum_bytes),
           writer_(make_writer(path, width, height, maximum_commands,
-                              maximum_bytes, compression)) {
+                              maximum_bytes, compression, std::move(metadata))) {
         worker_ = std::thread([this] { worker_loop(); });
     }
 
     ScientificAsyncWriter(const ScientificAsyncWriter &) = delete;
     ScientificAsyncWriter &operator=(const ScientificAsyncWriter &) = delete;
 
-    ~ScientificAsyncWriter() { close(); }
+    ~ScientificAsyncWriter() {
+        bool needs_abort = false;
+        {
+            std::lock_guard<std::mutex> guard(mutex_);
+            needs_abort = !closed_ && !finalized_ && !failed_;
+        }
+        if (needs_abort) {
+            abort("scientific writer destroyed without explicit close");
+        }
+        close();
+    }
 
     bool try_begin_segment(std::uint64_t segment, std::int64_t origin_camera_us,
                            std::int64_t session_start_us,
@@ -97,6 +114,23 @@ public:
         return try_push(std::move(command));
     }
 
+    bool try_system_receipt(const acquisition::EventBlockRef &block,
+                            std::int64_t receipt_utc_ns = -1) {
+        if (!block) {
+            return false;
+        }
+        Command command;
+        command.type = CommandType::SystemReceipt;
+        command.segment = block->metadata().segment;
+        command.first_source = block->metadata().first_event_index;
+        command.source_count = block->events().size();
+        command.first_time = block->last_camera_us();
+        command.second_time = block->metadata().receipt_monotonic_ns;
+        command.receipt_utc_ns = receipt_utc_ns;
+        command.bytes = sizeof(Command);
+        return try_push(std::move(command));
+    }
+
     bool close() noexcept {
         {
             std::lock_guard<std::mutex> guard(mutex_);
@@ -108,6 +142,19 @@ public:
         }
         std::lock_guard<std::mutex> guard(mutex_);
         return finalized_ && !failed_;
+    }
+
+    // Conservatively prevents publication after an upstream acquisition,
+    // queue, processing, or disk-integrity failure. The partial file remains
+    // available for forensic recovery and is never labelled complete.
+    void abort(std::string reason) noexcept {
+        std::lock_guard<std::mutex> guard(mutex_);
+        if (finalized_ || failed_) {
+            return;
+        }
+        reject_queued_locked(reason.empty() ? "scientific recording aborted"
+                                            : reason.c_str());
+        condition_.notify_all();
     }
 
     ScientificWriterMetrics metrics() const {
@@ -123,7 +170,13 @@ public:
     }
 
 private:
-    enum class CommandType { BeginSegment, Candidate, Window, EndSegment };
+    enum class CommandType {
+        BeginSegment,
+        Candidate,
+        Window,
+        EndSegment,
+        SystemReceipt,
+    };
 
     struct Command {
         CommandType type{CommandType::BeginSegment};
@@ -133,6 +186,8 @@ private:
         std::uint64_t first_source{0};
         std::uint64_t last_source{0};
         std::uint64_t event_count{0};
+        std::uint64_t source_count{0};
+        std::int64_t receipt_utc_ns{-1};
         std::size_t bytes{0};
         std::optional<detection::Candidate> candidate;
         MaterializedTriggerWindow window;
@@ -141,12 +196,17 @@ private:
     static std::unique_ptr<scientific::Writer>
     make_writer(const std::filesystem::path &path, std::uint16_t width,
                 std::uint16_t height, std::size_t maximum_commands,
-                std::size_t maximum_bytes, int compression) {
+                std::size_t maximum_bytes, int compression,
+                ScientificWriterInitialMetadata metadata) {
         if (maximum_commands == 0 || maximum_bytes == 0) {
             throw std::invalid_argument("invalid scientific writer queue limits");
         }
-        return std::make_unique<scientific::Writer>(path, width, height,
-                                                    compression);
+        auto writer = std::make_unique<scientific::Writer>(path, width, height,
+                                                           compression);
+        writer->set_camera_configuration(metadata.camera_configuration_json);
+        writer->set_filter_configuration(metadata.filter_configuration_json);
+        writer->set_observation_metadata(metadata.observation_json);
+        return writer;
     }
 
     static std::size_t referenced_bytes(const MaterializedTriggerWindow &window) {
@@ -278,6 +338,11 @@ private:
             break;
         case CommandType::EndSegment:
             writer_->end_segment(command.segment, command.last_source);
+            break;
+        case CommandType::SystemReceipt:
+            writer_->add_system_receipt(
+                command.segment, command.first_source, command.source_count,
+                command.first_time, command.second_time, command.receipt_utc_ns);
             break;
         }
     }

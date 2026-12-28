@@ -22,19 +22,27 @@ public:
                                              const detection::Candidate &)>;
     using WindowSink =
         std::function<void(recording::MaterializedTriggerWindow &&)>;
+    using SegmentBeginSink =
+        std::function<void(const acquisition::EventBlockRef &)>;
+    using SegmentEndSink =
+        std::function<void(std::uint64_t, std::uint64_t)>;
 
     LiveSciencePipeline(std::int64_t history_us, std::size_t maximum_ring_bytes,
                         detection::Profile profile,
                         std::int64_t pre_trigger_us,
                         std::int64_t post_trigger_us,
                         CandidateSink candidate_sink = {},
-                        WindowSink window_sink = {})
+                        WindowSink window_sink = {},
+                        SegmentBeginSink segment_begin_sink = {},
+                        SegmentEndSink segment_end_sink = {})
         : ring_(history_us, maximum_ring_bytes),
           recorder_(ring_, recording::TriggerWindowConfiguration{
                                profile.bin_us, profile.bin_origin_us,
                                pre_trigger_us, post_trigger_us}),
           candidate_sink_(std::move(candidate_sink)),
           window_sink_(std::move(window_sink)),
+          segment_begin_sink_(std::move(segment_begin_sink)),
+          segment_end_sink_(std::move(segment_end_sink)),
           detector_(std::move(profile), [this](const detection::Candidate &candidate) {
               on_candidate(candidate);
           }) {}
@@ -58,6 +66,12 @@ public:
             emit(recorder_.terminate_segment(
                 segment_, observed_end_exclusive_us_,
                 recording::WindowTermination::TimestampReset));
+            end_segment();
+        }
+        if (!have_segment_ || metadata.segment != segment_) {
+            if (segment_begin_sink_) {
+                segment_begin_sink_(block);
+            }
         }
 
         segment_ = metadata.segment;
@@ -66,6 +80,7 @@ public:
         detector_.consume(block);
         observed_end_exclusive_us_ = exclusive_after(
             metadata.software_coverage_end_us);
+        last_source_index_exclusive_ = block->end_event_index();
         emit(recorder_.complete_through(segment_, observed_end_exclusive_us_));
         if (!retained) {
             ++ring_rejected_blocks_seen_;
@@ -84,6 +99,7 @@ public:
             detector_.flush();
             emit(recorder_.terminate_segment(segment_, observed_end_exclusive_us_,
                                               reason));
+            end_segment();
         }
         finished_ = true;
     }
@@ -146,14 +162,23 @@ private:
         }
     }
 
+    void end_segment() {
+        if (segment_end_sink_) {
+            segment_end_sink_(segment_, last_source_index_exclusive_);
+        }
+    }
+
     acquisition::UnfilteredRingBuffer ring_;
     recording::TriggeredWindowRecorder recorder_;
     CandidateSink candidate_sink_;
     WindowSink window_sink_;
+    SegmentBeginSink segment_begin_sink_;
+    SegmentEndSink segment_end_sink_;
     detection::SpatiotemporalDetector detector_;
     std::uint64_t segment_{0};
     std::int64_t observed_end_exclusive_us_{0};
     std::uint64_t next_candidate_id_{1};
+    std::uint64_t last_source_index_exclusive_{0};
     std::uint64_t candidate_count_{0};
     std::uint64_t completed_window_count_{0};
     std::uint64_t completed_event_count_{0};

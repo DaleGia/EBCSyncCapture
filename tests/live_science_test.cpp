@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <stdexcept>
+#include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -108,10 +109,21 @@ int main() {
     // A candidate finalized at a reset must be materialized before appending
     // the new segment evicts the old segment's ring history.
     std::vector<MaterializedTriggerWindow> reset_windows;
+    std::vector<std::string> lifecycle;
     LiveSciencePipeline reset(
         2'000, 1 << 20, profile(), 0, 200, {},
         [&](MaterializedTriggerWindow &&window) {
             reset_windows.push_back(std::move(window));
+            lifecycle.push_back("window:" +
+                                std::to_string(reset_windows.back().segment));
+        },
+        [&](const EventBlockRef &first) {
+            lifecycle.push_back("begin:" +
+                                std::to_string(first->metadata().segment));
+        },
+        [&](std::uint64_t segment, std::uint64_t last_source) {
+            lifecycle.push_back("end:" + std::to_string(segment) + ":" +
+                                std::to_string(last_source));
         });
     reset.consume(block(0, 0, 0, 100, 199,
                         {{100, 0, 0, 1}, {101, 1, 0, 1},
@@ -125,6 +137,10 @@ int main() {
     require(reset.completed_window_count() == 1,
             "finish is idempotent when no window remains");
     reset.finish();
+    require(lifecycle == std::vector<std::string>({"begin:0", "window:0",
+                                                   "end:0:4", "begin:1",
+                                                   "end:1:5"}),
+            "segment lifecycle brackets reset windows in writer order");
 
     return EXIT_SUCCESS;
 }

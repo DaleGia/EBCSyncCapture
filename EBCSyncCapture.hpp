@@ -16,6 +16,8 @@
 #include <chrono>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <filesystem>
 #include "GNSS.hpp"
 #include "PPSSync.hpp"
 #include "recording/session.hpp"
@@ -41,7 +43,9 @@ public:
      *
      */
     void run(std::chrono::milliseconds autoExit = std::chrono::milliseconds{0},
-             bool startPreview = false, bool startDetection = false);
+             bool startPreview = false, bool startDetection = false,
+             const std::optional<std::filesystem::path> &scientificOutput =
+                 std::nullopt);
 
 private:
     // Metavision::Camera cam; // create the camera

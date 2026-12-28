@@ -13,6 +13,7 @@
 #include <metavision/sdk/ui/utils/mt_window.h>
 #include <metavision/hal/facilities/i_ll_biases.h>
 #include <metavision/hal/facilities/i_trigger_in.h>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -21,6 +22,7 @@
 #include <filesystem>
 #include <iostream>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <cstdlib>
 #include <iomanip>
@@ -39,6 +41,7 @@
 #include "acquisition/ring_buffer.hpp"
 #include "performance/monitor.hpp"
 #include "processing/live_science.hpp"
+#include "recording/scientific_async_writer.hpp"
 
 namespace {
 
@@ -46,6 +49,7 @@ struct ApplicationOptions {
     std::chrono::milliseconds auto_exit{0};
     bool start_preview{false};
     bool start_detection{false};
+    std::optional<std::filesystem::path> scientific_hdf5;
 };
 
 ApplicationOptions parse_options(int argc, char **argv) {
@@ -67,9 +71,24 @@ ApplicationOptions parse_options(int argc, char **argv) {
             options.start_detection = true;
             continue;
         }
+        if (argument == "--scientific-hdf5") {
+            if (options.scientific_hdf5 || index + 1 >= argc) {
+                throw std::invalid_argument(
+                    "--scientific-hdf5 requires one unique output path");
+            }
+            const std::filesystem::path path = argv[++index];
+            if (path.empty()) {
+                throw std::invalid_argument(
+                    "--scientific-hdf5 requires a non-empty output path");
+            }
+            options.scientific_hdf5 = path;
+            options.start_detection = true;
+            continue;
+        }
         if (argument != "--auto-exit-ms" || have_auto_exit || index + 1 >= argc) {
             throw std::invalid_argument(
                 "usage: EBCSyncCapture [--start-preview] [--start-detection] "
+                "[--scientific-hdf5 UNIQUE_OUTPUT.h5] "
                 "[--auto-exit-ms POSITIVE_INTEGER]");
         }
         const std::string value = argv[++index];
@@ -92,15 +111,27 @@ public:
     static constexpr std::size_t science_queue_bytes = 512ULL * 1024 * 1024;
     static constexpr std::int64_t required_history_us = 2'000'000;
     static constexpr std::size_t ring_bytes = 1024ULL * 1024 * 1024;
+    static constexpr std::size_t writer_queue_bytes = 512ULL * 1024 * 1024;
 
     LiveProcessing(std::uint16_t width, std::uint16_t height,
                    Metavision::PeriodicFrameGenerationAlgorithm &frame_generator,
-                   std::atomic<bool> &preview_enabled, bool detection_enabled)
+                   std::atomic<bool> &preview_enabled, bool detection_enabled,
+                   const std::optional<std::filesystem::path> &scientific_output,
+                   ebc::recording::ScientificWriterInitialMetadata
+                       scientific_metadata)
         : frame_generator_(frame_generator), preview_enabled_(preview_enabled),
           preview_queue_(256, preview_queue_bytes),
           science_queue_(4096, science_queue_bytes),
           ring_(required_history_us, ring_bytes),
-          science_pipeline_(detection_enabled ? make_science_pipeline() : nullptr),
+          scientific_writer_(scientific_output
+                                 ? std::make_unique<ebc::recording::ScientificAsyncWriter>(
+                                       *scientific_output, width, height, 4096,
+                                       writer_queue_bytes, 1,
+                                       std::move(scientific_metadata))
+                                 : nullptr),
+          science_pipeline_((detection_enabled || scientific_writer_)
+                                ? make_science_pipeline()
+                                : nullptr),
           source_(width, height, [this](const ebc::acquisition::EventBlockRef &block) {
               science_queue_.try_push(block);
               if (preview_enabled_.load(std::memory_order_relaxed)) {
@@ -174,6 +205,18 @@ public:
         const auto ring = science_pipeline_ ? science_pipeline_->ring_metrics() :
                                               ring_.metrics();
         const auto source = source_.snapshot();
+        const bool upstream_failure =
+            callback_failures_.load() != 0 || science.rejected_events != 0 ||
+            ring.rejected_events != 0 || processing_failures_.load() != 0;
+        if (scientific_writer_ && upstream_failure) {
+            scientific_writer_->abort(
+                "upstream acquisition or science-processing integrity failure");
+        }
+        const bool scientific_ok =
+            scientific_writer_ ? scientific_writer_->close() : true;
+        const auto writer = scientific_writer_
+                                ? scientific_writer_->metrics()
+                                : ebc::recording::ScientificWriterMetrics{};
         monitor_.set_stream_expected(false);
         monitor_.set_queue(
             0, {preview.bytes, preview_queue_bytes, preview.high_water_bytes,
@@ -211,6 +254,13 @@ public:
                   << (science_pipeline_ ? science_pipeline_->completed_event_count() : 0)
                   << " incomplete_triggered_windows="
                   << (science_pipeline_ ? science_pipeline_->incomplete_window_count() : 0)
+                  << " scientific_hdf5_enabled="
+                  << static_cast<bool>(scientific_writer_)
+                  << " scientific_written_events=" << writer.written_events
+                  << " scientific_queue_high_water_bytes="
+                  << writer.high_water_bytes
+                  << " scientific_rejected_events=" << writer.rejected_events
+                  << " scientific_finalized=" << writer.finalized
                   << " incoming_ev_s=" << performance.incoming_events_per_second
                   << " processed_ev_s=" << performance.processed_events_per_second
                   << " processing_lag_us="
@@ -221,7 +271,7 @@ public:
                   << std::endl;
         if (callback_failures_.load() != 0 || preview.rejected_events != 0 ||
             science.rejected_events != 0 || ring.rejected_events != 0 ||
-            processing_failures_.load() != 0) {
+            processing_failures_.load() != 0 || !scientific_ok) {
             std::cerr << "Live processing integrity warning: callback_failures="
                       << callback_failures_.load()
                       << " preview_rejected_events=" << preview.rejected_events
@@ -231,6 +281,9 @@ public:
             std::lock_guard<std::mutex> guard(error_mutex_);
             if (!last_error_.empty()) {
                 std::cerr << " last_error=" << last_error_;
+            }
+            if (scientific_writer_ && !scientific_writer_->error().empty()) {
+                std::cerr << " scientific_error=" << scientific_writer_->error();
             }
             std::cerr << std::endl;
         }
@@ -245,6 +298,7 @@ private:
                 } else {
                     ring_.append(block);
                 }
+                record_system_receipt(block);
                 monitor_.observe(
                     ebc::performance::Stage::Processed,
                     {block->metadata().segment, block->last_camera_us(),
@@ -265,13 +319,86 @@ private:
         }
     }
 
-    static std::unique_ptr<ebc::processing::LiveSciencePipeline>
+    std::unique_ptr<ebc::processing::LiveSciencePipeline>
     make_science_pipeline() {
         ebc::detection::Profile profile;
         profile.id = "lunar-night-live";
         profile.revision = 1;
         return std::make_unique<ebc::processing::LiveSciencePipeline>(
-            required_history_us, ring_bytes, std::move(profile), 100'000, 250'000);
+            required_history_us, ring_bytes, std::move(profile), 100'000, 250'000,
+            [this](std::uint64_t, const ebc::detection::Candidate &candidate) {
+                if (scientific_writer_ &&
+                    !scientific_writer_->try_candidate(candidate)) {
+                    throw std::runtime_error(
+                        "scientific writer rejected a detection candidate: " +
+                        scientific_writer_->error());
+                }
+            },
+            [this](ebc::recording::MaterializedTriggerWindow &&window) {
+                if (scientific_writer_ &&
+                    !scientific_writer_->try_window(std::move(window))) {
+                    throw std::runtime_error(
+                        "scientific writer rejected a trigger window: " +
+                        scientific_writer_->error());
+                }
+            },
+            [this](const ebc::acquisition::EventBlockRef &first) {
+                if (!scientific_writer_) {
+                    return;
+                }
+                const auto receipt = first->metadata().receipt_monotonic_ns;
+                if (!have_observation_receipt_) {
+                    observation_first_receipt_ns_ = receipt;
+                    have_observation_receipt_ = true;
+                }
+                if (receipt < observation_first_receipt_ns_) {
+                    throw std::runtime_error(
+                        "host monotonic receipt moved backwards at a timing-segment start");
+                }
+                const auto session_start_us =
+                    (receipt - observation_first_receipt_ns_) / 1'000;
+                if (!scientific_writer_->try_begin_segment(
+                        first->metadata().segment, first->first_camera_us(),
+                        session_start_us,
+                        first->metadata().first_event_index)) {
+                    throw std::runtime_error(
+                        "scientific writer rejected a timing-segment start: " +
+                        scientific_writer_->error());
+                }
+            },
+            [this](std::uint64_t segment, std::uint64_t last_source) {
+                if (scientific_writer_ &&
+                    !scientific_writer_->try_end_segment(segment, last_source)) {
+                    throw std::runtime_error(
+                        "scientific writer rejected a timing-segment end: " +
+                        scientific_writer_->error());
+                }
+            });
+    }
+
+    void record_system_receipt(
+        const ebc::acquisition::EventBlockRef &block) {
+        if (!scientific_writer_) {
+            return;
+        }
+        constexpr std::int64_t receipt_interval_ns = 100'000'000;
+        const auto &metadata = block->metadata();
+        const bool new_segment =
+            !have_system_receipt_ || metadata.segment != system_receipt_segment_;
+        if (!new_segment &&
+            metadata.receipt_monotonic_ns - last_system_receipt_ns_ <
+                receipt_interval_ns) {
+            return;
+        }
+        if ((!new_segment && metadata.receipt_monotonic_ns < last_system_receipt_ns_) ||
+            !scientific_writer_->try_system_receipt(block)) {
+            throw std::runtime_error(
+                "scientific writer rejected a system receipt: " +
+                scientific_writer_->error());
+        }
+        have_system_receipt_ = true;
+        system_receipt_segment_ = metadata.segment;
+        last_system_receipt_ns_ = metadata.receipt_monotonic_ns;
     }
 
     void preview_loop() noexcept {
@@ -313,6 +440,7 @@ private:
     ebc::acquisition::BoundedEventQueue preview_queue_;
     ebc::acquisition::BoundedEventQueue science_queue_;
     ebc::acquisition::UnfilteredRingBuffer ring_;
+    std::unique_ptr<ebc::recording::ScientificAsyncWriter> scientific_writer_;
     std::unique_ptr<ebc::processing::LiveSciencePipeline> science_pipeline_;
     ebc::performance::Monitor monitor_;
     ebc::acquisition::DecodedEventSource source_;
@@ -324,6 +452,11 @@ private:
     std::atomic<std::uint64_t> callback_failures_{0};
     std::atomic<std::uint64_t> processing_failures_{0};
     std::atomic<bool> stopped_{false};
+    std::int64_t observation_first_receipt_ns_{0};
+    bool have_observation_receipt_{false};
+    std::uint64_t system_receipt_segment_{0};
+    std::int64_t last_system_receipt_ns_{0};
+    bool have_system_receipt_{false};
 };
 
 struct CameraStopGuard {
@@ -352,7 +485,8 @@ EBCSyncCapture::~EBCSyncCapture()
     this->stop();
 };
 void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
-                         bool startDetection)
+                         bool startDetection,
+                         const std::optional<std::filesystem::path> &scientificOutput)
 {
     // GPSD updates only the thread-safe model. NanoGUI widgets are refreshed by
     // EBCControlScreen on the UI thread. A generic GPSD TPV timestamp is not
@@ -386,7 +520,34 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
     LiveProcessing live_processing(
         static_cast<std::uint16_t>(camera.geometry().width()),
         static_cast<std::uint16_t>(camera.geometry().height()), frame_gen,
-        this->isTransmissionEnabled, startDetection);
+        this->isTransmissionEnabled, startDetection, scientificOutput,
+        [&] {
+            ebc::recording::ScientificWriterInitialMetadata metadata;
+            const auto &configuration = camera.get_camera_configuration();
+            metadata.camera_configuration_json =
+                nlohmann::json{{"serial_number", configuration.serial_number},
+                               {"firmware_version", configuration.firmware_version},
+                               {"event_encoding", configuration.data_encoding_format},
+                               {"sensor_width", camera.geometry().width()},
+                               {"sensor_height", camera.geometry().height()}}
+                    .dump();
+            metadata.filter_configuration_json =
+                nlohmann::json{{"profile_id", "lunar-night-live"},
+                               {"profile_revision", 1},
+                               {"pre_trigger_us", 100'000},
+                               {"post_trigger_us", 250'000}}
+                    .dump();
+            metadata.observation_json =
+                nlohmann::json{
+                    {"session_time_basis",
+                     "host monotonic receipt delta from first decoded callback"},
+                    {"session_time_basis_uncertainty",
+                     "transport latency is uncalibrated"},
+                    {"absolute_utc_status",
+                     "unavailable; GNSS/PPS anchors are not yet connected to this live HDF5 path"}}
+                    .dump();
+            return metadata;
+        }());
     CameraStopGuard camera_stop_guard{this->camera};
 
     camera.cd().add_callback(
@@ -893,7 +1054,7 @@ int main(int argc, char **argv)
         const auto options = parse_options(argc, argv);
         EBCSyncCapture application;
         application.run(options.auto_exit, options.start_preview,
-                        options.start_detection);
+                        options.start_detection, options.scientific_hdf5);
         return EXIT_SUCCESS;
     }
     catch (const std::exception &error)

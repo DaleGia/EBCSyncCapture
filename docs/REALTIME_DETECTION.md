@@ -125,9 +125,12 @@ build-release/ebc_detection_bench 2000000
 ## Remaining integration
 
 The live application still needs profile selection/editing (#12), candidate
-inhibition wiring to the automatic bias controller (#13), asynchronous HDF5
-publication of the now-integrated full-bin windows (#14), lunar multi-window
+inhibition wiring to the automatic bias controller (#13), lunar multi-window
 confirmation (#16), meteor association (#17), GUI presentation, and optical
-plus RAW validation. The final bin at an observation or timing-segment edge is
-explicitly marked edge-truncated. `--start-detection` is therefore a bounded
-development mode, not yet a complete observing mode.
+plus RAW validation. The live worker now publishes ordered segment, candidate,
+and complete unfiltered-window commands through a bounded fail-closed HDF5
+writer, but exact hardware-trigger recovery has not yet been compared with an
+independent continuous RAW reference. The final bin at an observation or
+timing-segment edge is explicitly marked edge-truncated. `--start-detection`
+therefore remains a bounded development mode rather than a complete observing
+mode.

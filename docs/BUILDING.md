@@ -103,11 +103,22 @@ For a bounded live GUI smoke test, `EBCSyncCapture --auto-exit-ms 5000` uses
 NanoGUI's normal leave path after five seconds. Add `--start-preview` to enable
 preview immediately and exercise the preview worker without UI interaction.
 Add `--start-detection` to run the default night timestamp-surface detector and
-exact full-sensor triggered-window coordinator on the science worker. This is a
-development switch: completed windows are integrity-counted but are not yet
-published to HDF5, so it is not a recording mode. The shutdown summary reports
-detection candidates, windows, original events selected, incomplete windows,
-queue pressure and ring loss explicitly.
+exact full-sensor triggered-window coordinator on the science worker. Add
+`--scientific-hdf5 UNIQUE_OUTPUT.h5` to enable detection and publish completed
+trigger windows through the bounded asynchronous scientific writer. The path
+must not already exist; its `.partial` sibling must not exist either. The final
+name appears only after every timing segment is closed and the writer has
+flushed and synchronised a complete file. Upstream queue, ring, processing, or
+writer loss instead leaves an explicitly incomplete `.partial` file.
+
+The live HDF5 path records camera identity and detection configuration at open,
+ordered segment boundaries, candidates, full-sensor unfiltered windows, and a
+sparse host-monotonic callback receipt approximately every 100 ms. These host
+receipts measure callback arrival, include unknown USB/decoder latency, and are
+not UTC. GNSS/PPS association is not yet connected to this path, and the stored
+observation metadata says so explicitly. The shutdown summary reports detection
+candidates, windows, original events selected, incomplete windows, writer queue
+pressure, finalisation state, and all known software rejection counts.
 The diagnostic limit is one hour. Normal observing runs omit the auto-exit
 option and continue until the user closes the application.
 
