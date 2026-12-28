@@ -18,11 +18,13 @@ paths, non-directories, permission failures and insufficient space fail before
 a camera writer starts.
 
 On normal stop, all writers must be closed before `finalize`. The manifest is
-first changed to `finalizing`, flushed with its directory, and the complete
-directory is published with Linux `renameat2(RENAME_NOREPLACE)`. The manifest is
-then changed to `complete`. A collision can therefore never replace another
-observation. A crash in the small final-publication interval leaves a visible
-`finalizing` observation rather than a false complete result.
+first changed to `finalizing`, then to `complete` and durably flushed while the
+directory still has its `.partial` name. Linux
+`renameat2(RENAME_NOREPLACE)` is the single publication point. A final directory
+therefore appears atomically with a complete manifest, and a collision can
+never replace another observation. A crash before publication leaves a visibly
+partial directory; a failed publication is changed to `interrupted` during
+session teardown.
 
 Writer failures remain as `.partial` directories with state `failed` and a
 reason. Destruction without explicit finalisation records `interrupted`. The

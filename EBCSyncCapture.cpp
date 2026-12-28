@@ -874,6 +874,7 @@ bool EBCSyncCapture::startRecording()
         return false;
     }
     bool recordingStarted = false;
+    std::string startFailure = "Metavision RAW writer failed to start";
     try
     {
         recordingStarted = this->camera.start_recording(this->currentSaveName);
@@ -881,6 +882,8 @@ bool EBCSyncCapture::startRecording()
     catch (const std::exception &error)
     {
         std::cerr << "Metavision RAW writer threw while starting: " << error.what() << std::endl;
+        startFailure += ": ";
+        startFailure += error.what();
     }
     if (!recordingStarted)
     {
@@ -889,7 +892,7 @@ bool EBCSyncCapture::startRecording()
         {
             try
             {
-                this->recordingSession->mark_failed("Metavision RAW writer failed to start");
+                this->recordingSession->mark_failed(startFailure);
             }
             catch (...)
             {
@@ -908,6 +911,7 @@ bool EBCSyncCapture::stopRecording()
     ret = true;
 
     bool recordingStopped = false;
+    std::string stopFailure = "Metavision RAW writer failed to stop";
     try
     {
         recordingStopped = this->camera.stop_recording(this->currentSaveName);
@@ -915,10 +919,28 @@ bool EBCSyncCapture::stopRecording()
     catch (const std::exception &error)
     {
         std::cerr << "Metavision RAW writer threw while stopping: " << error.what() << std::endl;
+        stopFailure += ": ";
+        stopFailure += error.what();
     }
     if (!recordingStopped)
     {
         std::cerr << "Failed to stop recording" << std::endl;
+        if (this->recordingSession && this->recordingSession->active())
+        {
+            try
+            {
+                const auto failureUtcNs =
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::system_clock::now().time_since_epoch())
+                        .count();
+                this->recordingSession->mark_failed(stopFailure, failureUtcNs);
+            }
+            catch (const std::exception &error)
+            {
+                std::cerr << "Could not persist RAW stop failure: " << error.what()
+                          << std::endl;
+            }
+        }
         ret = false;
     }
     else
@@ -931,6 +953,11 @@ bool EBCSyncCapture::stopRecording()
             if (!this->recordingSession)
             {
                 throw std::logic_error("recording session metadata is missing");
+            }
+            if (!this->recordingSession->active())
+            {
+                throw std::logic_error(
+                    "RAW writer stopped after the observation was already marked failed");
             }
             this->recordingSession->finalize(endUtcNs);
             this->recordingSession.reset();

@@ -87,6 +87,7 @@ public:
     ObservationSession &operator=(ObservationSession &&) = delete;
 
     const std::string &name() const noexcept { return name_; }
+    bool active() const noexcept { return active_; }
     const std::filesystem::path &working_directory() const noexcept { return partial_path_; }
     const std::filesystem::path &final_directory() const noexcept { return final_path_; }
     std::filesystem::path raw_path() const { return partial_path_ / (name_ + ".raw"); }
@@ -122,10 +123,13 @@ public:
             throw std::logic_error("invalid observation finalisation");
         }
         write_status("finalizing", end_utc_ns, {});
+        // Commit the complete manifest while the directory is still visibly
+        // partial. The no-replace rename is then the single publication point,
+        // so a final directory can never appear with a finalizing manifest.
+        write_status("complete", end_utc_ns, {});
         atomic_rename_no_replace(partial_path_, final_path_);
         partial_path_ = final_path_;
         sync_directory(root_);
-        write_status("complete", end_utc_ns, {});
         active_ = false;
     }
 

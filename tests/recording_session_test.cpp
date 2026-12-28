@@ -139,5 +139,28 @@ int main() {
                 .find("\"state\": \"interrupted\"") != std::string::npos,
             "unfinalised session is never presented as complete");
 
+    std::filesystem::path collision_partial;
+    std::filesystem::path collision_final;
+    {
+        ObservationSession collision(temporary.path, start + 1, metadata);
+        collision_partial = collision.working_directory();
+        collision_final = collision.final_directory();
+        require(std::filesystem::create_directory(collision_final),
+                "inject final-publication collision");
+        bool rejected_collision = false;
+        try {
+            collision.finalize(start + 2);
+        } catch (const std::runtime_error &) {
+            rejected_collision = true;
+        }
+        require(rejected_collision &&
+                    std::filesystem::is_directory(collision_partial) &&
+                    std::filesystem::is_empty(collision_final),
+                "final publication collision preserves both directories");
+    }
+    require(read_file(collision_partial / "observation.json")
+                .find("\"state\": \"interrupted\"") != std::string::npos,
+            "failed publication cannot leave a complete partial manifest");
+
     return EXIT_SUCCESS;
 }
