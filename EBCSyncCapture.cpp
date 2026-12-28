@@ -36,6 +36,7 @@
 #include "acquisition/bounded_queue.hpp"
 #include "acquisition/decoded_source.hpp"
 #include "acquisition/ring_buffer.hpp"
+#include "performance/monitor.hpp"
 
 namespace {
 
@@ -77,19 +78,30 @@ ApplicationOptions parse_options(int argc, char **argv) {
 
 class LiveProcessing final {
 public:
+    static constexpr std::size_t preview_queue_bytes = 128ULL * 1024 * 1024;
+    static constexpr std::size_t science_queue_bytes = 512ULL * 1024 * 1024;
+    static constexpr std::int64_t required_history_us = 2'000'000;
+    static constexpr std::size_t ring_bytes = 1024ULL * 1024 * 1024;
+
     LiveProcessing(std::uint16_t width, std::uint16_t height,
                    Metavision::PeriodicFrameGenerationAlgorithm &frame_generator,
                    std::atomic<bool> &preview_enabled)
         : frame_generator_(frame_generator), preview_enabled_(preview_enabled),
-          preview_queue_(256, 128ULL * 1024 * 1024),
-          science_queue_(4096, 512ULL * 1024 * 1024),
-          ring_(2'000'000, 1024ULL * 1024 * 1024),
+          preview_queue_(256, preview_queue_bytes),
+          science_queue_(4096, science_queue_bytes),
+          ring_(required_history_us, ring_bytes),
           source_(width, height, [this](const ebc::acquisition::EventBlockRef &block) {
               science_queue_.try_push(block);
               if (preview_enabled_.load(std::memory_order_relaxed)) {
                   preview_queue_.try_push(block);
               }
+              monitor_.observe(
+                  ebc::performance::Stage::Received,
+                  {block->metadata().segment, block->last_camera_us(),
+                   block->metadata().receipt_monotonic_ns,
+                   block->end_event_index()});
           }) {
+        monitor_.set_stream_expected(true);
         science_worker_ = std::thread([this] { science_loop(); });
         try {
             preview_worker_ = std::thread([this] { preview_loop(); });
@@ -150,16 +162,41 @@ public:
         const auto science = science_queue_.metrics();
         const auto ring = ring_.metrics();
         const auto source = source_.snapshot();
+        monitor_.set_stream_expected(false);
+        monitor_.set_queue(
+            0, {preview.bytes, preview_queue_bytes, preview.high_water_bytes,
+                preview_queue_.oldest_receipt_monotonic_ns()});
+        monitor_.set_queue(
+            1, {science.bytes, science_queue_bytes, science.high_water_bytes,
+                science_queue_.oldest_receipt_monotonic_ns()});
+        monitor_.set_history(ring.retained_history_us, required_history_us);
+        monitor_.set_integrity_counters(
+            science.rejected_events + ring.rejected_events, 0, 0);
+        const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::steady_clock::now().time_since_epoch())
+                             .count();
+        const auto performance = monitor_.sample(now);
         std::cout << "Live processing summary: received_events=" << source.events
                   << " blocks=" << source.blocks
                   << " segments=" << source.segments
                   << " preview_accepted_events=" << preview.accepted_events
                   << " preview_rejected_events=" << preview.rejected_events
+                  << " preview_queue_high_water_bytes="
+                  << preview.high_water_bytes
                   << " science_accepted_events=" << science.accepted_events
                   << " science_rejected_events=" << science.rejected_events
+                  << " science_queue_high_water_bytes="
+                  << science.high_water_bytes
                   << " ring_history_us=" << ring.retained_history_us
                   << " ring_high_water_bytes=" << ring.high_water_bytes
                   << " ring_rejected_events=" << ring.rejected_events
+                  << " incoming_ev_s=" << performance.incoming_events_per_second
+                  << " processed_ev_s=" << performance.processed_events_per_second
+                  << " processing_lag_us="
+                  << performance.processing_lag_us.value_or(-1)
+                  << " max_queue_fill=" << performance.maximum_queue_fill
+                  << " warning=" << static_cast<int>(performance.warning)
+                  << " transport_loss=unknown"
                   << std::endl;
         if (callback_failures_.load() != 0 || preview.rejected_events != 0 ||
             science.rejected_events != 0 || ring.rejected_events != 0 ||
@@ -183,6 +220,13 @@ private:
         while (const auto block = science_queue_.wait_pop()) {
             try {
                 ring_.append(block);
+                monitor_.observe(
+                    ebc::performance::Stage::Processed,
+                    {block->metadata().segment, block->last_camera_us(),
+                     std::chrono::duration_cast<std::chrono::nanoseconds>(
+                         std::chrono::steady_clock::now().time_since_epoch())
+                         .count(),
+                     block->end_event_index()});
             } catch (const std::exception &error) {
                 record_processing_error(error);
             }
@@ -228,6 +272,7 @@ private:
     ebc::acquisition::BoundedEventQueue preview_queue_;
     ebc::acquisition::BoundedEventQueue science_queue_;
     ebc::acquisition::UnfilteredRingBuffer ring_;
+    ebc::performance::Monitor monitor_;
     ebc::acquisition::DecodedEventSource source_;
     std::thread preview_worker_;
     std::thread science_worker_;

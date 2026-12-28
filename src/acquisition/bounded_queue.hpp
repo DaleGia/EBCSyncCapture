@@ -105,6 +105,14 @@ public:
                 rejected_events_,   closed_};
     }
 
+    std::optional<std::int64_t> oldest_receipt_monotonic_ns() const {
+        std::lock_guard<std::mutex> guard(mutex_);
+        if (queue_.empty()) {
+            return std::nullopt;
+        }
+        return queue_.front()->metadata().receipt_monotonic_ns;
+    }
+
     std::vector<LossInterval> take_loss_intervals() {
         std::lock_guard<std::mutex> guard(mutex_);
         auto result = std::move(losses_);

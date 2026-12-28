@@ -53,7 +53,19 @@ cross-segment invalidation, queue age/fill, warning hysteresis, stream stalls,
 detector idle, unknown/zero/nonzero transport counters, history depletion,
 software drops and writer failures.
 
+The live application now records `Received` samples when an immutable block is
+handed to the bounded queues and `Processed` samples after the science worker
+has handled that block. Shutdown reports the final one-second incoming and
+processed rates, same-segment processing lag, current queue fill, warning level,
+queue high-water bytes, retained ring history and software rejection counters.
+The transport-loss field remains `unknown` because this camera interface has
+not exposed an independent loss counter. A preview-enabled physical run
+measured approximately 1.28 MEv/s in the final rate window, zero final
+processing lag and zero queue/ring rejection; this was scene-limited rather
+than a saturation test.
+
 Live CPU/RAM/disk telemetry, disk-duration estimates, GUI presentation and
 overload actions (preview shedding, optional diagnostic suspension and policy
-transition logging) are not yet integrated. Those items remain open under
-roadmap issue #8.
+transition logging) are not yet integrated. The scientific writer is also not
+connected to the `Written` stage. Those items remain open under roadmap issue
+#8.

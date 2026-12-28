@@ -111,8 +111,13 @@ int main() {
                 queue.try_push(third) == PushResult::QueueFull &&
                 queue.try_push(fourth) == PushResult::QueueFull,
             "bounded queue rejects instead of silently dropping");
+    require(queue.oldest_receipt_monotonic_ns() ==
+                first->metadata().receipt_monotonic_ns,
+            "queue exposes the oldest accepted receipt for age monitoring");
     require(queue.try_pop() == first && queue.try_pop() == second && !queue.try_pop(),
             "queue retains input order");
+    require(!queue.oldest_receipt_monotonic_ns(),
+            "empty queue has no oldest receipt timestamp");
     const auto losses = queue.take_loss_intervals();
     require(losses.size() == 1 && losses[0].first_sequence == 2 &&
                 losses[0].last_sequence == 3 && losses[0].event_count == 8,
