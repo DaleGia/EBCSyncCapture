@@ -81,22 +81,23 @@ unreachable; it is never silently reported as convergence.
 
 This is control-software validation, not camera calibration. The connected USB
 device identified during the 2026-12-27 audit is an IDS UE-39B0XCP with an
-IMX636, despite the initial IMX646 description. Camera access is currently
-blocked by the missing user device-group membership. No live direction,
-latency, settling, stability, or safe tuning-gain result has therefore been
-established, and automatic writes must remain disabled.
+IMX636, despite the initial IMX646 description. Camera access and streaming are
+now working for the acquisition user, and the current values plus manufacturer
+recommended/allowed ranges have been read. No controlled bias write has yet
+been made, so live direction, latency, settling, stability and safe tuning gain
+remain unestablished. Automatic writes must remain disabled.
 
 ## Required physical characterization
 
-After device permissions are corrected, first run `ebc_camera_info` without
-stream cycles to record all current values, recommended and allowed ranges,
-descriptions, and modifiability. Preserve that output and the original bias
-snapshot. With stable dark/sky illumination, vary one contrast bias at a time
-by small steps strictly inside its recommended range, restore after each sweep,
-and record unfiltered ON/OFF rates, spatial distribution, write/readback,
-response latency, settling time, temperature, and inhibition state. Repeat in
-both directions to expose hysteresis. Only the sign and range demonstrated for
-that physical sensor and configuration may be entered as verified capability.
+The capability snapshot from `ebc_camera_info` is recorded in the hardware
+audit. Before characterization, capture a fresh original-bias snapshot and
+install an exception-safe restoration guard. With stable dark/sky illumination,
+vary one contrast bias at a time by small steps strictly inside its recommended
+range, restore after each sweep, and record unfiltered ON/OFF rates, spatial
+distribution, write/readback, response latency, settling time, temperature,
+and inhibition state. Repeat in both directions to expose hysteresis. Only the
+sign and range demonstrated for that physical sensor and configuration may be
+entered as verified capability.
 
 Do not infer astronomical sensitivity from event-rate regulation. Optical
 injection and field recordings are required to determine detection completeness
