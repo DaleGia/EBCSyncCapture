@@ -1,4 +1,5 @@
 #include "GNSS.hpp"
+#include "timing/clock_model.hpp"
 
 #include <gps.h>
 
@@ -43,7 +44,12 @@ GNSSSnapshot GNSS::snapshot() const {
     return snapshot_;
 }
 
-void GNSS::publish(const GNSSSnapshot &snapshot) {
+void GNSS::publish(GNSSSnapshot snapshot) {
+    // Disconnection/open-failure reports have no receiver time, but still
+    // need a host receipt timestamp for offline dropout reconstruction.
+    if (snapshot.receiptMonotonicNanoseconds == 0) {
+        snapshot.receiptMonotonicNanoseconds = monotonic_now_ns();
+    }
     Callback callback;
     {
         std::lock_guard<std::mutex> guard(mutex_);
@@ -90,14 +96,17 @@ void GNSS::loop() {
             if ((gpsData.set & MODE_SET) != 0) {
                 next.mode = gpsData.fix.mode;
             }
-            if ((gpsData.set & TIME_SET) != 0 && gpsData.fix.time.tv_sec >= 0 &&
-                gpsData.fix.time.tv_nsec >= 0 && gpsData.fix.time.tv_nsec < 1'000'000'000L &&
-                static_cast<std::uint64_t>(gpsData.fix.time.tv_sec) <=
-                    static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max() /
-                                               1'000'000'000LL)) {
-                next.timeValid = true;
-                next.utcNanoseconds = static_cast<std::int64_t>(gpsData.fix.time.tv_sec) * 1'000'000'000LL +
-                                      static_cast<std::int64_t>(gpsData.fix.time.tv_nsec);
+            if ((gpsData.set & TIME_SET) != 0) {
+                try {
+                    next.utcNanoseconds = ebc::timing::utc_ns(
+                        gpsData.fix.time.tv_sec, gpsData.fix.time.tv_nsec);
+                    next.timeValid = true;
+                } catch (const std::invalid_argument &) {
+                    // A malformed or unrepresentable receiver epoch is an
+                    // invalid sample, never signed-integer overflow.
+                }
+            }
+            if (next.timeValid) {
                 if ((gpsData.set & TIMERR_SET) != 0 && std::isfinite(gpsData.fix.ept) &&
                     gpsData.fix.ept >= 0.0 && gpsData.fix.ept <= 1'000'000.0) {
                     next.timeUncertaintyNanoseconds =

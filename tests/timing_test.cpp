@@ -19,6 +19,17 @@ void require(bool condition, const char *message) {
 int main() {
     require(utc_ns(1'700'000'000, 250'000'000) == 1'700'000'000'250'000'000LL,
             "UTC seconds/nanoseconds conversion");
+    const auto maximum = std::numeric_limits<std::int64_t>::max();
+    require(utc_ns(maximum / kNsPerSecond, maximum % kNsPerSecond) == maximum,
+            "largest representable UTC epoch retains exact nanoseconds");
+    for (const auto &parts : {std::pair<std::int64_t, std::int64_t>{-1, 0},
+                              {0, -1}, {0, kNsPerSecond},
+                              {maximum / kNsPerSecond, maximum % kNsPerSecond + 1}}) {
+        bool rejected = false;
+        try { (void)utc_ns(parts.first, parts.second); }
+        catch (const std::invalid_argument &) { rejected = true; }
+        require(rejected, "invalid or overflowing UTC sample is rejected");
+    }
 
     PpsClockModel clock;
     clock.start_segment(0);

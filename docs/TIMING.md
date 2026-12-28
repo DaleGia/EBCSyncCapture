@@ -77,6 +77,15 @@ fit, bounded holdover, timestamp reset segments, host-clock steps, asynchronous
 audit draining and exact CSV reconstruction. The live wrapper is tested with
 simulated edge/epoch sequences and sanitizers.
 
+GPSD disconnection and connection-failure reports carry the monotonic host
+receipt time even when no receiver UTC is available. The live GPSD adapter uses
+the same checked integer seconds/nanoseconds converter as the clock model;
+malformed epochs and addition overflow are rejected as invalid samples. Tests
+include the exact largest signed 64-bit nanosecond epoch and the next nanosecond.
+On 2026-12-29 a short physical-camera RAW run finalized cleanly and logged two
+unavailable-GNSS reports with nonzero, increasing monotonic receipt timestamps.
+This verifies dropout audit placement, not receiver UTC or PPS association.
+
 A covered-sensor hardware run on the IDS IMX636 recorded 5,048,052 events in a
 three-second native RAW file. Preserve-time replay recovered exactly 5,048,052
 events in one segment with no software rejection. The corresponding audit

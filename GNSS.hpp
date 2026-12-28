@@ -36,7 +36,7 @@ public:
 
 private:
     void loop();
-    void publish(const GNSSSnapshot &snapshot);
+    void publish(GNSSSnapshot snapshot);
 
     std::atomic<bool> stopRequested_{false};
     mutable std::mutex mutex_;
