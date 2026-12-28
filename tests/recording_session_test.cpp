@@ -265,6 +265,10 @@ int main() {
                     4, 10, 102, 1'150'000'000, 1'800'000'000'150'000'000LL,
                     {{60'000, 3, 4, 1}})),
                 "continued RAW audit block is accepted");
+        require(audit.try_block(make_block(
+                    4, 11, 103, 1'160'000'000, 1'800'000'000'162'000'000LL,
+                    {{61'000, 3, 4, 0}})),
+                "sub-interval final block is retained at reset");
         require(audit.try_gnss({1'160'000'000, std::nullopt, std::nullopt,
                                 1, std::nullopt, std::nullopt, std::nullopt,
                                 false, false}),
@@ -274,19 +278,23 @@ int main() {
                                "accepted_unassociated"}),
                 "unassociated PPS edge is retained");
         require(audit.try_block(make_block(
-                    5, 0, 103, 1'200'000'000, 1'800'000'000'200'000'000LL,
+                    5, 0, 104, 1'200'000'000, 1'800'000'000'200'000'000LL,
                     {{7, 4, 5, 1}})),
                 "camera timestamp reset begins a new audited segment");
+        require(audit.try_block(make_block(
+                    5, 1, 105, 1'210'000'000, 1'800'000'000'210'000'000LL,
+                    {{17, 4, 5, 0}})),
+                "sub-interval final block is retained at close");
         require(audit.close(), "audit queue drains without an integrity failure");
         const auto metrics = audit.metrics();
-        require(metrics.accepted_commands == 5 && metrics.rejected_commands == 0 &&
+        require(metrics.accepted_commands == 7 && metrics.rejected_commands == 0 &&
                     metrics.closed && !metrics.failed,
                 "audit queue publishes explicit integrity metrics");
         audited.finalize(start + 1'000);
     }
     const auto segments = read_file(audited_final / "timing_segments.csv");
-    require(segments.find("4,50000,0,100,103") != std::string::npos &&
-                segments.find("5,7,200000,103,104") != std::string::npos,
+    require(segments.find("4,50000,0,100,104") != std::string::npos &&
+                segments.find("5,7,200000,104,106") != std::string::npos,
             "timing segments preserve observation-relative time and source bounds");
     const auto system_clock = read_file(audited_final / "system_clock.csv");
     require(system_clock.find("4,101,50010,1000000000,1800000000000000000,0") !=
@@ -294,6 +302,13 @@ int main() {
                 system_clock.find("4,102,60000,1150000000,1800000000150000000,0") !=
                     std::string::npos,
             "sparse paired monotonic/system clock anchors are durable");
+    require(system_clock.find("4,103,61000,1160000000,1800000000162000000,1") !=
+                std::string::npos &&
+            system_clock.find("5,105,17,1210000000,1800000000210000000,0") !=
+                std::string::npos,
+            "final anchors survive reset/close and retain host-step flags");
+    require(std::count(system_clock.begin(), system_clock.end(), '\n') == 6,
+            "five distinct anchors plus header; no duplicate final anchor");
     require(read_file(audited_final / "gnss.csv").find(
                 "1160000000,,,1,,,,0,0") != std::string::npos,
             "invalid GNSS state is explicit rather than fabricated");

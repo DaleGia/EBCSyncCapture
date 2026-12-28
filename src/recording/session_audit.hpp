@@ -256,6 +256,8 @@ private:
             segment_end_source_index_ = command.end_source_index;
         }
 
+        last_block_ = command;
+
         const bool anchor_due =
             !have_system_anchor_ ||
             command.receipt_monotonic_ns - last_anchor_monotonic_ns_ >=
@@ -263,6 +265,10 @@ private:
         if (!anchor_due || command.receipt_utc_ns < 0) {
             return;
         }
+        write_system_anchor(command);
+    }
+
+    void write_system_anchor(const Command &command) {
         bool host_step = false;
         if (have_system_anchor_) {
             const long double monotonic_delta =
@@ -279,11 +285,17 @@ private:
         have_system_anchor_ = true;
         last_anchor_monotonic_ns_ = command.receipt_monotonic_ns;
         last_anchor_utc_ns_ = command.receipt_utc_ns;
+        last_anchor_source_index_ = command.end_source_index - 1;
     }
 
     void finish_segment() {
         if (!have_segment_) {
             return;
+        }
+        if (last_block_.receipt_utc_ns >= 0 &&
+            (!have_system_anchor_ || last_anchor_source_index_ !=
+                                         last_block_.end_source_index - 1)) {
+            write_system_anchor(last_block_);
         }
         session_.append_timing_segment(
             current_segment_, segment_origin_camera_us_, segment_start_us_,
@@ -314,6 +326,8 @@ private:
     std::uint64_t segment_start_source_index_{0};
     std::uint64_t segment_end_source_index_{0};
     bool have_system_anchor_{false};
+    Command last_block_;
+    std::uint64_t last_anchor_source_index_{0};
     std::int64_t last_anchor_monotonic_ns_{0};
     std::int64_t last_anchor_utc_ns_{0};
 };

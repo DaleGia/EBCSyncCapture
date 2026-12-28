@@ -33,7 +33,8 @@ The audit worker writes:
   session, observation-relative segment start, and half-open global decoded
   source-index bounds;
 - `system_clock.csv`: paired monotonic/system-clock samples at the first block
-  and at most 10 Hz thereafter, including an explicit host-step flag when the
+  and at most 10 Hz thereafter, plus the final block of each segment (including
+  recording close), including an explicit host-step flag when the
   two clock deltas diverge by more than 1 ms;
 - `gnss.csv`: valid reports and explicit disconnected/no-fix states without
   inventing UTC or coordinates; and
@@ -108,3 +109,37 @@ not a sustained throughput measurement or a hardware-loss measurement.
 Detector-configuration and complete diagnostic log-row wiring
 remain in progress. Camera-SDK disk-full and physical disconnect validation
 also remain outstanding.
+
+## Reading RAW timing sidecars
+
+`offline/raw_timing.py` provides `RawTimingAudit(directory)`. It accepts only
+published complete observations and validates segment bounds and anchor order.
+Call `event_time(segment, source_index, camera_us)` with Python integers to
+obtain the original camera time, observation-relative session time, host UTC
+estimate, and explicit timing quality. Arithmetic remains integer nanoseconds;
+the reader does not round large UTC epochs through floating point.
+
+Use original, unshifted timestamps when decoding RAW. `source_index` is the
+global decoded acquisition index recorded in the sidecar, **not** automatically
+the index within the RAW file. Verify file/audit start-boundary alignment before
+translating replay indices. Counts alone cannot prove that alignment. The reader
+rejects out-of-range indices and disagreements at or between recorded anchors,
+but cannot prove an arbitrary event is the corresponding original event.
+
+An exact anchor returns `HOST_RECEIPT`. Between anchors in the same segment,
+`HOST_INTERPOLATED` is available only without a flagged host step or a discrepancy
+over 1 ms between the monotonic and UTC deltas. There is no extrapolation.
+USB/decoder/host latency is not calibrated, so host uncertainty remains `None`.
+The reader currently leaves GNSS UTC and GNSS uncertainty `None`; generic GPSD
+reports and unassociated PPS edges must not be promoted to absolute event UTC.
+PPS clock reconstruction and verified SDK replay-boundary alignment remain
+outstanding for the full RAW reconstruction acceptance check.
+
+Validation on 2026-12-29: all 21 Release tests passed, including integer reader
+reconstruction, reset segments, duplicate camera timestamps, host-step rejection,
+incomplete/malformed audits and mismatched indices. Recording-session/ENOSPC
+tests also passed ASan/UBSan. A 750 ms physical-camera session finalized with
+7,117,063 audited events and nine host anchors. The reader verified the final
+anchor at source index 7,117,062 and reproduced its host receipt nanoseconds
+exactly; GNSS UTC remained unavailable. This checks the live sidecar, not exact
+RAW replay alignment or absolute timing accuracy.

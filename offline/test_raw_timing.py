@@ -1,0 +1,66 @@
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from raw_timing import RawTimingAudit
+
+
+class RawTimingTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        (self.root / "observation.json").write_text(json.dumps(
+            dict(schema="EBC-observation-session-1", state="complete")))
+        (self.root / "timing_segments.csv").write_text(
+            "segment,origin_camera_us,session_start_us,start_source_index,end_source_index\n"
+            "4,100,0,1000,1010\n5,5,1000,1010,1012\n")
+        self.header = "segment,source_index,camera_us,receipt_monotonic_ns,receipt_utc_ns,host_step_detected\n"
+        self.rows = ("4,1000,100,1000000,1800000000000000001,0\n"
+                     "4,1009,200,1100000,1800000000000100001,0\n"
+                     "5,1010,5,2000000,1800000000001000001,0\n"
+                     "5,1011,6,2001000,1800000000001001001,0\n")
+        self.write_anchors(self.rows)
+
+    def write_anchors(self, rows):
+        (self.root / "system_clock.csv").write_text(self.header + rows)
+
+    def test_integer_reconstruction_reset_and_duplicate_timestamp(self):
+        audit = RawTimingAudit(self.root)
+        event = audit.event_time(4, 1005, 150)
+        self.assertEqual(event["host_utc_ns"], 1800000000000050001)
+        self.assertEqual(event["session_us"], 50)
+        self.assertIsNone(event["gnss_utc_ns"])
+        self.assertIsNone(event["host_uncertainty_ns"])
+        self.assertEqual(audit.event_time(5, 1011, 6)["session_us"], 1001)
+        self.assertEqual(audit.event_time(4, 1001, 100)["host_utc_ns"],
+                         audit.event_time(4, 1000, 100)["host_utc_ns"])
+
+    def test_no_extrapolation_or_implicit_raw_index_alignment(self):
+        self.write_anchors(self.rows.replace("4,1000,100,", "4,1001,100,"))
+        audit = RawTimingAudit(self.root)
+        self.assertIsNone(audit.event_time(4, 1000, 100)["host_utc_ns"])
+        for index, camera in [(0, 100), (1010, 200), (1009, 199), (1005, 201)]:
+            with self.assertRaises(ValueError):
+                audit.event_time(4, index, camera)
+
+    def test_reject_step_even_without_flag(self):
+        for rows in (self.rows.replace("0000100001,0", "0000100001,1"),
+                     self.rows.replace("0000100001,0", "0002100001,0")):
+            self.write_anchors(rows)
+            self.assertIsNone(RawTimingAudit(self.root).event_time(4, 1005, 150)["host_utc_ns"])
+
+    def test_malformed_or_incomplete_audit(self):
+        self.write_anchors(self.rows + self.rows.splitlines()[0] + "\n")
+        with self.assertRaises(ValueError):
+            RawTimingAudit(self.root)
+        self.write_anchors(self.rows)
+        (self.root / "observation.json").write_text(json.dumps(
+            dict(schema="EBC-observation-session-1", state="failed")))
+        with self.assertRaises(ValueError):
+            RawTimingAudit(self.root)
+
+
+if __name__ == "__main__":
+    unittest.main()
