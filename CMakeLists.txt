@@ -52,6 +52,16 @@ if(BUILD_TESTING)
     target_compile_options(ebc_recording_session_test PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME recording_session COMMAND ebc_recording_session_test)
 
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_executable(ebc_recording_enospc_test tests/recording_enospc_test.cpp)
+        target_link_libraries(ebc_recording_enospc_test PRIVATE ebc_acquisition Threads::Threads)
+        target_compile_options(ebc_recording_enospc_test PRIVATE -Wall -Wextra -Wpedantic)
+        add_test(NAME recording_enospc COMMAND bash
+            "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_recording_enospc.sh"
+            $<TARGET_FILE:ebc_recording_enospc_test>)
+        set_tests_properties(recording_enospc PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 15)
+    endif()
+
     add_executable(ebc_replay_test tests/replay_test.cpp)
     target_link_libraries(ebc_replay_test PRIVATE ebc_acquisition Threads::Threads)
     target_compile_options(ebc_replay_test PRIVATE -Wall -Wextra -Wpedantic)

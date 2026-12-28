@@ -82,6 +82,23 @@ worker. It verifies that a real log-write failure becomes observable before
 close and that close reports failure. This does not simulate an actual full
 filesystem or physical camera disconnection.
 
+On Linux, `recording_enospc` adds an actual full-filesystem regression using a
+private user/mount namespace and a disposable 4 MiB tmpfs. It verifies the
+free-space warning, asynchronous audit write failure, rejection of finalization,
+preservation of the previous manifest and existing payload, and persistence of
+the failed state after space is recovered. It passed on this host on 2026-12-29.
+The test skips explicitly if user/mount namespaces are unavailable. To run it:
+
+```sh
+cmake --build build-release-local --target ebc_recording_enospc_test
+ctest --test-dir build-release-local -R recording_enospc --output-on-failure
+```
+
+The test executable refuses any directory except an empty tmpfs of at most
+8 MiB; the wrapper mounts only 4 MiB and unmounts it on exit. This exercises the
+session/audit layer; it does not establish how the camera SDK RAW writer behaves
+on ENOSPC or replace an application-level recording fault test.
+
 Validation on 2026-12-29: the full application compiled, all 19 Release CTest
 tests passed with the staged dependency libraries on `LD_LIBRARY_PATH`, and a
 1.5-second automatic-exit camera run completed with 11,845,676 decoded events
@@ -89,5 +106,5 @@ and zero reported software queue rejections. This is a lifecycle smoke check,
 not a sustained throughput measurement or a hardware-loss measurement.
 
 Detector-configuration and complete diagnostic log-row wiring
-remain in progress. Disposable-filesystem disk-full and physical disconnect
-validation also remain outstanding.
+remain in progress. Camera-SDK disk-full and physical disconnect validation
+also remain outstanding.
