@@ -1,5 +1,7 @@
 #include "PPSSync.hpp"
 
+#include <algorithm>
+
 PPSSync::PPSSync() {
     startSegment(0);
 }
@@ -9,6 +11,7 @@ void PPSSync::startSegment(std::uint64_t segment) {
     clock_.start_segment(segment);
     associator_.start_segment(segment);
     latest_ = {};
+    edgeDetails_.clear();
 }
 
 PPSSnapshot PPSSync::observeRisingEdge(std::int64_t cameraTimestampUs,
@@ -17,6 +20,11 @@ PPSSnapshot PPSSync::observeRisingEdge(std::int64_t cameraTimestampUs,
     const auto edge = clock_.observe_rising_edge(cameraTimestampUs);
     if (edge.accepted) {
         associator_.observe_rising_edge(cameraTimestampUs, receiptMonotonicNanoseconds);
+        edgeDetails_.push_back(
+            {cameraTimestampUs, edge.interval_us, edge.jitter_us});
+        while (edgeDetails_.size() > 16) {
+            edgeDetails_.pop_front();
+        }
     }
     latest_.edgeAccepted = edge.accepted;
     latest_.duplicateEdge = edge.duplicate;
@@ -28,19 +36,42 @@ PPSSnapshot PPSSync::observeRisingEdge(std::int64_t cameraTimestampUs,
     return latest_;
 }
 
-ebc::timing::AssociationStatus PPSSync::associateEpoch(const ebc::timing::PpsEpochMessage &message) {
+PPSAssociation PPSSync::associateEpochDetailed(
+    const ebc::timing::PpsEpochMessage &message) {
     std::lock_guard<std::mutex> guard(mutex_);
-    const auto association = associator_.associate(message);
+    auto association = associator_.associate(message);
     if (association.anchor) {
         if (!clock_.add_anchor(association.anchor->camera_us, association.anchor->utc_ns,
                                association.anchor->uncertainty_ns)) {
-            return ebc::timing::AssociationStatus::ClockRejected;
+            association.status = ebc::timing::AssociationStatus::ClockRejected;
+            association.anchor.reset();
+            return {association.status, std::nullopt, std::nullopt,
+                    std::nullopt, clock_.quality()};
         }
         if (latest_.cameraTimestampUs) {
             latest_.time = clock_.estimate(*latest_.cameraTimestampUs);
         }
     }
-    return association.status;
+    PPSAssociation result;
+    result.status = association.status;
+    result.anchor = association.anchor;
+    result.quality = clock_.quality();
+    if (association.anchor) {
+        const auto found = std::find_if(
+            edgeDetails_.begin(), edgeDetails_.end(), [&](const EdgeDetails &edge) {
+                return edge.cameraUs == association.anchor->camera_us;
+            });
+        if (found != edgeDetails_.end()) {
+            result.intervalUs = found->intervalUs;
+            result.jitterUs = found->jitterUs;
+        }
+    }
+    return result;
+}
+
+ebc::timing::AssociationStatus PPSSync::associateEpoch(
+    const ebc::timing::PpsEpochMessage &message) {
+    return associateEpochDetailed(message).status;
 }
 
 PPSSnapshot PPSSync::latest() const {

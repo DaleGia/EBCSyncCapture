@@ -224,7 +224,7 @@ public:
         ensure_open();
         auto *state = find_segment(segment);
         if (camera_us < 0 || utc_ns < 0 || uncertainty_ns < 0 || interval_us < 0 ||
-            jitter_us < 0 || quality_code <= 0 || !state ||
+            quality_code <= 0 || !state ||
             camera_us < state->origin_camera_us ||
             (state->last_pps_camera_us >= 0 &&
              (camera_us <= state->last_pps_camera_us || utc_ns <= state->last_pps_utc_ns))) {

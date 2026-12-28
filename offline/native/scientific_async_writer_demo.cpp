@@ -108,6 +108,8 @@ int main(int argc, char **argv) {
         if (!writer.try_begin_segment(0, 0, 0, 0) ||
             !writer.try_system_receipt(events) ||
             !writer.try_gnss({900'000, 1'800'000'000'000'000'000LL, -1, 1}) ||
+            !writer.try_pps({0, 10'000, 1'800'000'000'010'000'000LL,
+                             5'000, 999'998, -2, 2}) ||
             !writer.try_candidate(candidate) ||
             !writer.try_window(event_window(events)) ||
             !writer.try_window(empty_window()) ||
@@ -115,7 +117,7 @@ int main(int argc, char **argv) {
             throw std::runtime_error("asynchronous writer failed: " + writer.error());
         }
         const auto metrics = writer.metrics();
-        if (metrics.accepted_commands != 7 || metrics.written_events != 2 ||
+        if (metrics.accepted_commands != 8 || metrics.written_events != 2 ||
             metrics.rejected_commands != 0 || !metrics.finalized || metrics.failed) {
             throw std::runtime_error("invalid asynchronous writer metrics");
         }

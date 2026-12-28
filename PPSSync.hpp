@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <mutex>
 #include <optional>
+#include <deque>
 
 struct PPSSnapshot {
     bool edgeAccepted{false};
@@ -16,6 +17,15 @@ struct PPSSnapshot {
     ebc::timing::Estimate time;
 };
 
+struct PPSAssociation {
+    ebc::timing::AssociationStatus status{
+        ebc::timing::AssociationStatus::InvalidMessage};
+    std::optional<ebc::timing::Anchor> anchor;
+    std::optional<std::int64_t> intervalUs;
+    std::optional<std::int64_t> jitterUs;
+    ebc::timing::Quality quality{ebc::timing::Quality::NoSignal};
+};
+
 class PPSSync {
 public:
     PPSSync();
@@ -23,6 +33,8 @@ public:
     void startSegment(std::uint64_t segment);
     PPSSnapshot observeRisingEdge(std::int64_t cameraTimestampUs,
                                   std::int64_t receiptMonotonicNanoseconds);
+    PPSAssociation associateEpochDetailed(
+        const ebc::timing::PpsEpochMessage &message);
     ebc::timing::AssociationStatus associateEpoch(const ebc::timing::PpsEpochMessage &message);
     PPSSnapshot latest() const;
     PPSSnapshot snapshot(std::int64_t cameraTimestampUs) const;
@@ -32,4 +44,10 @@ private:
     ebc::timing::PpsClockModel clock_;
     ebc::timing::PpsAssociator associator_;
     PPSSnapshot latest_;
+    struct EdgeDetails {
+        std::int64_t cameraUs{0};
+        std::optional<std::int64_t> intervalUs;
+        std::optional<std::int64_t> jitterUs;
+    };
+    std::deque<EdgeDetails> edgeDetails_;
 };

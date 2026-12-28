@@ -50,6 +50,10 @@ class ScientificAsyncWriterTests(unittest.TestCase):
                   sentinel, sentinel, sentinel]],
             )
             np.testing.assert_array_equal(
+                handle["timing/pps"][:],
+                [[0, 10000, 1800000000010000000, 5000, 999998, -2, 2]],
+            )
+            np.testing.assert_array_equal(
                 handle["detections/event_ranges"][:],
                 [[0, 10000, 20000, 1, 3], [0, 20000, 30000, 3, 3]],
             )

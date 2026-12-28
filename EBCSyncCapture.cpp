@@ -21,6 +21,7 @@
 #include <cmath>
 #include <ctime>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <mutex>
 #include <optional>
@@ -119,11 +120,13 @@ public:
                    std::atomic<bool> &preview_enabled, bool detection_enabled,
                    const std::optional<std::filesystem::path> &scientific_output,
                    ebc::recording::ScientificWriterInitialMetadata
-                       scientific_metadata)
+                       scientific_metadata,
+                   std::function<void(std::uint64_t)> timing_segment_sink)
         : frame_generator_(frame_generator), preview_enabled_(preview_enabled),
           preview_queue_(256, preview_queue_bytes),
           science_queue_(4096, science_queue_bytes),
           ring_(required_history_us, ring_bytes),
+          timing_segment_sink_(std::move(timing_segment_sink)),
           scientific_writer_(scientific_output
                                  ? std::make_unique<ebc::recording::ScientificAsyncWriter>(
                                        *scientific_output, width, height, 4096,
@@ -134,6 +137,9 @@ public:
                                 ? make_science_pipeline()
                                 : nullptr),
           source_(width, height, [this](const ebc::acquisition::EventBlockRef &block) {
+              if (block->metadata().sequence == 0 && timing_segment_sink_) {
+                  timing_segment_sink_(block->metadata().segment);
+              }
               science_queue_.try_push(block);
               if (preview_enabled_.load(std::memory_order_relaxed)) {
                   preview_queue_.try_push(block);
@@ -477,6 +483,7 @@ private:
     ebc::acquisition::BoundedEventQueue preview_queue_;
     ebc::acquisition::BoundedEventQueue science_queue_;
     ebc::acquisition::UnfilteredRingBuffer ring_;
+    std::function<void(std::uint64_t)> timing_segment_sink_;
     std::unique_ptr<ebc::recording::ScientificAsyncWriter> scientific_writer_;
     std::unique_ptr<ebc::processing::LiveSciencePipeline> science_pipeline_;
     ebc::performance::Monitor monitor_;
@@ -588,7 +595,8 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
                      "unavailable until explicit PPS epoch association; GPSD TPV reports are logged independently"}}
                     .dump();
             return metadata;
-        }());
+        }(),
+        [this](std::uint64_t segment) { this->ppsSync.startSegment(segment); });
     CameraStopGuard camera_stop_guard{this->camera};
     GnssStopGuard gnss_stop_guard{this->gnss};
     this->gnss.start([&live_processing](const GNSSSnapshot &snapshot) {

@@ -95,6 +95,14 @@ are queued independently, but observation metadata declares absolute UTC
 unavailable until an explicit PPS epoch source is associated with camera
 trigger edges.
 
+PPS interval and jitter remain properties of the camera edge sequence even when
+an epoch message is missing. Jitter is signed (`measured_interval - nearest
+integer_seconds`), so an early pulse is negative. Only an unambiguous epoch
+association accepted by the clock model may enter `/timing/pps`; raw edges and
+generic GPSD TPV reports do not. The asynchronous writer supports these
+validated anchors, while the connected receiver still lacks satellite view and
+therefore supplies no physical epoch associations.
+
 The Python reader first applies an exact callback receipt where a stored event
 block is fully contained by that callback. For other events it interpolates
 between adjacent sparse receipt endpoints using integer arithmetic. It refuses
@@ -187,6 +195,13 @@ host-system timestamps. The difference between their consecutive intervals was
 between -294 ns and +56 ns during that short run. This checks pair capture and
 short-term host-clock consistency only; it does not establish UTC traceability
 or camera-to-host transport latency.
+
+The PPS segment-reset integration was then smoke-tested for two seconds with no
+physical PPS present: 4,158,982 events were processed with no queue/ring/writer
+rejection, the HDF5 file finalized cleanly, and `/timing/pps` correctly remained
+empty. The 10,000-pulse deterministic regression includes periodic missing
+epoch messages and preserves the correct edge association without inventing
+anchors; physical PPS and reset-boundary validation remains outstanding.
 
 ## 2026-12-27 synthetic storage benchmark
 

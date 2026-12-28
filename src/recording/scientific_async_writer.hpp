@@ -56,6 +56,16 @@ struct ScientificGnssSample {
     std::int64_t altitude_mm{std::numeric_limits<std::int64_t>::min()};
 };
 
+struct ScientificPpsAnchor {
+    std::uint64_t segment{0};
+    std::int64_t camera_us{0};
+    std::int64_t utc_ns{0};
+    std::int64_t uncertainty_ns{0};
+    std::int64_t interval_us{0};
+    std::int64_t jitter_us{0};
+    std::int64_t quality_code{0};
+};
+
 // Bounded single-consumer publication queue. The science worker submits
 // metadata and immutable event slices without performing HDF5 calls. Queue
 // rejection and writer failure are explicit integrity failures.
@@ -150,6 +160,14 @@ public:
         return try_push(std::move(command));
     }
 
+    bool try_pps(ScientificPpsAnchor anchor) {
+        Command command;
+        command.type = CommandType::Pps;
+        command.pps = anchor;
+        command.bytes = sizeof(Command);
+        return try_push(std::move(command));
+    }
+
     bool close() noexcept {
         {
             std::lock_guard<std::mutex> guard(mutex_);
@@ -196,6 +214,7 @@ private:
         EndSegment,
         SystemReceipt,
         Gnss,
+        Pps,
     };
 
     struct Command {
@@ -209,6 +228,7 @@ private:
         std::uint64_t source_count{0};
         std::int64_t receipt_utc_ns{-1};
         ScientificGnssSample gnss;
+        ScientificPpsAnchor pps;
         std::size_t bytes{0};
         std::optional<detection::Candidate> candidate;
         MaterializedTriggerWindow window;
@@ -371,6 +391,13 @@ private:
                 command.gnss.uncertainty_ns, command.gnss.mode,
                 command.gnss.latitude_nanodeg, command.gnss.longitude_nanodeg,
                 command.gnss.altitude_mm);
+            break;
+        case CommandType::Pps:
+            writer_->add_pps(
+                command.pps.segment, command.pps.camera_us,
+                command.pps.utc_ns, command.pps.uncertainty_ns,
+                command.pps.interval_us, command.pps.jitter_us,
+                command.pps.quality_code);
             break;
         }
     }
