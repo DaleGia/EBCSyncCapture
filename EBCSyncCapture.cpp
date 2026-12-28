@@ -14,19 +14,196 @@
 #include <metavision/hal/facilities/i_ll_biases.h>
 #include <metavision/hal/facilities/i_trigger_in.h>
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <ctime>
 #include <filesystem>
+#include <iostream>
+#include <mutex>
 #include <string>
 #include <cstdlib>
 #include <iomanip>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
+#include <vector>
 
 #include "EBCSyncCapture.hpp"
 #include "PPSSync.hpp"
 #include "GNSS.hpp"
+#include "acquisition/bounded_queue.hpp"
+#include "acquisition/decoded_source.hpp"
+#include "acquisition/ring_buffer.hpp"
+
+namespace {
+
+class LiveProcessing final {
+public:
+    LiveProcessing(std::uint16_t width, std::uint16_t height,
+                   Metavision::PeriodicFrameGenerationAlgorithm &frame_generator,
+                   std::atomic<bool> &preview_enabled)
+        : frame_generator_(frame_generator), preview_enabled_(preview_enabled),
+          preview_queue_(256, 128ULL * 1024 * 1024),
+          science_queue_(4096, 512ULL * 1024 * 1024),
+          ring_(2'000'000, 1024ULL * 1024 * 1024),
+          source_(width, height, [this](const ebc::acquisition::EventBlockRef &block) {
+              science_queue_.try_push(block);
+              if (preview_enabled_.load(std::memory_order_relaxed)) {
+                  preview_queue_.try_push(block);
+              }
+          }) {
+        science_worker_ = std::thread([this] { science_loop(); });
+        try {
+            preview_worker_ = std::thread([this] { preview_loop(); });
+        } catch (...) {
+            science_queue_.close();
+            science_worker_.join();
+            throw;
+        }
+    }
+
+    LiveProcessing(const LiveProcessing &) = delete;
+    LiveProcessing &operator=(const LiveProcessing &) = delete;
+
+    ~LiveProcessing() { stop(); }
+
+    void submit(const Metavision::EventCD *begin,
+                const Metavision::EventCD *end) noexcept {
+        try {
+            const auto receipt = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::steady_clock::now().time_since_epoch())
+                                     .count();
+            source_.submit(begin, end, receipt, [](const Metavision::EventCD &event) {
+                return ebc::acquisition::Event{
+                    event.t, event.x, event.y,
+                    static_cast<std::uint8_t>(event.p)};
+            });
+        } catch (const std::exception &error) {
+            callback_failures_.fetch_add(1, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> guard(error_mutex_);
+            last_error_ = error.what();
+        }
+    }
+
+    void reset_preview() {
+        std::lock_guard<std::mutex> guard(frame_mutex_);
+        frame_generator_.reset();
+    }
+
+    void set_accumulation_time(std::uint32_t accumulation_us) {
+        std::lock_guard<std::mutex> guard(frame_mutex_);
+        frame_generator_.set_accumulation_time_us(accumulation_us);
+    }
+
+    void stop() noexcept {
+        bool expected = false;
+        if (!stopped_.compare_exchange_strong(expected, true)) {
+            return;
+        }
+        preview_queue_.close();
+        science_queue_.close();
+        if (preview_worker_.joinable()) {
+            preview_worker_.join();
+        }
+        if (science_worker_.joinable()) {
+            science_worker_.join();
+        }
+        const auto preview = preview_queue_.metrics();
+        const auto science = science_queue_.metrics();
+        const auto ring = ring_.metrics();
+        if (callback_failures_.load() != 0 || preview.rejected_events != 0 ||
+            science.rejected_events != 0 || ring.rejected_events != 0 ||
+            processing_failures_.load() != 0) {
+            std::cerr << "Live processing integrity warning: callback_failures="
+                      << callback_failures_.load()
+                      << " preview_rejected_events=" << preview.rejected_events
+                      << " science_rejected_events=" << science.rejected_events
+                      << " ring_rejected_events=" << ring.rejected_events
+                      << " processing_failures=" << processing_failures_.load();
+            std::lock_guard<std::mutex> guard(error_mutex_);
+            if (!last_error_.empty()) {
+                std::cerr << " last_error=" << last_error_;
+            }
+            std::cerr << std::endl;
+        }
+    }
+
+private:
+    void science_loop() noexcept {
+        while (const auto block = science_queue_.wait_pop()) {
+            try {
+                ring_.append(block);
+            } catch (const std::exception &error) {
+                record_processing_error(error);
+            }
+        }
+    }
+
+    void preview_loop() noexcept {
+        std::uint64_t segment = 0;
+        bool have_segment = false;
+        while (const auto block = preview_queue_.wait_pop()) {
+            if (!preview_enabled_.load(std::memory_order_relaxed)) {
+                continue;
+            }
+            try {
+                std::vector<Metavision::EventCD> events;
+                events.reserve(block->events().size());
+                for (const auto &event : block->events()) {
+                    events.emplace_back(event.x, event.y,
+                                        static_cast<short>(event.polarity),
+                                        event.camera_us);
+                }
+                std::lock_guard<std::mutex> guard(frame_mutex_);
+                if (!have_segment || segment != block->metadata().segment) {
+                    frame_generator_.reset();
+                    segment = block->metadata().segment;
+                    have_segment = true;
+                }
+                frame_generator_.process_events(events.cbegin(), events.cend());
+            } catch (const std::exception &error) {
+                record_processing_error(error);
+            }
+        }
+    }
+
+    void record_processing_error(const std::exception &error) noexcept {
+        processing_failures_.fetch_add(1, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> guard(error_mutex_);
+        last_error_ = error.what();
+    }
+
+    Metavision::PeriodicFrameGenerationAlgorithm &frame_generator_;
+    std::atomic<bool> &preview_enabled_;
+    ebc::acquisition::BoundedEventQueue preview_queue_;
+    ebc::acquisition::BoundedEventQueue science_queue_;
+    ebc::acquisition::UnfilteredRingBuffer ring_;
+    ebc::acquisition::DecodedEventSource source_;
+    std::thread preview_worker_;
+    std::thread science_worker_;
+    std::mutex frame_mutex_;
+    std::mutex error_mutex_;
+    std::string last_error_;
+    std::atomic<std::uint64_t> callback_failures_{0};
+    std::atomic<std::uint64_t> processing_failures_{0};
+    std::atomic<bool> stopped_{false};
+};
+
+struct CameraStopGuard {
+    Metavision::Camera &camera;
+    ~CameraStopGuard() noexcept {
+        try {
+            if (camera.is_running()) {
+                camera.stop();
+            }
+        } catch (...) {
+        }
+    }
+};
+
+} // namespace
 
 /*****************************************************************************/
 /* Class                                                                      */
@@ -63,16 +240,24 @@ void EBCSyncCapture::run()
         camera.geometry().height(),
         this->accumulationTimeUs, 
         this->fps);
-    // 
+    if (camera.geometry().width() <= 0 || camera.geometry().height() <= 0 ||
+        camera.geometry().width() > std::numeric_limits<std::uint16_t>::max() ||
+        camera.geometry().height() > std::numeric_limits<std::uint16_t>::max())
+    {
+        throw std::runtime_error("camera geometry cannot be represented by the event transport");
+    }
+    LiveProcessing live_processing(
+        static_cast<std::uint16_t>(camera.geometry().width()),
+        static_cast<std::uint16_t>(camera.geometry().height()), frame_gen,
+        this->isTransmissionEnabled);
+    CameraStopGuard camera_stop_guard{this->camera};
+
     camera.cd().add_callback(
-    [this, &frame_gen]
+    [&live_processing]
     (const Metavision::EventCD *begin, 
     const Metavision::EventCD *end)
     {
-        if(true == this->isTransmissionEnabled || true == this->isRecordingEnabled)
-        {
-            frame_gen.process_events(begin, end);
-        }
+        live_processing.submit(begin, end);
     });
 
         // to render the frames, we create a window using the Window class of the UI module
@@ -136,7 +321,7 @@ void EBCSyncCapture::run()
 
     /* Set what happens when the transmissionButton is pushed */
     this->controlScreen.capture->transmissionButton->setCallback(
-        [this, &frame_gen]
+        [this, &live_processing]
         {
             // Transmission controls preview only. Recording remains active.
             if(true == isTransmissionEnabled.load())
@@ -149,7 +334,7 @@ void EBCSyncCapture::run()
                 {
                     std::cout << "Transmission stopped" << std::endl;
                 }
-                frame_gen.reset();
+                live_processing.reset_preview();
             }
             else
             {
@@ -266,11 +451,11 @@ void EBCSyncCapture::run()
     this->controlScreen.cameraWindow->tau->setValue(this->accumulationTimeUs);
 
     this->controlScreen.cameraWindow->tau->setCallback(
-        [this, &frame_gen](int value)
+        [this, &live_processing](int value)
         {
             this->accumulationTimeUs = value;
             /* Set the tau value */
-            frame_gen.set_accumulation_time_us(this->accumulationTimeUs);
+            live_processing.set_accumulation_time(this->accumulationTimeUs);
             this->updateGUI();
             return true;
         });
@@ -289,6 +474,7 @@ void EBCSyncCapture::run()
     {
         this->camera.stop();
     }
+    live_processing.stop();
     this->gnss.stop();
 }
 

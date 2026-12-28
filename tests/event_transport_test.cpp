@@ -1,4 +1,5 @@
 #include "acquisition/bounded_queue.hpp"
+#include "acquisition/decoded_source.hpp"
 #include "acquisition/ring_buffer.hpp"
 
 #include <algorithm>
@@ -45,6 +46,56 @@ EventBlockRef make_block(std::uint64_t segment, std::uint64_t sequence,
 } // namespace
 
 int main() {
+    struct Decoded {
+        std::int64_t timestamp;
+        std::uint16_t x;
+        std::uint16_t y;
+        std::uint8_t polarity;
+    };
+    const std::vector<Decoded> decoded{{100, 1, 2, 0}, {100, 1, 2, 1},
+                                       {250, 3, 4, 1}, {400, 5, 6, 0},
+                                       {5, 7, 8, 1},   {10, 9, 10, 0}};
+    BoundedEventQueue preview_queue(8, 1 << 20);
+    BoundedEventQueue science_queue(8, 1 << 20);
+    DecodedEventSource source(1280, 720, [&](const EventBlockRef &block) {
+        require(preview_queue.try_push(block) == PushResult::Accepted &&
+                    science_queue.try_push(block) == PushResult::Accepted,
+                "decoded source fans out by shared immutable reference");
+    });
+    source.submit(decoded.begin(), decoded.begin() + 2, 1'000'000'000,
+                  [](const Decoded &event) {
+                      return Event{event.timestamp, event.x, event.y, event.polarity};
+                  });
+    source.submit(decoded.begin() + 2, decoded.end(), 1'000'000'001,
+                  [](const Decoded &event) {
+                      return Event{event.timestamp, event.x, event.y, event.polarity};
+                  });
+    const auto source_snapshot = source.snapshot();
+    const auto source_segments = source.segments();
+    require(source_snapshot.events == decoded.size() && source_snapshot.blocks == 3 &&
+                source_snapshot.segments == 2 && source_segments.size() == 2 &&
+                source_segments[0].first_event_index == 0 &&
+                source_segments[0].last_event_index_exclusive == 4 &&
+                source_segments[1].first_event_index == 4 &&
+                source_segments[1].last_event_index_exclusive == 6,
+            "decoded source indexes events and creates a segment on reset");
+    const auto preview_first = preview_queue.try_pop();
+    const auto science_first = science_queue.try_pop();
+    const auto preview_second = preview_queue.try_pop();
+    const auto science_second = science_queue.try_pop();
+    const auto preview_reset = preview_queue.try_pop();
+    const auto science_reset = science_queue.try_pop();
+    require(preview_first == science_first && preview_second == science_second &&
+                preview_reset == science_reset &&
+                preview_first->metadata().software_coverage_begin_us == 100 &&
+                preview_first->metadata().software_coverage_end_us == 100 &&
+                preview_second->metadata().software_coverage_begin_us == 100 &&
+                preview_second->metadata().software_coverage_end_us == 400 &&
+                preview_reset->metadata().segment == 1 &&
+                preview_reset->metadata().sequence == 0 &&
+                preview_reset->metadata().first_event_index == 4,
+            "decoded blocks preserve multiplicity, continuous coverage and reset metadata");
+
     const auto first = make_block(0, 0, 0, 100, 100);
     require(first->events().size() == 4 && first->events()[0].camera_us == 100 &&
                 first->events()[3].camera_us == 100,

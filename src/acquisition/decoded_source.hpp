@@ -1,0 +1,144 @@
+#pragma once
+
+#include "acquisition/event_block.hpp"
+
+#include <cstdint>
+#include <functional>
+#include <limits>
+#include <mutex>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+namespace ebc::acquisition {
+
+struct SourceSegment {
+    std::uint64_t id{0};
+    std::int64_t camera_origin_us{0};
+    std::uint64_t first_event_index{0};
+    std::uint64_t last_event_index_exclusive{0};
+};
+
+struct SourceSnapshot {
+    std::uint64_t events{0};
+    std::uint64_t blocks{0};
+    std::uint64_t segments{0};
+};
+
+// Converts a sequential decoder callback into immutable, observation-indexed
+// blocks. The sink should only perform bounded non-blocking handoff; rendering,
+// detection and disk I/O belong on consumer threads.
+class DecodedEventSource final {
+public:
+    using Sink = std::function<void(const EventBlockRef &)>;
+
+    DecodedEventSource(std::uint16_t sensor_width, std::uint16_t sensor_height,
+                       Sink sink)
+        : sensor_width_(sensor_width), sensor_height_(sensor_height),
+          sink_(std::move(sink)) {
+        if (sensor_width_ == 0 || sensor_height_ == 0 || !sink_) {
+            throw std::invalid_argument("invalid decoded event source configuration");
+        }
+    }
+
+    template <typename Iterator, typename Converter>
+    void submit(Iterator begin, Iterator end, std::int64_t receipt_monotonic_ns,
+                Converter converter) {
+        if (receipt_monotonic_ns < 0) {
+            throw std::invalid_argument("invalid decoded callback receipt time");
+        }
+        std::lock_guard<std::mutex> guard(mutex_);
+        std::vector<Event> batch;
+        std::uint64_t batch_first_index = next_event_index_;
+        for (auto iterator = begin; iterator != end; ++iterator) {
+            const Event event = converter(*iterator);
+            validate(event);
+            const bool backwards = have_previous_ &&
+                                   event.camera_us < previous_camera_us_;
+            if (!have_segment_ || backwards) {
+                emit(batch, batch_first_index, receipt_monotonic_ns);
+                batch.clear();
+                start_segment(event.camera_us);
+                batch_first_index = next_event_index_;
+            }
+            if (next_event_index_ == std::numeric_limits<std::uint64_t>::max()) {
+                throw std::overflow_error("decoded event index overflow");
+            }
+            batch.push_back(event);
+            previous_camera_us_ = event.camera_us;
+            have_previous_ = true;
+            ++next_event_index_;
+            segments_.back().last_event_index_exclusive = next_event_index_;
+        }
+        emit(batch, batch_first_index, receipt_monotonic_ns);
+    }
+
+    SourceSnapshot snapshot() const {
+        std::lock_guard<std::mutex> guard(mutex_);
+        return {next_event_index_, emitted_blocks_, segments_.size()};
+    }
+
+    std::vector<SourceSegment> segments() const {
+        std::lock_guard<std::mutex> guard(mutex_);
+        return segments_;
+    }
+
+private:
+    void validate(const Event &event) const {
+        if (event.camera_us < 0 || event.x >= sensor_width_ ||
+            event.y >= sensor_height_ || event.polarity > 1) {
+            throw std::invalid_argument("invalid decoded camera event");
+        }
+    }
+
+    void start_segment(std::int64_t camera_origin_us) {
+        if (have_segment_ && current_segment_ ==
+                                 std::numeric_limits<std::uint64_t>::max()) {
+            throw std::overflow_error("decoded timing segment overflow");
+        }
+        current_segment_ = have_segment_ ? current_segment_ + 1 : 0;
+        current_sequence_ = 0;
+        segments_.push_back({current_segment_, camera_origin_us,
+                             next_event_index_, next_event_index_});
+        have_segment_ = true;
+    }
+
+    void emit(std::vector<Event> &events, std::uint64_t first_event_index,
+              std::int64_t receipt_monotonic_ns) {
+        if (events.empty()) {
+            return;
+        }
+        const auto first = events.front().camera_us;
+        const auto last = events.back().camera_us;
+        const auto coverage_begin =
+            current_sequence_ == 0 ? first : previous_coverage_end_us_;
+        if (current_sequence_ == std::numeric_limits<std::uint64_t>::max() ||
+            emitted_blocks_ == std::numeric_limits<std::uint64_t>::max()) {
+            throw std::overflow_error("decoded block sequence overflow");
+        }
+        auto block = std::make_shared<const EventBlock>(
+            BlockMetadata{current_segment_, current_sequence_++, first_event_index,
+                          coverage_begin, last, receipt_monotonic_ns,
+                          sensor_width_, sensor_height_},
+            std::move(events));
+        previous_coverage_end_us_ = last;
+        ++emitted_blocks_;
+        sink_(block);
+    }
+
+    const std::uint16_t sensor_width_;
+    const std::uint16_t sensor_height_;
+    Sink sink_;
+    mutable std::mutex mutex_;
+    std::vector<SourceSegment> segments_;
+    std::uint64_t next_event_index_{0};
+    std::uint64_t emitted_blocks_{0};
+    std::uint64_t current_segment_{0};
+    std::uint64_t current_sequence_{0};
+    std::int64_t previous_camera_us_{0};
+    std::int64_t previous_coverage_end_us_{0};
+    bool have_segment_{false};
+    bool have_previous_{false};
+};
+
+} // namespace ebc::acquisition
