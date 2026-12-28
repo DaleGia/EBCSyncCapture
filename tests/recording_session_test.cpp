@@ -1,4 +1,5 @@
 #include "recording/session.hpp"
+#include "recording/session_audit.hpp"
 
 #include <cstdlib>
 #include <filesystem>
@@ -202,6 +203,82 @@ int main() {
                 read_file(failed_path / "observation.json").find("simulated disk full") !=
                     std::string::npos,
             "failed output remains visible with its reason");
+
+    std::filesystem::path audited_final;
+    {
+        ObservationSession audited(temporary.path, start + 100, metadata);
+        audited_final = audited.final_directory();
+        ObservationAuditWriter audit(audited, 64, 100'000'000);
+        const auto make_block = [](std::uint64_t segment,
+                                   std::uint64_t sequence,
+                                   std::uint64_t first_index,
+                                   std::int64_t receipt_monotonic_ns,
+                                   std::int64_t receipt_utc_ns,
+                                   std::vector<ebc::acquisition::Event> events) {
+            const auto first = events.front().camera_us;
+            const auto last = events.back().camera_us;
+            return std::make_shared<const ebc::acquisition::EventBlock>(
+                ebc::acquisition::BlockMetadata{
+                    segment, sequence, first_index, first, last,
+                    receipt_monotonic_ns, 1280, 720, receipt_utc_ns},
+                std::move(events));
+        };
+        require(audit.try_block(make_block(
+                    4, 9, 100, 1'000'000'000, 1'800'000'000'000'000'000LL,
+                    {{50'000, 1, 2, 1}, {50'010, 2, 3, 0}})),
+                "first mid-stream RAW audit block is accepted");
+        require(audit.try_block(make_block(
+                    4, 10, 102, 1'150'000'000, 1'800'000'000'150'000'000LL,
+                    {{60'000, 3, 4, 1}})),
+                "continued RAW audit block is accepted");
+        require(audit.try_gnss({1'160'000'000, std::nullopt, std::nullopt,
+                                1, std::nullopt, std::nullopt, std::nullopt,
+                                false, false}),
+                "no-fix GNSS state is retained");
+        require(audit.try_pps({4, 1'000'000, 1'170'000'000, std::nullopt,
+                               std::nullopt, 1'000'003, 3, "ACQUIRING",
+                               "accepted_unassociated"}),
+                "unassociated PPS edge is retained");
+        require(audit.try_block(make_block(
+                    5, 0, 103, 1'200'000'000, 1'800'000'000'200'000'000LL,
+                    {{7, 4, 5, 1}})),
+                "camera timestamp reset begins a new audited segment");
+        require(audit.close(), "audit queue drains without an integrity failure");
+        const auto metrics = audit.metrics();
+        require(metrics.accepted_commands == 5 && metrics.rejected_commands == 0 &&
+                    metrics.closed && !metrics.failed,
+                "audit queue publishes explicit integrity metrics");
+        audited.finalize(start + 1'000);
+    }
+    const auto segments = read_file(audited_final / "timing_segments.csv");
+    require(segments.find("4,50000,0,100,103") != std::string::npos &&
+                segments.find("5,7,200000,103,104") != std::string::npos,
+            "timing segments preserve observation-relative time and source bounds");
+    const auto system_clock = read_file(audited_final / "system_clock.csv");
+    require(system_clock.find("4,101,50010,1000000000,1800000000000000000,0") !=
+                    std::string::npos &&
+                system_clock.find("4,102,60000,1150000000,1800000000150000000,0") !=
+                    std::string::npos,
+            "sparse paired monotonic/system clock anchors are durable");
+    require(read_file(audited_final / "gnss.csv").find(
+                "1160000000,,,1,,,,0,0") != std::string::npos,
+            "invalid GNSS state is explicit rather than fabricated");
+    require(read_file(audited_final / "pps.csv").find(
+                "4,1000000,1170000000,,,1000003,3,ACQUIRING,accepted_unassociated") !=
+                std::string::npos,
+            "PPS interval stability is logged without claiming UTC association");
+
+    {
+        ObservationSession failed_audit(temporary.path, start + 200, metadata);
+        ObservationAuditWriter audit(failed_audit, 8);
+        failed_audit.mark_failed("injected session failure", start + 201);
+        require(audit.try_gnss({1, std::nullopt, std::nullopt, 0,
+                                std::nullopt, std::nullopt, std::nullopt,
+                                false, false}),
+                "audit command is accepted before the worker observes a write failure");
+        require(!audit.close() && audit.metrics().failed && !audit.error().empty(),
+                "asynchronous audit write failure prevents clean close");
+    }
 
     std::filesystem::path interrupted_path;
     {

@@ -11,6 +11,7 @@
 #include <iomanip>
 #include <limits>
 #include <map>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -139,6 +140,90 @@ public:
         append_log("bias_history", row.str());
     }
 
+    void append_timing_segment(std::uint64_t segment,
+                               std::int64_t origin_camera_us,
+                               std::int64_t session_start_us,
+                               std::uint64_t start_source_index,
+                               std::uint64_t end_source_index) {
+        if (!active_ || origin_camera_us < 0 || session_start_us < 0 ||
+            end_source_index < start_source_index) {
+            throw std::invalid_argument("invalid timing segment row");
+        }
+        std::ostringstream row;
+        row << segment << ',' << origin_camera_us << ',' << session_start_us << ','
+            << start_source_index << ',' << end_source_index;
+        append_log("timing_segments", row.str());
+    }
+
+    void append_system_clock(std::uint64_t segment, std::uint64_t source_index,
+                             std::int64_t camera_us,
+                             std::int64_t receipt_monotonic_ns,
+                             std::int64_t receipt_utc_ns,
+                             bool host_step_detected) {
+        if (!active_ || camera_us < 0 || receipt_monotonic_ns < 0 ||
+            receipt_utc_ns < 0) {
+            throw std::invalid_argument("invalid system clock row");
+        }
+        std::ostringstream row;
+        row << segment << ',' << source_index << ',' << camera_us << ','
+            << receipt_monotonic_ns << ',' << receipt_utc_ns << ','
+            << (host_step_detected ? 1 : 0);
+        append_log("system_clock", row.str());
+    }
+
+    void append_gnss(std::int64_t receipt_monotonic_ns,
+                     std::optional<std::int64_t> utc_ns,
+                     std::optional<std::int64_t> uncertainty_ns, int mode,
+                     std::optional<double> latitude_deg,
+                     std::optional<double> longitude_deg,
+                     std::optional<double> altitude_msl_m, bool time_valid,
+                     bool position_valid) {
+        if (!active_ || receipt_monotonic_ns < 0 || mode < 0 ||
+            (time_valid && !utc_ns) || (position_valid &&
+             (!latitude_deg || !longitude_deg))) {
+            throw std::invalid_argument("invalid GNSS row");
+        }
+        std::ostringstream row;
+        row << receipt_monotonic_ns << ',';
+        append_optional(row, utc_ns);
+        row << ',';
+        append_optional(row, uncertainty_ns);
+        row << ',' << mode << ',';
+        row << std::setprecision(std::numeric_limits<double>::max_digits10);
+        append_optional(row, latitude_deg);
+        row << ',';
+        append_optional(row, longitude_deg);
+        row << ',';
+        append_optional(row, altitude_msl_m);
+        row << ',' << (time_valid ? 1 : 0) << ',' << (position_valid ? 1 : 0);
+        append_log("gnss", row.str());
+    }
+
+    void append_pps(std::uint64_t segment, std::int64_t camera_us,
+                    std::int64_t receipt_monotonic_ns,
+                    std::optional<std::int64_t> utc_ns,
+                    std::optional<std::int64_t> uncertainty_ns,
+                    std::optional<std::int64_t> interval_us,
+                    std::optional<std::int64_t> jitter_us,
+                    const std::string &quality,
+                    const std::string &association_status) {
+        if (!active_ || camera_us < 0 || receipt_monotonic_ns < 0 ||
+            quality.empty() || association_status.empty()) {
+            throw std::invalid_argument("invalid PPS row");
+        }
+        std::ostringstream row;
+        row << segment << ',' << camera_us << ',' << receipt_monotonic_ns << ',';
+        append_optional(row, utc_ns);
+        row << ',';
+        append_optional(row, uncertainty_ns);
+        row << ',';
+        append_optional(row, interval_us);
+        row << ',';
+        append_optional(row, jitter_us);
+        row << ',' << csv_field(quality) << ',' << csv_field(association_status);
+        append_log("pps", row.str());
+    }
+
     void mark_failed(const std::string &reason, std::int64_t end_utc_ns = -1) {
         if (!active_) {
             throw std::logic_error("observation session is not active");
@@ -163,6 +248,14 @@ public:
     }
 
 private:
+    template <typename Value>
+    static void append_optional(std::ostream &output,
+                                const std::optional<Value> &value) {
+        if (value) {
+            output << *value;
+        }
+    }
+
     static std::string csv_field(const std::string &value) {
         if (value.find_first_of(",\"\r\n") == std::string::npos) {
             return value;

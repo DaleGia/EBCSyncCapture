@@ -22,6 +22,7 @@
 #include "PPSSync.hpp"
 #include "acquisition/lifecycle.hpp"
 #include "recording/session.hpp"
+#include "recording/session_audit.hpp"
 #include "GUIControl.hpp"
 #include <metavision/sdk/driver/camera.h>
 
@@ -65,6 +66,8 @@ private:
     std::string currentSavePath;
     std::string currentSaveName;
     std::unique_ptr<ebc::recording::ObservationSession> recordingSession;
+    std::shared_ptr<ebc::recording::ObservationAuditWriter> recordingAudit;
+    mutable std::mutex recordingAuditMutex;
     std::chrono::steady_clock::time_point nextDiskSpaceCheck{};
 
 
@@ -183,6 +186,11 @@ private:
     bool stop_recording(const std::string &path) override;
     bool setBiasWithHistory(Metavision::I_LL_Biases &biases,
                             const std::string &name, int value);
+    void auditBlock(const ebc::acquisition::EventBlockRef &block) noexcept;
+    void auditGnss(const GNSSSnapshot &snapshot) noexcept;
+    void auditPps(std::int64_t cameraUs, std::int64_t receiptMonotonicNs,
+                  const PPSSnapshot &snapshot) noexcept;
+    bool closeRecordingAudit(std::string &failure) noexcept;
 };
 
 #endif // EBCSYNCCAPTURE

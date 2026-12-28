@@ -8,6 +8,7 @@
 #include <deque>
 
 struct PPSSnapshot {
+    std::uint64_t segment{0};
     bool edgeAccepted{false};
     bool duplicateEdge{false};
     std::optional<std::int64_t> cameraTimestampUs;
@@ -50,4 +51,5 @@ private:
         std::optional<std::int64_t> jitterUs;
     };
     std::deque<EdgeDetails> edgeDetails_;
+    std::uint64_t segment_{0};
 };

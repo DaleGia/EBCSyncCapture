@@ -20,6 +20,28 @@ receipt timestamp. If that audit row cannot be made durable, the application
 attempts to restore the previous hardware value and reports the operation as a
 failure instead of leaving an unlogged configuration change.
 
+Decoded event callbacks, GPSD reports and trigger callbacks feed one bounded
+`ObservationAuditWriter`. Producers copy only scalar records into memory; the
+worker thread performs all CSV writes, flushes and `fsync` calls. Queue
+overflow, a producer active after close, or any filesystem error makes the
+audit fail closed and prevents the observation from being published as
+complete.
+
+The audit worker writes:
+
+- `timing_segments.csv`: the first camera timestamp observed by this RAW
+  session, observation-relative segment start, and half-open global decoded
+  source-index bounds;
+- `system_clock.csv`: paired monotonic/system-clock samples at the first block
+  and at most 10 Hz thereafter, including an explicit host-step flag when the
+  two clock deltas diverge by more than 1 ms;
+- `gnss.csv`: valid reports and explicit disconnected/no-fix states without
+  inventing UTC or coordinates; and
+- `pps.csv`: every observed rising edge, interval and jitter, timing quality,
+  and association status. An edge without a pulse-specific UTC message is
+  labelled `accepted_unassociated` and does not acquire UTC merely because its
+  interval is close to one second.
+
 Before allocation the filesystem is checked for an operator-configured free
 space reserve. While native RAW is active, the UI thread repeats the check at
 most once per second and requests a clean writer stop when the available space
@@ -42,7 +64,7 @@ reason. Destruction without explicit finalisation records `interrupted`. The
 application must show both states as recording-integrity failures and must not
 automatically delete them; partial RAW data may still be scientifically useful.
 
-The current live GUI uses this session allocator for native RAW. Timing-anchor,
-detector-configuration and complete diagnostic log-row wiring remains in
-progress. Disposable-filesystem disk-full and physical disconnect validation
-also remain outstanding.
+The current live GUI uses this session allocator and asynchronous timing audit
+for native RAW. Detector-configuration and complete diagnostic log-row wiring
+remain in progress. Disposable-filesystem disk-full and physical disconnect
+validation also remain outstanding.

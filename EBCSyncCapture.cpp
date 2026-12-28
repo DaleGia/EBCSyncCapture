@@ -136,12 +136,15 @@ public:
                    const std::optional<std::filesystem::path> &scientific_output,
                    ebc::recording::ScientificWriterInitialMetadata
                        scientific_metadata,
-                   std::function<void(std::uint64_t)> timing_segment_sink)
+                   std::function<void(std::uint64_t)> timing_segment_sink,
+                   std::function<void(const ebc::acquisition::EventBlockRef &)>
+                       observation_audit_sink)
         : frame_generator_(frame_generator), preview_enabled_(preview_enabled),
           preview_queue_(256, preview_queue_bytes),
           science_queue_(4096, science_queue_bytes),
           ring_(required_history_us, ring_bytes),
           timing_segment_sink_(std::move(timing_segment_sink)),
+          observation_audit_sink_(std::move(observation_audit_sink)),
           scientific_writer_(scientific_output
                                  ? std::make_unique<ebc::recording::ScientificAsyncWriter>(
                                        *scientific_output, width, height, 4096,
@@ -154,6 +157,9 @@ public:
           source_(width, height, [this](const ebc::acquisition::EventBlockRef &block) {
               if (block->metadata().sequence == 0 && timing_segment_sink_) {
                   timing_segment_sink_(block->metadata().segment);
+              }
+              if (observation_audit_sink_) {
+                  observation_audit_sink_(block);
               }
               science_queue_.try_push(block);
               if (preview_enabled_.load(std::memory_order_relaxed)) {
@@ -499,6 +505,8 @@ private:
     ebc::acquisition::BoundedEventQueue science_queue_;
     ebc::acquisition::UnfilteredRingBuffer ring_;
     std::function<void(std::uint64_t)> timing_segment_sink_;
+    std::function<void(const ebc::acquisition::EventBlockRef &)>
+        observation_audit_sink_;
     std::unique_ptr<ebc::recording::ScientificAsyncWriter> scientific_writer_;
     std::unique_ptr<ebc::processing::LiveSciencePipeline> science_pipeline_;
     ebc::performance::Monitor monitor_;
@@ -612,11 +620,15 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
                     .dump();
             return metadata;
         }(),
-        [this](std::uint64_t segment) { this->ppsSync.startSegment(segment); });
+        [this](std::uint64_t segment) { this->ppsSync.startSegment(segment); },
+        [this](const ebc::acquisition::EventBlockRef &block) {
+            this->auditBlock(block);
+        });
     CameraStopGuard camera_stop_guard{this->camera};
     GnssStopGuard gnss_stop_guard{this->gnss};
-    this->gnss.start([&live_processing](const GNSSSnapshot &snapshot) {
+    this->gnss.start([this, &live_processing](const GNSSSnapshot &snapshot) {
         live_processing.submit_gnss(snapshot);
+        this->auditGnss(snapshot);
     });
 
     camera.cd().add_callback(
@@ -667,7 +679,9 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
                     const auto receipt = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                              std::chrono::steady_clock::now().time_since_epoch())
                                              .count();
-                    this->ppsSync.observeRisingEdge(ev->t, receipt);
+                    const auto snapshot =
+                        this->ppsSync.observeRisingEdge(ev->t, receipt);
+                    this->auditPps(ev->t, receipt, snapshot);
                 }
             }
         });
@@ -873,6 +887,9 @@ bool EBCSyncCapture::startRecording()
         return false;
     }
     this->backendFailure.clear();
+    auto pendingAudit =
+        std::make_shared<ebc::recording::ObservationAuditWriter>(
+            *this->recordingSession);
     const auto recordingStarted = this->lifecycle.start_recording(this->currentSaveName);
     if (!recordingStarted.ok)
     {
@@ -882,6 +899,8 @@ bool EBCSyncCapture::startRecording()
             startFailure += ": " + this->backendFailure;
         }
         std::cerr << startFailure << std::endl;
+        pendingAudit->close();
+        pendingAudit.reset();
         if (this->recordingSession)
         {
             try
@@ -895,6 +914,10 @@ bool EBCSyncCapture::startRecording()
         }
         return false;
     }
+    {
+        std::lock_guard<std::mutex> guard(this->recordingAuditMutex);
+        this->recordingAudit = std::move(pendingAudit);
+    }
     this->isRecordingEnabled.store(true);
     this->nextDiskSpaceCheck = std::chrono::steady_clock::now();
     return true;
@@ -902,7 +925,6 @@ bool EBCSyncCapture::startRecording()
 
 bool EBCSyncCapture::stopRecording(const std::string &completionReason)
 {
-    bool ret = true;
     this->backendFailure.clear();
     const auto recordingStopped = this->lifecycle.stop_recording(this->currentSaveName);
     if (!recordingStopped.ok)
@@ -913,6 +935,18 @@ bool EBCSyncCapture::stopRecording(const std::string &completionReason)
             stopFailure += ": " + this->backendFailure;
         }
         std::cerr << stopFailure << std::endl;
+        // The backend may still be writing. Keep the session and its audit
+        // sink active so a later orderly shutdown can retry without silently
+        // dropping timing rows. An unfinalised process exit remains visibly
+        // interrupted rather than being mislabelled complete.
+        return false;
+    }
+
+    std::string auditFailure;
+    if (!this->closeRecordingAudit(auditFailure))
+    {
+        const std::string failure = "observation timing audit failed: " + auditFailure;
+        std::cerr << failure << std::endl;
         if (this->recordingSession && this->recordingSession->active())
         {
             try
@@ -921,58 +955,141 @@ bool EBCSyncCapture::stopRecording(const std::string &completionReason)
                     std::chrono::duration_cast<std::chrono::nanoseconds>(
                         std::chrono::system_clock::now().time_since_epoch())
                         .count();
-                this->recordingSession->mark_failed(stopFailure, failureUtcNs);
+                this->recordingSession->mark_failed(failure, failureUtcNs);
             }
-            catch (const std::exception &error)
+            catch (...)
             {
-                std::cerr << "Could not persist RAW stop failure: " << error.what()
-                          << std::endl;
             }
         }
-        ret = false;
-    }
-    else
-    {
-        try
-        {
-            const auto endUtcNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                      std::chrono::system_clock::now().time_since_epoch())
-                                      .count();
-            if (!this->recordingSession)
-            {
-                throw std::logic_error("recording session metadata is missing");
-            }
-            if (!this->recordingSession->active())
-            {
-                throw std::logic_error(
-                    "RAW writer stopped after the observation was already marked failed");
-            }
-            this->recordingSession->finalize(endUtcNs, completionReason);
-            this->recordingSession.reset();
-            this->isRecordingEnabled.store(false);
-            ret = true;
-        }
-        catch (const std::exception &error)
-        {
-            std::cerr << "RAW data stopped but observation finalisation failed: "
-                      << error.what() << std::endl;
-            if (this->recordingSession)
-            {
-                try
-                {
-                    this->recordingSession->mark_failed(error.what());
-                }
-                catch (...)
-                {
-                }
-                this->recordingSession.reset();
-            }
-            this->isRecordingEnabled.store(false);
-            ret = false;
-        }
+        this->recordingSession.reset();
+        this->isRecordingEnabled.store(false);
+        return false;
     }
 
-    return ret;
+    try
+    {
+        const auto endUtcNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                  std::chrono::system_clock::now().time_since_epoch())
+                                  .count();
+        if (!this->recordingSession)
+        {
+            throw std::logic_error("recording session metadata is missing");
+        }
+        if (!this->recordingSession->active())
+        {
+            throw std::logic_error(
+                "RAW writer stopped after the observation was already marked failed");
+        }
+        this->recordingSession->finalize(endUtcNs, completionReason);
+        this->recordingSession.reset();
+        this->isRecordingEnabled.store(false);
+        return true;
+    }
+    catch (const std::exception &error)
+    {
+        std::cerr << "RAW data stopped but observation finalisation failed: "
+                  << error.what() << std::endl;
+        if (this->recordingSession)
+        {
+            try
+            {
+                this->recordingSession->mark_failed(error.what());
+            }
+            catch (...)
+            {
+            }
+            this->recordingSession.reset();
+        }
+        this->isRecordingEnabled.store(false);
+        return false;
+    }
+}
+
+void EBCSyncCapture::auditBlock(
+    const ebc::acquisition::EventBlockRef &block) noexcept
+{
+    std::lock_guard<std::mutex> guard(this->recordingAuditMutex);
+    if (this->recordingAudit)
+    {
+        this->recordingAudit->try_block(block);
+    }
+}
+
+void EBCSyncCapture::auditGnss(const GNSSSnapshot &snapshot) noexcept
+{
+    ebc::recording::AuditGnssSample sample;
+    sample.receipt_monotonic_ns = snapshot.receiptMonotonicNanoseconds;
+    if (snapshot.timeValid)
+    {
+        sample.utc_ns = snapshot.utcNanoseconds;
+        sample.uncertainty_ns = snapshot.timeUncertaintyNanoseconds;
+    }
+    sample.mode = snapshot.mode;
+    if (snapshot.positionValid)
+    {
+        sample.latitude_deg = snapshot.latitude;
+        sample.longitude_deg = snapshot.longitude;
+    }
+    if (snapshot.altitudeValid)
+    {
+        sample.altitude_msl_m = snapshot.altitudeMSL;
+    }
+    sample.time_valid = snapshot.timeValid;
+    sample.position_valid = snapshot.positionValid;
+    std::lock_guard<std::mutex> guard(this->recordingAuditMutex);
+    if (this->recordingAudit)
+    {
+        this->recordingAudit->try_gnss(std::move(sample));
+    }
+}
+
+void EBCSyncCapture::auditPps(std::int64_t cameraUs,
+                              std::int64_t receiptMonotonicNs,
+                              const PPSSnapshot &snapshot) noexcept
+{
+    ebc::recording::AuditPpsSample sample;
+    sample.segment = snapshot.segment;
+    sample.camera_us = cameraUs;
+    sample.receipt_monotonic_ns = receiptMonotonicNs;
+    sample.utc_ns = snapshot.time.utc_ns;
+    sample.uncertainty_ns = snapshot.time.uncertainty_ns;
+    sample.interval_us = snapshot.intervalUs;
+    sample.jitter_us = snapshot.jitterUs;
+    sample.quality = std::string(ebc::timing::to_string(snapshot.time.quality));
+    sample.association_status = snapshot.edgeAccepted
+                                    ? "accepted_unassociated"
+                                    : (snapshot.duplicateEdge
+                                           ? "duplicate_edge_rejected"
+                                           : "invalid_edge_rejected");
+    std::lock_guard<std::mutex> guard(this->recordingAuditMutex);
+    if (this->recordingAudit)
+    {
+        this->recordingAudit->try_pps(std::move(sample));
+    }
+}
+
+bool EBCSyncCapture::closeRecordingAudit(std::string &failure) noexcept
+{
+    std::shared_ptr<ebc::recording::ObservationAuditWriter> audit;
+    {
+        std::lock_guard<std::mutex> guard(this->recordingAuditMutex);
+        audit = std::move(this->recordingAudit);
+    }
+    if (!audit)
+    {
+        failure = "audit writer was not active";
+        return false;
+    }
+    if (!audit->close())
+    {
+        failure = audit->error();
+        if (failure.empty())
+        {
+            failure = "unknown audit writer failure";
+        }
+        return false;
+    }
+    return true;
 }
 
 bool EBCSyncCapture::start_stream()

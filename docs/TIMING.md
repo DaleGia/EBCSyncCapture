@@ -57,7 +57,11 @@ does not return UTC.
 The camera trigger callback only timestamps rising edges and updates the timing
 model. It does no file I/O and never updates GUI widgets. GPSD runs in one
 reconnecting reader thread and publishes immutable snapshots. NanoGUI reads
-those snapshots on its own UI thread.
+those snapshots on its own UI thread. While native RAW recording is active,
+both producers submit small records to a bounded audit queue; its worker writes
+PPS and GNSS rows. The decoded-event producer uses the same queue for segment
+bounds and sparse paired monotonic/system-clock anchors. Any rejection or disk
+failure prevents a complete observation manifest.
 
 The application intentionally has no generic GPSD-to-PPS shortcut. A future
 receiver-specific adapter must provide an explicit `PpsEpochMessage`, for
@@ -69,8 +73,16 @@ measured before enabling absolute UTC in production.
 
 Automated tests cover nanosecond conversion, edge interval and jitter,
 duplicate/missing pulse handling, ambiguous epoch association, clock frequency
-fit, bounded holdover, timestamp reset segments and host-clock steps. The live
-wrapper is tested with simulated edge/epoch sequences and sanitizers.
+fit, bounded holdover, timestamp reset segments, host-clock steps, asynchronous
+audit draining and exact CSV reconstruction. The live wrapper is tested with
+simulated edge/epoch sequences and sanitizers.
+
+A covered-sensor hardware run on the IDS IMX636 recorded 5,048,052 events in a
+three-second native RAW file. Preserve-time replay recovered exactly 5,048,052
+events in one segment with no software rejection. The corresponding audit
+contained the same half-open source bound, 30 sparse clock anchors, explicit
+no-fix GNSS states and no PPS rows, as expected with the receiver lacking sky
+view. This validates the live data path, not absolute UTC accuracy.
 
 The connected receiver currently has no satellite view and supplies no PPS.
 Consequently, no physical UTC accuracy has been measured and the application

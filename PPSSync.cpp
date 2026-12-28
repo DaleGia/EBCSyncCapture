@@ -8,9 +8,11 @@ PPSSync::PPSSync() {
 
 void PPSSync::startSegment(std::uint64_t segment) {
     std::lock_guard<std::mutex> guard(mutex_);
+    segment_ = segment;
     clock_.start_segment(segment);
     associator_.start_segment(segment);
     latest_ = {};
+    latest_.segment = segment_;
     edgeDetails_.clear();
 }
 
@@ -27,6 +29,7 @@ PPSSnapshot PPSSync::observeRisingEdge(std::int64_t cameraTimestampUs,
         }
     }
     latest_.edgeAccepted = edge.accepted;
+    latest_.segment = segment_;
     latest_.duplicateEdge = edge.duplicate;
     latest_.cameraTimestampUs = cameraTimestampUs;
     latest_.intervalUs = edge.interval_us;
