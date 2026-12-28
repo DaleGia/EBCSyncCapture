@@ -69,6 +69,13 @@ public:
         return stop_stream_if_unused();
     }
 
+    Result start_streaming() {
+        if (!connected()) {
+            return {false, "camera is not available"};
+        }
+        return ensure_streaming();
+    }
+
     Result start_recording(const std::string &path) {
         if (!connected()) {
             return {false, "camera is not available"};
@@ -107,12 +114,48 @@ public:
 
     Result shutdown() { return shutdown_to(State::Disconnected); }
 
+    // A physical transport loss is different from an orderly disconnect: SDK
+    // stop calls may fail because the device has already disappeared. Make the
+    // logical state conservative and reusable for a later connect while
+    // returning every cleanup failure to the caller. The owner must separately
+    // mark any recording session incomplete.
+    Result transport_lost() {
+        if (state_ == State::Disconnected) {
+            return {true, {}};
+        }
+        state_ = State::ShuttingDown;
+        bool ok = true;
+        std::string failures;
+        for (const auto &path : recordings_) {
+            if (!backend_.stop_recording(path)) {
+                ok = false;
+                append_failure(failures, "recording stop failed after transport loss");
+            }
+        }
+        recordings_.clear();
+        if (stream_running_ && !backend_.stop_stream()) {
+            ok = false;
+            append_failure(failures, "stream stop failed after transport loss");
+        }
+        stream_running_ = false;
+        preview_enabled_ = false;
+        state_ = State::Disconnected;
+        return {ok, failures};
+    }
+
     State state() const { return state_; }
     bool preview_enabled() const { return preview_enabled_; }
     bool stream_running() const { return stream_running_; }
     std::size_t recording_count() const { return recordings_.size(); }
 
 private:
+    static void append_failure(std::string &failures, const char *failure) {
+        if (!failures.empty()) {
+            failures += "; ";
+        }
+        failures += failure;
+    }
+
     bool connected() const {
         return state_ == State::Idle || state_ == State::Streaming;
     }
@@ -157,7 +200,7 @@ private:
                 iterator = recordings_.erase(iterator);
             } else {
                 ok = false;
-                failures += failures.empty() ? "recording stop failed" : "; recording stop failed";
+                append_failure(failures, "recording stop failed");
                 ++iterator;
             }
         }
@@ -166,7 +209,7 @@ private:
                 stream_running_ = false;
             } else {
                 ok = false;
-                failures += failures.empty() ? "stream stop failed" : "; stream stop failed";
+                append_failure(failures, "stream stop failed");
             }
         }
         preview_enabled_ = false;

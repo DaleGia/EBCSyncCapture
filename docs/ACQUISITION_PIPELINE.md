@@ -48,6 +48,15 @@ preview off does not stop a recording, and starting or stopping a recording
 does not change preview state or stop the camera. The stream is stopped only
 during application shutdown or device disconnect.
 
+The production camera, preview and RAW writer calls pass through the same
+backend-independent `Lifecycle` state machine used by the fault-injection
+tests. It exposes disconnected, idle, streaming, error and shutdown states;
+failed SDK starts/stops cannot be reported as successful. Orderly shutdown
+stops active writers before the stream. A transport-loss transition is more
+conservative: it attempts cleanup, reports every failure, clears false active
+state, and permits a later connection to establish a new timing segment. Any
+observation interrupted this way must be marked incomplete by its owner.
+
 This preserves the camera timestamp domain across ordinary observing-mode
 changes. A device reopen starts a new timing segment because the IDS IMX636 was
 measured to reset its exposed timestamp epoch on reopen. See the dated hardware
@@ -92,8 +101,11 @@ Automated tests cover source-buffer mutation after copy, identical timestamps,
 one-copy fan-out identity, timestamp-reset segmentation, callback-continuous
 coverage, partial block sizes, queue saturation, slow readers, exact accepted
 order, merged loss intervals, shutdown wakeup, history eviction, pin lifetime,
-memory-cap enforcement and source-index discontinuities. The transport tests
-also run under AddressSanitizer and UndefinedBehaviorSanitizer.
+memory-cap enforcement and source-index discontinuities. Lifecycle tests cover
+100 recording cycles, failed starts/stops, close while recording, retry after a
+failed orderly shutdown, simulated unplug cleanup and reconnect. The transport
+and lifecycle tests also run under AddressSanitizer, UndefinedBehaviorSanitizer
+and ThreadSanitizer.
 
 Remaining work for roadmap issue #7 includes a preallocated block pool,
 dedicated detection and scientific-recording consumers, live dashboard wiring,

@@ -20,6 +20,7 @@
 #include <filesystem>
 #include "GNSS.hpp"
 #include "PPSSync.hpp"
+#include "acquisition/lifecycle.hpp"
 #include "recording/session.hpp"
 #include "GUIControl.hpp"
 #include <metavision/sdk/driver/camera.h>
@@ -32,7 +33,7 @@
 /* CLASS DECLARATION                                                         */
 /*****************************************************************************/
 
-class EBCSyncCapture
+class EBCSyncCapture : private ebc::acquisition::Backend
 {
 public:
     EBCSyncCapture();
@@ -68,6 +69,8 @@ private:
     GNSS gnss;
     PPSSync ppsSync;
     Metavision::Camera camera; 
+    ebc::acquisition::Lifecycle lifecycle;
+    std::string backendFailure;
 
     uint32_t accumulationTimeUs = 100000;
     uint32_t fps = 10;
@@ -171,6 +174,11 @@ private:
         void *arg);
 
     static void previewFunction();
+
+    bool start_stream() override;
+    bool stop_stream() override;
+    bool start_recording(const std::string &path) override;
+    bool stop_recording(const std::string &path) override;
 };
 
 #endif // EBCSYNCCAPTURE

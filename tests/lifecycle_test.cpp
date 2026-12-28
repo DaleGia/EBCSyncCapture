@@ -56,7 +56,8 @@ int main() {
     Lifecycle lifecycle(backend, true);
     require(!lifecycle.set_preview(true).ok, "preview without camera");
     require(lifecycle.connect().ok, "connect");
-    require(lifecycle.set_preview(true).ok, "preview starts stream");
+    require(lifecycle.start_streaming().ok, "connection starts continuous stream");
+    require(lifecycle.set_preview(true).ok, "preview uses existing stream");
     require(lifecycle.set_preview(false).ok && lifecycle.stream_running(),
             "preview toggle preserves continuous stream");
 
@@ -102,6 +103,40 @@ int main() {
     require(!failed_shutdown.shutdown().ok && failed_shutdown.state() == State::Error &&
                 failed_shutdown.recording_count() == 1,
             "failed writer stop remains visible");
+
+    stop_failure.fail_stop_recording = false;
+    require(failed_shutdown.shutdown().ok &&
+                failed_shutdown.state() == State::Disconnected,
+            "failed orderly shutdown can be retried without false success");
+
+    MockBackend unplug_backend;
+    Lifecycle unplugged(unplug_backend);
+    require(unplugged.connect().ok && unplugged.start_streaming().ok &&
+                unplugged.set_preview(true).ok &&
+                unplugged.start_recording("interrupted.raw").ok,
+            "prepare active acquisition for transport loss");
+    unplug_backend.fail_stop_recording = true;
+    unplug_backend.fail_stop_stream = true;
+    const auto unplug_result = unplugged.transport_lost();
+    require(!unplug_result.ok && unplugged.state() == State::Disconnected &&
+                !unplugged.stream_running() && !unplugged.preview_enabled() &&
+                unplugged.recording_count() == 0,
+            "unplug clears false active state while reporting cleanup failures");
+    unplug_backend.fail_stop_recording = false;
+    unplug_backend.fail_stop_stream = false;
+    require(unplugged.connect().ok && unplugged.start_streaming().ok &&
+                unplugged.disconnect().ok,
+            "reconnect succeeds after transport loss cleanup");
+
+    MockBackend failed_stop_stream_backend;
+    Lifecycle failed_stop_stream(failed_stop_stream_backend, false);
+    require(failed_stop_stream.connect().ok && failed_stop_stream.set_preview(true).ok,
+            "prepare preview stop failure");
+    failed_stop_stream_backend.fail_stop_stream = true;
+    require(!failed_stop_stream.set_preview(false).ok &&
+                failed_stop_stream.state() == State::Error &&
+                failed_stop_stream.stream_running(),
+            "failed stream stop is visible and does not claim the stream stopped");
 
     std::cout << "acquisition lifecycle tests passed\n";
     return EXIT_SUCCESS;

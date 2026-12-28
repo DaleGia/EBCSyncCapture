@@ -525,7 +525,7 @@ struct GnssStopGuard {
 /*****************************************************************************/
 /* Class                                                                      */
 /*****************************************************************************/
-EBCSyncCapture::EBCSyncCapture()
+EBCSyncCapture::EBCSyncCapture() : lifecycle(*this, true)
 {
 };
 
@@ -660,9 +660,20 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
     // Keep one camera stream alive for the lifetime of the connection. Preview
     // and RAW recording are consumers of this stream and must not reset its
     // timestamp domain when either consumer is toggled.
-    if (!this->camera.start())
+    if (!this->lifecycle.connect().ok)
     {
-        throw std::runtime_error("failed to start the continuous camera stream");
+        throw std::runtime_error("failed to enter the connected camera state");
+    }
+    const auto streamStarted = this->lifecycle.start_streaming();
+    if (!streamStarted.ok)
+    {
+        throw std::runtime_error("failed to start the continuous camera stream: " +
+                                 (this->backendFailure.empty() ? streamStarted.message
+                                                               : this->backendFailure));
+    }
+    if (startPreview && !this->lifecycle.set_preview(true).ok)
+    {
+        throw std::runtime_error("failed to enable the initial preview");
     }
 
     /* Set the camera name */
@@ -822,9 +833,15 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
     {
         this->stopRecording();
     }
-    if (this->camera.is_running())
+    const auto shutdown = this->lifecycle.shutdown();
+    if (!shutdown.ok)
     {
-        this->camera.stop();
+        std::cerr << "Camera lifecycle shutdown failed: " << shutdown.message;
+        if (!this->backendFailure.empty())
+        {
+            std::cerr << ": " << this->backendFailure;
+        }
+        std::cerr << std::endl;
     }
     this->gnss.stop();
     live_processing.stop();
@@ -838,10 +855,10 @@ void EBCSyncCapture::stop()
 
 bool EBCSyncCapture::startTransmission()
 {
-    if (!this->camera.is_running())
+    const auto result = this->lifecycle.set_preview(true);
+    if (!result.ok)
     {
-        std::cerr << "Cannot enable preview: the continuous camera stream is not running"
-                  << std::endl;
+        std::cerr << "Cannot enable preview: " << result.message << std::endl;
         this->isTransmissionEnabled.store(false);
         return false;
     }
@@ -851,43 +868,31 @@ bool EBCSyncCapture::startTransmission()
 
 bool EBCSyncCapture::stopTransmission()
 {
-    bool ret;
-    ret = true;
-
-    
-    this->isTransmissionEnabled.store(false);
-
-    return ret;
+    const auto result = this->lifecycle.set_preview(false);
+    if (result.ok)
+    {
+        this->isTransmissionEnabled.store(false);
+    }
+    return result.ok;
 }
 
 bool EBCSyncCapture::startRecording()
 {
-    if (!this->camera.is_running())
-    {
-        std::cerr << "Cannot start recording: the continuous camera stream is not running"
-                  << std::endl;
-        return false;
-    }
     if(false == this->createRecordingDirectory())
     {
         std::cerr << "Failed to create recording directory" << std::endl;
         return false;
     }
-    bool recordingStarted = false;
-    std::string startFailure = "Metavision RAW writer failed to start";
-    try
+    this->backendFailure.clear();
+    const auto recordingStarted = this->lifecycle.start_recording(this->currentSaveName);
+    if (!recordingStarted.ok)
     {
-        recordingStarted = this->camera.start_recording(this->currentSaveName);
-    }
-    catch (const std::exception &error)
-    {
-        std::cerr << "Metavision RAW writer threw while starting: " << error.what() << std::endl;
-        startFailure += ": ";
-        startFailure += error.what();
-    }
-    if (!recordingStarted)
-    {
-        std::cerr << "Failed to start recording" << std::endl;
+        std::string startFailure = "Metavision RAW writer failed to start";
+        if (!this->backendFailure.empty())
+        {
+            startFailure += ": " + this->backendFailure;
+        }
+        std::cerr << startFailure << std::endl;
         if (this->recordingSession)
         {
             try
@@ -908,24 +913,17 @@ bool EBCSyncCapture::startRecording()
 
 bool EBCSyncCapture::stopRecording(const std::string &completionReason)
 {
-    bool ret;
-    ret = true;
-
-    bool recordingStopped = false;
-    std::string stopFailure = "Metavision RAW writer failed to stop";
-    try
+    bool ret = true;
+    this->backendFailure.clear();
+    const auto recordingStopped = this->lifecycle.stop_recording(this->currentSaveName);
+    if (!recordingStopped.ok)
     {
-        recordingStopped = this->camera.stop_recording(this->currentSaveName);
-    }
-    catch (const std::exception &error)
-    {
-        std::cerr << "Metavision RAW writer threw while stopping: " << error.what() << std::endl;
-        stopFailure += ": ";
-        stopFailure += error.what();
-    }
-    if (!recordingStopped)
-    {
-        std::cerr << "Failed to stop recording" << std::endl;
+        std::string stopFailure = "Metavision RAW writer failed to stop";
+        if (!this->backendFailure.empty())
+        {
+            stopFailure += ": " + this->backendFailure;
+        }
+        std::cerr << stopFailure << std::endl;
         if (this->recordingSession && this->recordingSession->active())
         {
             try
@@ -986,6 +984,78 @@ bool EBCSyncCapture::stopRecording(const std::string &completionReason)
     }
 
     return ret;
+}
+
+bool EBCSyncCapture::start_stream()
+{
+    this->backendFailure.clear();
+    try
+    {
+        if (this->camera.start())
+        {
+            return true;
+        }
+        this->backendFailure = "Metavision camera start returned false";
+    }
+    catch (const std::exception &error)
+    {
+        this->backendFailure = error.what();
+    }
+    return false;
+}
+
+bool EBCSyncCapture::stop_stream()
+{
+    this->backendFailure.clear();
+    try
+    {
+        if (!this->camera.is_running() || this->camera.stop())
+        {
+            return true;
+        }
+        this->backendFailure = "Metavision camera stop returned false";
+    }
+    catch (const std::exception &error)
+    {
+        this->backendFailure = error.what();
+    }
+    return false;
+}
+
+bool EBCSyncCapture::start_recording(const std::string &path)
+{
+    this->backendFailure.clear();
+    try
+    {
+        if (this->camera.start_recording(path))
+        {
+            return true;
+        }
+        this->backendFailure = "Metavision RAW writer start returned false";
+    }
+    catch (const std::exception &error)
+    {
+        this->backendFailure = error.what();
+    }
+    return false;
+}
+
+bool EBCSyncCapture::stop_recording(const std::string &path)
+{
+    this->backendFailure.clear();
+    try
+    {
+        if (this->camera.stop_recording(path))
+        {
+            return true;
+        }
+        this->backendFailure = "Metavision RAW writer stop returned false";
+    }
+    catch (const std::exception &error)
+    {
+        this->backendFailure = error.what();
+    }
+    return false;
 }
 
 void EBCSyncCapture::updateGUI()
