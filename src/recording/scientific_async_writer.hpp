@@ -126,8 +126,7 @@ public:
         return try_push(std::move(command));
     }
 
-    bool try_system_receipt(const acquisition::EventBlockRef &block,
-                            std::int64_t receipt_utc_ns = -1) {
+    bool try_system_receipt(const acquisition::EventBlockRef &block) {
         if (!block) {
             return false;
         }
@@ -138,7 +137,7 @@ public:
         command.source_count = block->events().size();
         command.first_time = block->last_camera_us();
         command.second_time = block->metadata().receipt_monotonic_ns;
-        command.receipt_utc_ns = receipt_utc_ns;
+        command.receipt_utc_ns = block->metadata().receipt_system_utc_ns;
         command.bytes = sizeof(Command);
         return try_push(std::move(command));
     }

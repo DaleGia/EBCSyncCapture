@@ -28,6 +28,9 @@ struct BlockMetadata {
     std::int64_t receipt_monotonic_ns{0};
     std::uint16_t sensor_width{0};
     std::uint16_t sensor_height{0};
+    // Host system clock sampled with the monotonic receipt clock, or -1 when
+    // unavailable. This is not GNSS-synchronised UTC.
+    std::int64_t receipt_system_utc_ns{-1};
 };
 
 class EventBlock final {
@@ -41,6 +44,7 @@ public:
             metadata_.software_coverage_begin_us < 0 ||
             metadata_.software_coverage_end_us < metadata_.software_coverage_begin_us ||
             metadata_.receipt_monotonic_ns < 0 ||
+            metadata_.receipt_system_utc_ns < -1 ||
             events_.size() > std::numeric_limits<std::uint64_t>::max() -
                                  metadata_.first_event_index) {
             throw std::invalid_argument("invalid event block metadata");

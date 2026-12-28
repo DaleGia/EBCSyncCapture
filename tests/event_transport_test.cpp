@@ -63,6 +63,7 @@ int main() {
                 "decoded source fans out by shared immutable reference");
     });
     source.submit(decoded.begin(), decoded.begin() + 2, 1'000'000'000,
+                  1'800'000'000'000'000'000LL,
                   [](const Decoded &event) {
                       return Event{event.timestamp, event.x, event.y, event.polarity};
                   });
@@ -89,6 +90,8 @@ int main() {
                 preview_reset == science_reset &&
                 preview_first->metadata().software_coverage_begin_us == 100 &&
                 preview_first->metadata().software_coverage_end_us == 100 &&
+                preview_first->metadata().receipt_system_utc_ns ==
+                    1'800'000'000'000'000'000LL &&
                 preview_second->metadata().software_coverage_begin_us == 100 &&
                 preview_second->metadata().software_coverage_end_us == 400 &&
                 preview_reset->metadata().segment == 1 &&

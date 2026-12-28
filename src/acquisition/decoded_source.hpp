@@ -44,7 +44,13 @@ public:
     template <typename Iterator, typename Converter>
     void submit(Iterator begin, Iterator end, std::int64_t receipt_monotonic_ns,
                 Converter converter) {
-        if (receipt_monotonic_ns < 0) {
+        submit(begin, end, receipt_monotonic_ns, -1, std::move(converter));
+    }
+
+    template <typename Iterator, typename Converter>
+    void submit(Iterator begin, Iterator end, std::int64_t receipt_monotonic_ns,
+                std::int64_t receipt_system_utc_ns, Converter converter) {
+        if (receipt_monotonic_ns < 0 || receipt_system_utc_ns < -1) {
             throw std::invalid_argument("invalid decoded callback receipt time");
         }
         std::lock_guard<std::mutex> guard(mutex_);
@@ -56,7 +62,8 @@ public:
             const bool backwards = have_previous_ &&
                                    event.camera_us < previous_camera_us_;
             if (!have_segment_ || backwards) {
-                emit(batch, batch_first_index, receipt_monotonic_ns);
+                emit(batch, batch_first_index, receipt_monotonic_ns,
+                     receipt_system_utc_ns);
                 batch.clear();
                 start_segment(event.camera_us);
                 batch_first_index = next_event_index_;
@@ -70,7 +77,8 @@ public:
             ++next_event_index_;
             segments_.back().last_event_index_exclusive = next_event_index_;
         }
-        emit(batch, batch_first_index, receipt_monotonic_ns);
+        emit(batch, batch_first_index, receipt_monotonic_ns,
+             receipt_system_utc_ns);
     }
 
     SourceSnapshot snapshot() const {
@@ -104,7 +112,8 @@ private:
     }
 
     void emit(std::vector<Event> &events, std::uint64_t first_event_index,
-              std::int64_t receipt_monotonic_ns) {
+              std::int64_t receipt_monotonic_ns,
+              std::int64_t receipt_system_utc_ns) {
         if (events.empty()) {
             return;
         }
@@ -119,7 +128,7 @@ private:
         auto block = std::make_shared<const EventBlock>(
             BlockMetadata{current_segment_, current_sequence_++, first_event_index,
                           coverage_begin, last, receipt_monotonic_ns,
-                          sensor_width_, sensor_height_},
+                          sensor_width_, sensor_height_, receipt_system_utc_ns},
             std::move(events));
         previous_coverage_end_us_ = last;
         ++emitted_blocks_;

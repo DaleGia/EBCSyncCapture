@@ -113,9 +113,10 @@ writer loss instead leaves an explicitly incomplete `.partial` file.
 
 The live HDF5 path records camera identity and detection configuration at open,
 ordered segment boundaries, candidates, full-sensor unfiltered windows, and a
-sparse host-monotonic callback receipt approximately every 100 ms. These host
-receipts measure callback arrival, include unknown USB/decoder latency, and are
-not UTC. Time-valid GPSD TPV reports are logged separately and are never
+sparse paired host-monotonic/system-clock callback receipt approximately every
+100 ms. These host receipts measure callback arrival, include unknown
+USB/decoder latency and clock-synchronisation uncertainty, and are not
+GNSS-synchronised UTC. Time-valid GPSD TPV reports are logged separately and are never
 implicitly treated as PPS epochs. Explicit PPS epoch association is not yet
 connected to this path, and the stored observation metadata says so. The shutdown summary reports detection
 candidates, windows, original events selected, incomplete windows, writer queue

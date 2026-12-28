@@ -83,13 +83,17 @@ validation. The present computer has no satellite view or physical PPS, so no
 absolute timing accuracy is claimed.
 
 The current live adapter derives each segment's `session_start_us` from the
-host-monotonic receipt delta relative to the first decoded callback. It samples
-`/timing/system` at segment start and approximately every 100 ms thereafter.
+host-monotonic receipt delta relative to the first decoded callback. Each camera
+callback captures adjacent host monotonic and system-clock observations; the
+adapter samples those pairs into `/timing/system` at segment start and
+approximately every 100 ms thereafter.
 These are sparse transport observations, not timestamps for every callback;
-the USB, buffering, decoding, and scheduling delay is uncalibrated. It stores
-`receipt_utc_ns=-1`. Time-valid GPSD reports are queued independently, but the
-observation metadata declares absolute UTC unavailable until an explicit PPS
-epoch source is associated with camera trigger edges.
+the USB, buffering, decoding, scheduling delay, clock synchronisation state,
+and host-clock steps are uncalibrated. `receipt_utc_ns` is therefore an
+estimated host-system time, not GNSS-synchronised UTC. Time-valid GPSD reports
+are queued independently, but observation metadata declares absolute UTC
+unavailable until an explicit PPS epoch source is associated with camera
+trigger edges.
 
 For streaming acquisition, `begin_segment` records the known origin and first
 source index without inventing a future endpoint. `end_segment` later supplies
@@ -168,6 +172,13 @@ explicit no-absolute-UTC statement. No candidate occurred, so the file contains
 no selected event window; this validates lifecycle ordering, sparse receipt
 metadata, empty-trigger finalization, and failure accounting, not hardware
 trigger recovery or astronomical sensitivity.
+
+A subsequent three-second run after paired host-clock capture was enabled
+processed 5,371,877 events and wrote 31/31 system rows with both monotonic and
+host-system timestamps. The difference between their consecutive intervals was
+between -294 ns and +56 ns during that short run. This checks pair capture and
+short-term host-clock consistency only; it does not establish UTC traceability
+or camera-to-host transport latency.
 
 ## 2026-12-27 synthetic storage benchmark
 

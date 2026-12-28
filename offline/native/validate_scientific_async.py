@@ -40,7 +40,8 @@ class ScientificAsyncWriterTests(unittest.TestCase):
             self.assertEqual(packed[:, 0].tolist(), [914, 914])
             self.assertEqual((packed[:, 1] >> 15).tolist(), [1, 0])
             np.testing.assert_array_equal(
-                handle["timing/system"][:], [[0, 0, 4, 30000, 1000000, -1]]
+                handle["timing/system"][:],
+                [[0, 0, 4, 30000, 1000000, 1800000000030000000]],
             )
             sentinel = np.iinfo(np.int64).min
             np.testing.assert_array_equal(

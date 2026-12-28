@@ -166,7 +166,12 @@ public:
             const auto receipt = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                      std::chrono::steady_clock::now().time_since_epoch())
                                      .count();
-            source_.submit(begin, end, receipt, [](const Metavision::EventCD &event) {
+            const auto receipt_system_utc =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::system_clock::now().time_since_epoch())
+                    .count();
+            source_.submit(begin, end, receipt, receipt_system_utc,
+                           [](const Metavision::EventCD &event) {
                 return ebc::acquisition::Event{
                     event.t, event.x, event.y,
                     static_cast<std::uint8_t>(event.p)};

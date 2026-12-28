@@ -18,7 +18,8 @@ namespace {
 
 std::shared_ptr<const EventBlock> block() {
     return std::make_shared<const EventBlock>(
-        BlockMetadata{0, 0, 0, 0, 30'000, 1'000'000, 1280, 720},
+        BlockMetadata{0, 0, 0, 0, 30'000, 1'000'000, 1280, 720,
+                      1'800'000'000'030'000'000LL},
         std::vector<Event>{{0, 1, 2, 0},
                            {10'000, 914, 605, 1},
                            {15'000, 914, 605, 0},
