@@ -107,5 +107,11 @@ was `6064897453840454685`; the deliberately shifted hash was
 `6698865423895468029`.
 
 The overload audit was also reproduced using a deliberately constrained queue:
-rejections produced explicit loss intervals and a failing exit status. External
-trigger replay and simultaneous RAW/scientific-HDF5 comparison remain pending.
+rejections produced explicit loss intervals and a failing exit status. A later
+same-stream three-second run recorded native RAW and continuous scientific
+HDF5 simultaneously: preserve-time RAW replay and the HDF5 reader both
+recovered 5,015,447 events with one segment ending at source index 5,015,447,
+and neither path reported a software rejection. Synthetic replay verifies
+external-trigger segment association. A physical PPS-bearing RAW remains
+pending because the connected receiver has no sky view; that is timing/field
+validation rather than a replay-path implementation gap.
