@@ -110,8 +110,10 @@ serial 4108867923 using `--start-detection`. It accepted and processed all
 ring rejection, zero final processing lag, a 753,856-byte science-queue high
 water mark, and a 286,953,440-byte ring high water mark. Total process wall
 time including camera open and clean shutdown was 9.66 seconds and maximum RSS
-was 488,740 KiB. No candidate occurred in that short uncontrolled scene, so
-this is transport/performance evidence, not detection-sensitivity evidence.
+was 488,740 KiB. The camera had no lens and its sensor was covered. No candidate
+occurred in that short covered-sensor run, so this is dark/background transport
+and performance evidence, not illuminated-scene or astronomical detection-
+sensitivity evidence.
 
 Run the benchmark with:
 

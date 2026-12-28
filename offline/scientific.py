@@ -154,6 +154,30 @@ class ScientificRecording:
             if expected_offset != data.shape[0]:
                 raise ValueError("unindexed event data")
 
+    def trigger_windows(self):
+        """Return audited trigger-window rows; older version-1 files may omit them."""
+        with self._open() as handle:
+            if "detections/windows" not in handle:
+                return np.empty((0, 9), dtype="i8")
+            rows = handle["detections/windows"][:].astype("i8")
+            if rows.ndim != 2 or rows.shape[1] != 9:
+                raise ValueError("invalid trigger window table")
+            for row in rows:
+                (segment, begin, requested_end, available_end, first_source,
+                 last_source, flags, termination, candidate_count) = map(int, row)
+                if (
+                    min(segment, begin, flags, termination) < 0
+                    or requested_end <= begin
+                    or not begin <= available_end <= requested_end
+                    or candidate_count <= 0
+                    or first_source < -1
+                    or last_source < -1
+                    or ((first_source < 0) != (last_source < 0))
+                    or (first_source >= 0 and last_source < first_source)
+                ):
+                    raise ValueError("invalid trigger window row")
+            return rows
+
     @staticmethod
     def _pps_time(camera, anchors):
         utc = np.full(len(camera), -1, dtype="i8")

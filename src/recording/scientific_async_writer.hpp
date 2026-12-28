@@ -1,0 +1,361 @@
+#pragma once
+
+#include "detection/spatiotemporal.hpp"
+#include "recording/scientific_writer.hpp"
+#include "recording/triggered_windows.hpp"
+
+#include <algorithm>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <cmath>
+#include <deque>
+#include <filesystem>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <unordered_set>
+#include <utility>
+
+namespace ebc::recording {
+
+struct ScientificWriterMetrics {
+    std::size_t queued_commands{0};
+    std::size_t queued_bytes{0};
+    std::size_t high_water_commands{0};
+    std::size_t high_water_bytes{0};
+    std::uint64_t accepted_commands{0};
+    std::uint64_t rejected_commands{0};
+    std::uint64_t accepted_events{0};
+    std::uint64_t rejected_events{0};
+    std::uint64_t written_events{0};
+    bool closed{false};
+    bool failed{false};
+    bool finalized{false};
+};
+
+// Bounded single-consumer publication queue. The science worker submits
+// metadata and immutable event slices without performing HDF5 calls. Queue
+// rejection and writer failure are explicit integrity failures.
+class ScientificAsyncWriter final {
+public:
+    ScientificAsyncWriter(const std::filesystem::path &path, std::uint16_t width,
+                          std::uint16_t height, std::size_t maximum_commands,
+                          std::size_t maximum_bytes, int compression = 1)
+        : maximum_commands_(maximum_commands), maximum_bytes_(maximum_bytes),
+          writer_(make_writer(path, width, height, maximum_commands,
+                              maximum_bytes, compression)) {
+        worker_ = std::thread([this] { worker_loop(); });
+    }
+
+    ScientificAsyncWriter(const ScientificAsyncWriter &) = delete;
+    ScientificAsyncWriter &operator=(const ScientificAsyncWriter &) = delete;
+
+    ~ScientificAsyncWriter() { close(); }
+
+    bool try_begin_segment(std::uint64_t segment, std::int64_t origin_camera_us,
+                           std::int64_t session_start_us,
+                           std::uint64_t first_source_index) {
+        Command command;
+        command.type = CommandType::BeginSegment;
+        command.segment = segment;
+        command.first_time = origin_camera_us;
+        command.second_time = session_start_us;
+        command.first_source = first_source_index;
+        command.bytes = sizeof(Command);
+        return try_push(std::move(command));
+    }
+
+    bool try_candidate(const detection::Candidate &candidate) {
+        Command command;
+        command.type = CommandType::Candidate;
+        command.candidate = candidate;
+        command.bytes = sizeof(Command);
+        return try_push(std::move(command));
+    }
+
+    bool try_window(MaterializedTriggerWindow window) {
+        Command command;
+        command.type = CommandType::Window;
+        command.event_count = window.event_count();
+        command.window = std::move(window);
+        command.bytes = referenced_bytes(command.window);
+        return try_push(std::move(command));
+    }
+
+    bool try_end_segment(std::uint64_t segment,
+                         std::uint64_t last_source_index_exclusive) {
+        Command command;
+        command.type = CommandType::EndSegment;
+        command.segment = segment;
+        command.last_source = last_source_index_exclusive;
+        command.bytes = sizeof(Command);
+        return try_push(std::move(command));
+    }
+
+    bool close() noexcept {
+        {
+            std::lock_guard<std::mutex> guard(mutex_);
+            closed_ = true;
+        }
+        condition_.notify_all();
+        if (worker_.joinable()) {
+            worker_.join();
+        }
+        std::lock_guard<std::mutex> guard(mutex_);
+        return finalized_ && !failed_;
+    }
+
+    ScientificWriterMetrics metrics() const {
+        std::lock_guard<std::mutex> guard(mutex_);
+        return {queue_.size(), bytes_, high_water_commands_, high_water_bytes_,
+                accepted_commands_, rejected_commands_, accepted_events_,
+                rejected_events_, written_events_, closed_, failed_, finalized_};
+    }
+
+    std::string error() const {
+        std::lock_guard<std::mutex> guard(mutex_);
+        return error_;
+    }
+
+private:
+    enum class CommandType { BeginSegment, Candidate, Window, EndSegment };
+
+    struct Command {
+        CommandType type{CommandType::BeginSegment};
+        std::uint64_t segment{0};
+        std::int64_t first_time{0};
+        std::int64_t second_time{0};
+        std::uint64_t first_source{0};
+        std::uint64_t last_source{0};
+        std::uint64_t event_count{0};
+        std::size_t bytes{0};
+        std::optional<detection::Candidate> candidate;
+        MaterializedTriggerWindow window;
+    };
+
+    static std::unique_ptr<scientific::Writer>
+    make_writer(const std::filesystem::path &path, std::uint16_t width,
+                std::uint16_t height, std::size_t maximum_commands,
+                std::size_t maximum_bytes, int compression) {
+        if (maximum_commands == 0 || maximum_bytes == 0) {
+            throw std::invalid_argument("invalid scientific writer queue limits");
+        }
+        return std::make_unique<scientific::Writer>(path, width, height,
+                                                    compression);
+    }
+
+    static std::size_t referenced_bytes(const MaterializedTriggerWindow &window) {
+        std::unordered_set<const acquisition::EventBlock *> unique;
+        std::size_t bytes = sizeof(Command) +
+                            window.candidate_ids.capacity() * sizeof(std::uint64_t) +
+                            window.slices.capacity() * sizeof(EventSlice);
+        for (const auto &slice : window.slices) {
+            if (slice.block && unique.insert(slice.block.get()).second) {
+                if (slice.block->storage_bytes() >
+                    std::numeric_limits<std::size_t>::max() - bytes) {
+                    return std::numeric_limits<std::size_t>::max();
+                }
+                bytes += slice.block->storage_bytes();
+            }
+        }
+        return bytes;
+    }
+
+    bool try_push(Command command) {
+        std::lock_guard<std::mutex> guard(mutex_);
+        if (closed_) {
+            ++rejected_commands_;
+            rejected_events_ += command.event_count;
+            if (!finalized_) {
+                reject_queued_locked("scientific writer closed while producers remained active");
+            }
+            return false;
+        }
+        if (failed_ || command.bytes > maximum_bytes_ ||
+            queue_.size() >= maximum_commands_ ||
+            command.bytes > maximum_bytes_ - bytes_) {
+            ++rejected_commands_;
+            rejected_events_ += command.event_count;
+            reject_queued_locked("scientific writer queue capacity exceeded");
+            condition_.notify_all();
+            return false;
+        }
+        bytes_ += command.bytes;
+        accepted_events_ += command.event_count;
+        ++accepted_commands_;
+        queue_.push_back(std::move(command));
+        high_water_commands_ = std::max(high_water_commands_, queue_.size());
+        high_water_bytes_ = std::max(high_water_bytes_, bytes_);
+        condition_.notify_one();
+        return true;
+    }
+
+    void reject_queued_locked(const char *reason) {
+        for (const auto &queued : queue_) {
+            ++rejected_commands_;
+            rejected_events_ += queued.event_count;
+        }
+        queue_.clear();
+        bytes_ = 0;
+        failed_ = true;
+        if (error_.empty()) {
+            error_ = reason;
+        }
+    }
+
+    void worker_loop() noexcept {
+        try {
+            while (true) {
+                Command command;
+                {
+                    std::unique_lock<std::mutex> guard(mutex_);
+                    condition_.wait(guard, [this] {
+                        return closed_ || failed_ || !queue_.empty();
+                    });
+                    if (failed_ || (closed_ && queue_.empty())) {
+                        break;
+                    }
+                    command = std::move(queue_.front());
+                    queue_.pop_front();
+                    bytes_ -= command.bytes;
+                }
+                process(command);
+            }
+            {
+                std::lock_guard<std::mutex> guard(mutex_);
+                if (failed_) {
+                    return;
+                }
+            }
+            writer_->finalize();
+            std::lock_guard<std::mutex> guard(mutex_);
+            finalized_ = true;
+        } catch (const std::exception &failure) {
+            std::lock_guard<std::mutex> guard(mutex_);
+            failed_ = true;
+            error_ = failure.what();
+            for (const auto &command : queue_) {
+                ++rejected_commands_;
+                rejected_events_ += command.event_count;
+            }
+            queue_.clear();
+            bytes_ = 0;
+        }
+    }
+
+    void process(const Command &command) {
+        switch (command.type) {
+        case CommandType::BeginSegment:
+            writer_->begin_segment(command.segment, command.first_time,
+                                   command.second_time, command.first_source);
+            break;
+        case CommandType::Candidate: {
+            const auto &candidate = *command.candidate;
+            if (!std::isfinite(candidate.centroid_x) ||
+                !std::isfinite(candidate.centroid_y) || candidate.centroid_x < 0 ||
+                candidate.centroid_y < 0 ||
+                candidate.centroid_x > std::numeric_limits<std::uint16_t>::max() - 0.5 ||
+                candidate.centroid_y > std::numeric_limits<std::uint16_t>::max() - 0.5) {
+                throw std::invalid_argument("invalid detection centroid");
+            }
+            writer_->add_candidate(
+                candidate.segment, candidate.last_us,
+                static_cast<std::uint16_t>(std::llround(candidate.centroid_x)),
+                static_cast<std::uint16_t>(std::llround(candidate.centroid_y)),
+                static_cast<std::int64_t>(candidate.supported_events),
+                static_cast<std::int64_t>(candidate.unique_pixels),
+                candidate.bin_end_us - candidate.bin_begin_us,
+                static_cast<std::int64_t>(candidate.profile_revision));
+            break;
+        }
+        case CommandType::Window:
+            write_window(command.window);
+            break;
+        case CommandType::EndSegment:
+            writer_->end_segment(command.segment, command.last_source);
+            break;
+        }
+    }
+
+    void write_window(const MaterializedTriggerWindow &window) {
+        if (window.source_range_known &&
+            (window.first_source_index >
+                 static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+             window.last_source_index_exclusive >
+                 static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))) {
+            throw std::overflow_error("trigger window source index overflow");
+        }
+        std::int64_t integrity_flags = 0;
+        integrity_flags |= window.software_coverage_complete ? 1 : 0;
+        integrity_flags |= window.known_gap ? 2 : 0;
+        integrity_flags |= window.prehistory_truncated ? 4 : 0;
+        integrity_flags |= window.end_truncated ? 8 : 0;
+        integrity_flags |= window.source_range_known ? 16 : 0;
+        const auto first_source = window.source_range_known
+                                      ? static_cast<std::int64_t>(window.first_source_index)
+                                      : -1;
+        const auto last_source =
+            window.source_range_known
+                ? static_cast<std::int64_t>(window.last_source_index_exclusive)
+                : -1;
+        writer_->add_trigger_window(
+            window.segment, window.begin_camera_us,
+            window.end_camera_us_exclusive,
+            window.available_end_camera_us_exclusive, first_source, last_source,
+            integrity_flags, static_cast<std::int64_t>(window.termination),
+            static_cast<std::int64_t>(window.candidate_ids.size()));
+
+        for (const auto &slice : window.slices) {
+            const auto coverage_begin = std::max(
+                window.begin_camera_us,
+                slice.block->metadata().software_coverage_begin_us);
+            const auto coverage_end = std::min(
+                window.available_end_camera_us_exclusive - 1,
+                slice.block->metadata().software_coverage_end_us);
+            writer_->append_slice(slice.block, slice.begin_offset, slice.end_offset,
+                                  coverage_begin, coverage_end);
+        }
+        if (window.slices.empty() && window.software_coverage_complete &&
+            window.source_range_known &&
+            window.first_source_index == window.last_source_index_exclusive) {
+            writer_->append_empty_coverage(
+                window.segment, window.first_source_index, window.begin_camera_us,
+                window.available_end_camera_us_exclusive - 1);
+        }
+        if (window.source_range_known) {
+            writer_->add_event_range(
+                window.segment, window.begin_camera_us,
+                window.available_end_camera_us_exclusive,
+                window.first_source_index, window.last_source_index_exclusive);
+        }
+        std::lock_guard<std::mutex> guard(mutex_);
+        written_events_ += window.event_count();
+    }
+
+    const std::size_t maximum_commands_;
+    const std::size_t maximum_bytes_;
+    std::unique_ptr<scientific::Writer> writer_;
+    mutable std::mutex mutex_;
+    std::condition_variable condition_;
+    std::deque<Command> queue_;
+    std::thread worker_;
+    std::size_t bytes_{0};
+    std::size_t high_water_commands_{0};
+    std::size_t high_water_bytes_{0};
+    std::uint64_t accepted_commands_{0};
+    std::uint64_t rejected_commands_{0};
+    std::uint64_t accepted_events_{0};
+    std::uint64_t rejected_events_{0};
+    std::uint64_t written_events_{0};
+    bool closed_{false};
+    bool failed_{false};
+    bool finalized_{false};
+    std::string error_;
+};
+
+} // namespace ebc::recording

@@ -52,7 +52,12 @@ during a modified run also exercised and verified the exception-path restore.
 | `bias_hpf` | 0 | 0..120 | 0..255 | High-pass bandwidth |
 | `bias_refr` | 0 | -20..235 | -50..255 | Refractory period |
 
-The one-second bracketed measurements under the available indoor scene found:
+The one-second bracketed measurements used no lens and a covered sensor. They
+therefore describe covered-sensor dark/background activity, not an indoor
+illuminated scene. Sensor temperature was not measured; the baseline drift may
+include dark-noise/thermal evolution, electrical noise, or a cover light leak.
+These measurements must not be interpreted as astronomical sensitivity or an
+illuminated-scene transfer function. They found:
 
 | Bias setting | Repeats | Observed total rate (MEv/s) | Dominant response |
 |---|---:|---:|---|

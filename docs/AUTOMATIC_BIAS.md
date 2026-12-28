@@ -89,10 +89,13 @@ write matched readback, every normal run restored all six original biases, and
 an interrupted run verified the emergency restoration path. Detailed rates are
 in `HARDWARE_AUDIT_2026-12-27.md`.
 
-This first experiment used an uncontrolled indoor scene. Rate changes were
-visible in the first 100 ms measurement bin, but baseline drift prevented a
-defensible settling-time or PID-gain estimate. The physical sign is recorded as
-preliminary sensor-specific evidence, not installed as a global default:
+This first experiment used no lens and a covered sensor. Its rates are
+dark/background activity, not an illuminated-scene response. Temperature was
+not measured, and baseline drift may include dark-noise/thermal evolution,
+electrical noise or a cover light leak. Rate changes were visible in the first
+100 ms measurement bin, but that drift prevented a defensible settling-time or
+PID-gain estimate. The physical sign is recorded as preliminary sensor-specific
+evidence, not installed as a global default:
 `MetavisionHardware` still requires the caller to supply evidence explicitly.
 Production automatic writes must remain disabled until a stable dark/flat-field
 repeat establishes settling, hysteresis, stability and safe gain.

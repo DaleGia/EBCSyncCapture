@@ -54,6 +54,8 @@ int main(int argc, char **argv) {
         writer.add_statistics(70'000, 6, 6, 6, 500, 750, 4096, 0);
         writer.add_candidate(0, 70'000, 914, 605, 80, 24, 10'000, 1);
         writer.add_event_range(0, 0, 90'000, 0, 12);
+        writer.add_trigger_window(0, 0, 90'000, 90'000, 0, 12,
+                                  1 | 16, 0, 1);
         const auto sliced = block(0, 0, 0, 0, 65'536,
                                   {{0, 0, 0, 0},
                                    {0, 1279, 719, 1},

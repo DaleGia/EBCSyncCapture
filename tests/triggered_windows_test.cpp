@@ -164,7 +164,10 @@ int main() {
     empty.trigger(10, 0, 15'000);
     auto empty_result = empty.complete_through(0, 30'000);
     require(empty_result.size() == 1 && empty_result[0].software_coverage_complete &&
-                empty_result[0].event_count() == 0,
+                empty_result[0].event_count() == 0 &&
+                empty_result[0].source_range_known &&
+                empty_result[0].first_source_index == 1 &&
+                empty_result[0].last_source_index_exclusive == 1,
             "event-free bin retains complete software coverage");
 
     // A reset before post-history completes produces an explicit, incomplete

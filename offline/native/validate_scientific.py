@@ -87,6 +87,10 @@ class ScientificWriterTests(unittest.TestCase):
             )
             self.assertEqual(handle["detections/candidates"][:].shape, (1, 8))
             self.assertEqual(handle["detections/event_ranges"][:].shape, (1, 5))
+            np.testing.assert_array_equal(
+                handle["detections/windows"][:],
+                [[0, 0, 90000, 90000, 0, 12, 17, 0, 1]],
+            )
             self.assertIn(
                 b"synthetic", handle["camera/configuration"].attrs["current_json"]
             )

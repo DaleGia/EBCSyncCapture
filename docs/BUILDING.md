@@ -85,7 +85,8 @@ to the camera-reported recommended range, keeps one stream active, verifies
 every write/readback, and restores and verifies every original camera bias.
 SIGINT/SIGTERM and exception exits use a best-effort restoration guard. The
 output includes unfiltered ON/OFF/total rates, active pixels, a 16x9 spatial
-concentration statistic, and short settling bins. Use stable illumination,
+concentration statistic, and short settling bins. Use measured-temperature
+covered/dark conditions or stable controlled flat-field illumination,
 keep the terminal output as calibration evidence, and always confirm the final
 readbacks with `ebc_camera_info`. A rate response is not an optical sensitivity
 calibration.

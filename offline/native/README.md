@@ -42,6 +42,12 @@ offset slices of immutable acquisition blocks for unfiltered triggered output;
 the half-open bin, overlap and integrity contract is documented in
 [`../../docs/TRIGGERED_RECORDING.md`](../../docs/TRIGGERED_RECORDING.md).
 
+`ebc_scientific_async_writer_demo` exercises the bounded publication worker
+used to keep HDF5 calls off acquisition and science-processing threads. Its
+cross-language regression covers exact unfiltered slices, event-free covered
+windows, timing-segment finalisation and fail-closed queue overload. An
+overloaded run deliberately retains only an incomplete `.partial` file.
+
 Run a bounded local storage benchmark with, for example:
 
 ```sh

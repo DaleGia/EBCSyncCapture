@@ -73,6 +73,8 @@ public:
                     "segment camera_us x y supported_events unique_pixels window_us profile_revision");
         file_->attr("/detections", "event_range_columns",
                     "segment begin_camera_us end_camera_us first_source_index last_source_index_exclusive");
+        file_->attr("/detections", "window_columns",
+                    "segment requested_begin_camera_us requested_end_camera_us_exclusive available_end_camera_us_exclusive first_source_index last_source_index_exclusive integrity_flags termination_code candidate_count");
 
         data_ = std::make_unique<Table<std::uint16_t, 3>>(
             *file_, "events/data", H5T_NATIVE_USHORT, 32768, compression);
@@ -98,6 +100,8 @@ public:
             *file_, "detections/candidates", H5T_NATIVE_LLONG, 256);
         ranges_ = std::make_unique<Table<std::int64_t, 5>>(
             *file_, "detections/event_ranges", H5T_NATIVE_LLONG, 256);
+        windows_ = std::make_unique<Table<std::int64_t, 9>>(
+            *file_, "detections/windows", H5T_NATIVE_LLONG, 256);
         // Configuration strings remain attributes so an empty valid file still
         // exposes every required group without inventing numeric rows.
         file_->attr("/camera/configuration", "current_json", "{}");
@@ -310,6 +314,35 @@ public:
                       to_i64(first_source_index), to_i64(last_source_index_exclusive)});
     }
 
+    void add_trigger_window(std::uint64_t segment,
+                            std::int64_t requested_begin_camera_us,
+                            std::int64_t requested_end_camera_us_exclusive,
+                            std::int64_t available_end_camera_us_exclusive,
+                            std::int64_t first_source_index,
+                            std::int64_t last_source_index_exclusive,
+                            std::int64_t integrity_flags,
+                            std::int64_t termination_code,
+                            std::int64_t candidate_count) {
+        ensure_open();
+        if (requested_begin_camera_us < 0 ||
+            requested_end_camera_us_exclusive <= requested_begin_camera_us ||
+            available_end_camera_us_exclusive < requested_begin_camera_us ||
+            available_end_camera_us_exclusive > requested_end_camera_us_exclusive ||
+            first_source_index < -1 || last_source_index_exclusive < -1 ||
+            ((first_source_index < 0) != (last_source_index_exclusive < 0)) ||
+            (first_source_index >= 0 &&
+             last_source_index_exclusive < first_source_index) ||
+            integrity_flags < 0 || termination_code < 0 || candidate_count <= 0 ||
+            !find_segment(segment)) {
+            throw std::invalid_argument("invalid trigger window");
+        }
+        windows_->add({to_i64(segment), requested_begin_camera_us,
+                       requested_end_camera_us_exclusive,
+                       available_end_camera_us_exclusive, first_source_index,
+                       last_source_index_exclusive, integrity_flags,
+                       termination_code, candidate_count});
+    }
+
     void set_camera_configuration(const std::string &json) {
         set_json_attribute("/camera/configuration", "current_json", json);
     }
@@ -510,6 +543,7 @@ private:
     }
 
     void close_tables() {
+        windows_->close();
         ranges_->close();
         candidates_->close();
         filter_configurations_->close();
@@ -550,6 +584,7 @@ private:
     std::unique_ptr<Table<std::int64_t, 2>> filter_configurations_;
     std::unique_ptr<Table<std::int64_t, 8>> candidates_;
     std::unique_ptr<Table<std::int64_t, 5>> ranges_;
+    std::unique_ptr<Table<std::int64_t, 9>> windows_;
     std::vector<std::array<std::uint16_t, 3>> packed_;
     std::vector<SegmentState> segment_states_;
     std::vector<std::int64_t> camera_configuration_revisions_;

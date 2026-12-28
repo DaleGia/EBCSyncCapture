@@ -50,6 +50,10 @@ struct MaterializedTriggerWindow {
     std::uint64_t segment{0};
     std::int64_t begin_camera_us{0};
     std::int64_t end_camera_us_exclusive{0};
+    std::int64_t available_end_camera_us_exclusive{0};
+    std::uint64_t first_source_index{0};
+    std::uint64_t last_source_index_exclusive{0};
+    bool source_range_known{false};
     std::vector<std::uint64_t> candidate_ids;
     std::vector<EventSlice> slices;
     bool software_coverage_complete{false};
@@ -230,6 +234,7 @@ private:
         result.segment = pending.segment;
         result.begin_camera_us = pending.begin_us;
         result.end_camera_us_exclusive = pending.end_us;
+        result.available_end_camera_us_exclusive = available_end_us;
         result.candidate_ids = pending.candidate_ids;
         result.prehistory_truncated = pending.prehistory_truncated;
         result.end_truncated = available_end_us < pending.end_us;
@@ -245,6 +250,32 @@ private:
             selected.software_coverage_complete && !result.prehistory_truncated &&
             !result.end_truncated;
         result.known_gap = selected.known_gap || !selected.software_coverage_complete;
+
+        // Preserve insertion-point source indices even when this covered time
+        // interval contains no events. This lets the scientific writer record
+        // an auditable zero-count window without inventing events.
+        if (!selected.blocks.empty()) {
+            const auto &first_block = selected.blocks.front();
+            const auto first = std::lower_bound(
+                first_block->events().begin(), first_block->events().end(),
+                pending.begin_us, [](const auto &event, std::int64_t timestamp) {
+                    return event.camera_us < timestamp;
+                });
+            const auto &last_block = selected.blocks.back();
+            const auto last = std::lower_bound(
+                last_block->events().begin(), last_block->events().end(),
+                available_end_us, [](const auto &event, std::int64_t timestamp) {
+                    return event.camera_us < timestamp;
+                });
+            result.first_source_index =
+                first_block->metadata().first_event_index +
+                static_cast<std::uint64_t>(first - first_block->events().begin());
+            result.last_source_index_exclusive =
+                last_block->metadata().first_event_index +
+                static_cast<std::uint64_t>(last - last_block->events().begin());
+            result.source_range_known =
+                result.last_source_index_exclusive >= result.first_source_index;
+        }
 
         for (const auto &block : selected.blocks) {
             const auto &events = block->events();

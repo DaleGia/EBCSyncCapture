@@ -94,7 +94,8 @@ The required top-level groups are:
 - `/timing`: segments, associated PPS, system receipts, and GNSS reports
 - `/camera`: geometry, revisioned JSON configuration, and bias history
 - `/processing`: revisioned JSON filter configuration and periodic statistics
-- `/detections`: candidates and selected full-sensor event ranges
+- `/detections`: candidates, trigger-window integrity, and selected full-sensor
+  event ranges
 - `/observation`: observation metadata JSON
 
 Column declarations are stored as group attributes. Numeric code dictionaries,
@@ -104,6 +105,14 @@ corresponding JSON attributes. `/camera/configuration/history` and
 `/processing/filter_configuration/history` map session time to JSON revision
 attributes on those groups. Configuration changes must be represented in these
 timestamped history tables; a final snapshot alone is insufficient.
+
+`/detections/windows` stores one row for every materialized trigger window:
+segment, requested half-open begin/end, actually available half-open end,
+source-index begin/end (or `-1/-1` when unknowable), integrity flags,
+termination code, and merged candidate count. Integrity flag bits are: 0
+complete software coverage, 1 known gap, 2 truncated prehistory, 3 truncated
+end, and 4 known source range. This preserves event-free covered windows and
+reset/acquisition truncation instead of silently losing those outcomes.
 
 ## Python use
 
@@ -125,8 +134,8 @@ present is reported as an incomplete recording.
 
 ## Outstanding validation
 
-- Connect the writer to the bounded recording queue without doing HDF5 work in
-  the camera callback.
+- Connect the bounded asynchronous writer to the live acquisition lifecycle;
+  HDF5 work is already isolated from the camera and science workers.
 - Add per-dataset checksums or chunk integrity records and recovery tooling.
 - Benchmark compression levels against Metavision RAW and sustained IMX636
   traffic on the target disk.
