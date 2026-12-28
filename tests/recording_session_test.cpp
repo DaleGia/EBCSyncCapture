@@ -7,6 +7,10 @@
 #include <stdexcept>
 #include <string>
 
+#include <signal.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 using namespace ebc::recording;
@@ -46,16 +50,27 @@ struct TemporaryDirectory {
 
 int main() {
     TemporaryDirectory temporary;
-    const ObservationMetadata metadata{"SERIAL\"42",
-                                       "firmware-1",
-                                       "EVT3",
-                                       1280,
-                                       720,
-                                       "0.2.0",
-                                       "deadbeef",
-                                       "Moon",
-                                       "Telescope",
-                                       "IR"};
+    ObservationMetadata metadata;
+    metadata.camera_serial = "SERIAL\"42";
+    metadata.camera_firmware = "firmware-1";
+    metadata.event_encoding = "EVT3";
+    metadata.sensor_width = 1280;
+    metadata.sensor_height = 720;
+    metadata.software_version = "0.2.0";
+    metadata.git_commit = "deadbeef";
+    metadata.target = "Moon";
+    metadata.telescope = "Telescope";
+    metadata.filter = "IR";
+    metadata.roi_width = 1280;
+    metadata.roi_height = 720;
+    metadata.initial_biases = {{"bias_diff_off", -3}, {"bias_diff_on", 4}};
+    metadata.trigger_inputs = {{"channel_0", true}};
+    metadata.timing_quality = "LOCKED";
+    metadata.timing_uncertainty_ns = 42'000;
+    metadata.gnss_time_valid = true;
+    metadata.gnss_position_valid = true;
+    metadata.latitude_deg = -31.95;
+    metadata.longitude_deg = 115.86;
     constexpr std::int64_t start = 1'800'000'000'123'456'789LL;
 
     bool rejected_empty = false;
@@ -75,6 +90,47 @@ int main() {
         rejected_file = true;
     }
     require(rejected_file, "non-directory recording root is rejected");
+
+    const auto read_only = temporary.path / "read-only";
+    require(std::filesystem::create_directory(read_only),
+            "create read-only recording root");
+    require(::chmod(read_only.c_str(), 0500) == 0,
+            "remove recording-root write permission");
+    bool rejected_read_only = false;
+    try {
+        ObservationSession session(read_only, start, metadata);
+    } catch (const std::runtime_error &) {
+        rejected_read_only = true;
+    }
+    require(::chmod(read_only.c_str(), 0700) == 0,
+            "restore temporary recording-root permission");
+    require(rejected_read_only, "read-only recording root is rejected");
+
+    // Exercise a real kernel write failure without consuming the user's disk.
+    // The child gets a tiny per-file limit and a private temporary directory;
+    // SIGXFSZ is ignored so iostream observes and reports the failed write.
+    const auto limited_root = temporary.path / "limited";
+    require(std::filesystem::create_directory(limited_root),
+            "create file-limit fault root");
+    const pid_t limited_child = ::fork();
+    require(limited_child >= 0, "fork file-limit fault child");
+    if (limited_child == 0) {
+        ::signal(SIGXFSZ, SIG_IGN);
+        const rlimit limit{64, 64};
+        if (::setrlimit(RLIMIT_FSIZE, &limit) != 0) {
+            _exit(2);
+        }
+        try {
+            ObservationSession session(limited_root, start, metadata);
+        } catch (const std::exception &) {
+            _exit(0);
+        }
+        _exit(3);
+    }
+    int limited_status = 0;
+    require(::waitpid(limited_child, &limited_status, 0) == limited_child &&
+                WIFEXITED(limited_status) && WEXITSTATUS(limited_status) == 0,
+            "kernel write-limit failure is detected without filling disk");
 
     bool rejected_space = false;
     try {
@@ -106,8 +162,21 @@ int main() {
                 "timing log has named fields and units");
         const auto active = read_file(first.working_directory() / "observation.json");
         require(active.find("\"state\": \"active\"") != std::string::npos &&
-                    active.find("SERIAL\\\"42") != std::string::npos,
-                "active manifest is validly escaped and explicit");
+                    active.find("SERIAL\\\"42") != std::string::npos &&
+                    active.find("\"bias_diff_on\": 4") != std::string::npos &&
+                    active.find("\"channel_0\": true") != std::string::npos &&
+                    active.find("\"timing_quality\": \"LOCKED\"") != std::string::npos &&
+                    active.find("\"roi\": {\"x\": 0, \"y\": 0, \"width\": 1280") !=
+                        std::string::npos,
+                "active manifest preserves camera and timing configuration");
+        const auto bias_history = read_file(first.log_path("bias_history"));
+        require(bias_history.find("bias_diff_off,-3,-3,initial,session start") !=
+                    std::string::npos &&
+                    bias_history.find("bias_diff_on,4,4,initial,session start") !=
+                        std::string::npos,
+                "initial bias values are reconstructable from history");
+        first.append_bias_change(123, 456, "bias_diff_on", 5, 5, "manual",
+                                 "test, quoted");
         first.finalize(start + 10'000'000'000LL,
                        "automatic stop at recording free-space reserve");
     }

@@ -164,6 +164,19 @@ if(EBC_BUILD_CAMERA_TOOLS)
 endif()
 
 if(EBC_BUILD_APP)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git/logs/HEAD")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+            "${CMAKE_CURRENT_SOURCE_DIR}/.git/logs/HEAD")
+    endif()
+    execute_process(
+        COMMAND git rev-parse --verify HEAD
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        OUTPUT_VARIABLE EBC_GIT_COMMIT
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET)
+    if(NOT EBC_GIT_COMMIT)
+        set(EBC_GIT_COMMIT "unknown")
+    endif()
     add_executable(EBCSyncCapture
         EBCSyncCapture.cpp
         GUIControl.cpp
@@ -176,6 +189,8 @@ if(EBC_BUILD_APP)
         "${CMAKE_CURRENT_SOURCE_DIR}/nanogui/include"
         ${NANOGUI_EXTRA_INCS})
     target_compile_definitions(EBCSyncCapture PRIVATE ${NANOGUI_EXTRA_DEFS})
+    target_compile_definitions(EBCSyncCapture PRIVATE
+        EBC_GIT_COMMIT="${EBC_GIT_COMMIT}")
     target_link_libraries(EBCSyncCapture PRIVATE
         ebc_timing
         ebc_acquisition

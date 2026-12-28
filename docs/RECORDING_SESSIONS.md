@@ -9,8 +9,16 @@ The active directory contains an `observation.json` state manifest, RAW/HDF5
 paths and CSV logs with explicit field names and units for timing segments,
 PPS, GNSS, host clock, bias history, detection configuration and performance
 diagnostics. Camera serial, firmware, event encoding, geometry, software
-version and optional observing metadata are stored in the manifest. Strings are
-JSON-escaped.
+version, exact Git commit and optional observing metadata are stored in the
+manifest. The live application also snapshots the full active bias map, trigger
+input enable state, full-frame ROI, timing quality/uncertainty and available
+GNSS validity/location at recording start. Strings are JSON-escaped.
+
+Every initial bias is written as the first row of `bias_history.csv`. Manual
+GUI changes append requested and actual readback values with a monotonic host
+receipt timestamp. If that audit row cannot be made durable, the application
+attempts to restore the previous hardware value and reports the operation as a
+failure instead of leaving an unlogged configuration change.
 
 Before allocation the filesystem is checked for an operator-configured free
 space reserve. While native RAW is active, the UI thread repeats the check at
@@ -34,7 +42,7 @@ reason. Destruction without explicit finalisation records `interrupted`. The
 application must show both states as recording-integrity failures and must not
 automatically delete them; partial RAW data may still be scientifically useful.
 
-The current live GUI uses this session allocator for native RAW. Initial bias
-snapshots, trigger configuration and ongoing log rows still need to be wired
-from the camera workers, and disk-full/disconnect behaviour still requires live
-hardware validation.
+The current live GUI uses this session allocator for native RAW. Timing-anchor,
+detector-configuration and complete diagnostic log-row wiring remains in
+progress. Disposable-filesystem disk-full and physical disconnect validation
+also remain outstanding.

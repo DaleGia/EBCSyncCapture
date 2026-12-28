@@ -124,6 +124,12 @@ pressure, finalisation state, and all known software rejection counts.
 The diagnostic limit is one hour. Normal observing runs omit the auto-exit
 option and continue until the user closes the application.
 
+For a bounded native-RAW integration run, add
+`--raw-recording-root EXISTING_DIRECTORY`. Recording starts only after the
+continuous stream and callbacks are ready, uses the normal atomic observation
+session, and stops and finalizes through the ordinary shutdown path. Existing
+observations are never overwritten.
+
 The IDS udev rule and membership in `ueye-evs-users` are still system-level
 requirements. Review the vendor rule before installing it. A logout/login or
 replug is required after changing group membership. This repository deliberately

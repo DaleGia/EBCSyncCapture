@@ -46,6 +46,8 @@ public:
     void run(std::chrono::milliseconds autoExit = std::chrono::milliseconds{0},
              bool startPreview = false, bool startDetection = false,
              const std::optional<std::filesystem::path> &scientificOutput =
+                 std::nullopt,
+             const std::optional<std::filesystem::path> &rawRecordingRoot =
                  std::nullopt);
 
 private:
@@ -179,6 +181,8 @@ private:
     bool stop_stream() override;
     bool start_recording(const std::string &path) override;
     bool stop_recording(const std::string &path) override;
+    bool setBiasWithHistory(Metavision::I_LL_Biases &biases,
+                            const std::string &name, int value);
 };
 
 #endif // EBCSYNCCAPTURE

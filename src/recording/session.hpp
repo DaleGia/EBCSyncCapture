@@ -10,6 +10,7 @@
 #include <fstream>
 #include <iomanip>
 #include <limits>
+#include <map>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -37,6 +38,19 @@ struct ObservationMetadata {
     std::string target;
     std::string telescope;
     std::string filter;
+    std::uint16_t roi_x{0};
+    std::uint16_t roi_y{0};
+    std::uint16_t roi_width{0};
+    std::uint16_t roi_height{0};
+    std::map<std::string, int> initial_biases;
+    std::map<std::string, bool> trigger_inputs;
+    std::string timing_quality{"NO_SIGNAL"};
+    std::int64_t timing_uncertainty_ns{-1};
+    bool gnss_time_valid{false};
+    bool gnss_position_valid{false};
+    double latitude_deg{0};
+    double longitude_deg{0};
+    double altitude_msl_m{0};
 };
 
 class ObservationSession final {
@@ -62,6 +76,7 @@ public:
         allocate_unique_directory();
         try {
             create_logs();
+            write_initial_bias_history();
             write_status("active", -1, {});
         } catch (...) {
             try {
@@ -110,6 +125,20 @@ public:
         }
     }
 
+    void append_bias_change(std::int64_t camera_us,
+                            std::int64_t receipt_monotonic_ns,
+                            const std::string &name, int requested, int readback,
+                            const std::string &mode, const std::string &reason) {
+        if (!active_ || name.empty() || camera_us < -1 || receipt_monotonic_ns < -1) {
+            throw std::invalid_argument("invalid bias history row");
+        }
+        std::ostringstream row;
+        row << camera_us << ',' << receipt_monotonic_ns << ',' << csv_field(name) << ','
+            << requested << ',' << readback << ',' << csv_field(mode) << ','
+            << csv_field(reason);
+        append_log("bias_history", row.str());
+    }
+
     void mark_failed(const std::string &reason, std::int64_t end_utc_ns = -1) {
         if (!active_) {
             throw std::logic_error("observation session is not active");
@@ -134,6 +163,21 @@ public:
     }
 
 private:
+    static std::string csv_field(const std::string &value) {
+        if (value.find_first_of(",\"\r\n") == std::string::npos) {
+            return value;
+        }
+        std::string result{"\""};
+        for (const char character : value) {
+            result += character;
+            if (character == '\"') {
+                result += '\"';
+            }
+        }
+        result += '\"';
+        return result;
+    }
+
     static std::string escape_json(const std::string &value) {
         std::ostringstream result;
         for (const unsigned char character : value) {
@@ -279,6 +323,46 @@ private:
                    "receipt_monotonic_ns,segment,latest_camera_us,incoming_ev_s,processed_ev_s,written_ev_s,processing_lag_us,recording_lag_us,queue_fill,software_dropped_events,transport_dropped_events,transport_loss_known,recording_integrity");
     }
 
+    void write_initial_bias_history() {
+        for (const auto &[name, value] : metadata_.initial_biases) {
+            append_bias_change(-1, -1, name, value, value, "initial", "session start");
+        }
+    }
+
+    void append_log(const std::string &name, const std::string &row) const {
+        const auto path = log_path(name);
+        std::ofstream output(path, std::ios::out | std::ios::binary | std::ios::app);
+        output.exceptions(std::ios::failbit | std::ios::badbit);
+        output << row << '\n';
+        output.flush();
+        output.close();
+        sync_file(path);
+    }
+
+    static void write_integer_map(std::ostream &output,
+                                  const std::map<std::string, int> &values) {
+        output << '{';
+        bool first = true;
+        for (const auto &[name, value] : values) {
+            output << (first ? "" : ", ") << '\"' << escape_json(name) << "\": "
+                   << value;
+            first = false;
+        }
+        output << '}';
+    }
+
+    static void write_boolean_map(std::ostream &output,
+                                  const std::map<std::string, bool> &values) {
+        output << '{';
+        bool first = true;
+        for (const auto &[name, value] : values) {
+            output << (first ? "" : ", ") << '\"' << escape_json(name) << "\": "
+                   << (value ? "true" : "false");
+            first = false;
+        }
+        output << '}';
+    }
+
     void create_log(const std::string &name, const std::string &header) {
         const auto path = log_path(name);
         std::ofstream output(path, std::ios::out | std::ios::binary);
@@ -306,11 +390,30 @@ private:
                << "  \"event_encoding\": \"" << escape_json(metadata_.event_encoding) << "\",\n"
                << "  \"sensor_width\": " << metadata_.sensor_width << ",\n"
                << "  \"sensor_height\": " << metadata_.sensor_height << ",\n"
+               << "  \"roi\": {\"x\": " << metadata_.roi_x
+               << ", \"y\": " << metadata_.roi_y
+               << ", \"width\": " << metadata_.roi_width
+               << ", \"height\": " << metadata_.roi_height << "},\n"
                << "  \"software_version\": \"" << escape_json(metadata_.software_version) << "\",\n"
                << "  \"git_commit\": \"" << escape_json(metadata_.git_commit) << "\",\n"
                << "  \"target\": \"" << escape_json(metadata_.target) << "\",\n"
                << "  \"telescope\": \"" << escape_json(metadata_.telescope) << "\",\n"
                << "  \"filter\": \"" << escape_json(metadata_.filter) << "\",\n"
+               << "  \"initial_biases\": ";
+        write_integer_map(output, metadata_.initial_biases);
+        output << ",\n  \"trigger_inputs\": ";
+        write_boolean_map(output, metadata_.trigger_inputs);
+        output << ",\n"
+               << "  \"timing_quality\": \""
+               << escape_json(metadata_.timing_quality) << "\",\n"
+               << "  \"timing_uncertainty_ns\": " << metadata_.timing_uncertainty_ns << ",\n"
+               << "  \"gnss_time_valid\": "
+               << (metadata_.gnss_time_valid ? "true" : "false") << ",\n"
+               << "  \"gnss_position_valid\": "
+               << (metadata_.gnss_position_valid ? "true" : "false") << ",\n"
+               << "  \"latitude_deg\": " << metadata_.latitude_deg << ",\n"
+               << "  \"longitude_deg\": " << metadata_.longitude_deg << ",\n"
+               << "  \"altitude_msl_m\": " << metadata_.altitude_msl_m << ",\n"
                << "  \"reason\": \"" << escape_json(reason) << "\"\n"
                << "}\n";
         output.flush();

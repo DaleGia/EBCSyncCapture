@@ -52,6 +52,7 @@ struct ApplicationOptions {
     bool start_preview{false};
     bool start_detection{false};
     std::optional<std::filesystem::path> scientific_hdf5;
+    std::optional<std::filesystem::path> raw_recording_root;
 };
 
 ApplicationOptions parse_options(int argc, char **argv) {
@@ -87,10 +88,24 @@ ApplicationOptions parse_options(int argc, char **argv) {
             options.start_detection = true;
             continue;
         }
+        if (argument == "--raw-recording-root") {
+            if (options.raw_recording_root || index + 1 >= argc) {
+                throw std::invalid_argument(
+                    "--raw-recording-root requires one existing directory");
+            }
+            const std::filesystem::path path = argv[++index];
+            if (!std::filesystem::is_directory(path)) {
+                throw std::invalid_argument(
+                    "--raw-recording-root must be an existing directory");
+            }
+            options.raw_recording_root = std::filesystem::absolute(path);
+            continue;
+        }
         if (argument != "--auto-exit-ms" || have_auto_exit || index + 1 >= argc) {
             throw std::invalid_argument(
                 "usage: EBCSyncCapture [--start-preview] [--start-detection] "
                 "[--scientific-hdf5 UNIQUE_OUTPUT.h5] "
+                "[--raw-recording-root EXISTING_DIRECTORY] "
                 "[--auto-exit-ms POSITIVE_INTEGER]");
         }
         const std::string value = argv[++index];
@@ -535,7 +550,8 @@ EBCSyncCapture::~EBCSyncCapture()
 };
 void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
                          bool startDetection,
-                         const std::optional<std::filesystem::path> &scientificOutput)
+                         const std::optional<std::filesystem::path> &scientificOutput,
+                         const std::optional<std::filesystem::path> &rawRecordingRoot)
 {
     // GPSD updates only the thread-safe model. NanoGUI widgets are refreshed by
     // EBCControlScreen on the UI thread. A generic GPSD TPV timestamp is not
@@ -734,14 +750,7 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
     this->controlScreen.cameraWindow->diffOn->setCallback(
         [this, biases](int value)
         {
-            bool ret = true;
-            /* Set the diff on value */
-            if(false == biases->set("bias_diff_on", value))
-            {
-                std::cerr << "Failed to set bias_diff_on to " << value << std::endl;
-                ret = false;
-            }
-    
+            const bool ret = this->setBiasWithHistory(*biases, "bias_diff_on", value);
             this->updateGUI();
             return ret;
         });
@@ -750,14 +759,7 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
     this->controlScreen.cameraWindow->diffOff->setCallback(
         [this, biases](int value)
         {
-            bool ret = true;
-            /* Set the diff on value */
-            if(false == biases->set("bias_diff_off", value))
-            {
-                std::cerr << "Failed to set bias_diff_off to " << value << std::endl;
-                ret = false;
-            }
-    
+            const bool ret = this->setBiasWithHistory(*biases, "bias_diff_off", value);
             this->updateGUI();
             return ret;
         });
@@ -766,14 +768,7 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
     this->controlScreen.cameraWindow->bandwidth->setCallback(
         [this, biases](int value)
         {
-            bool ret = true;
-            /* Set the diff on value */
-            if(false == biases->set("bias_fo", value))
-            {
-                std::cerr << "Failed to set bias_fo to " << value << std::endl;
-                ret = false;
-            }
-    
+            const bool ret = this->setBiasWithHistory(*biases, "bias_fo", value);
             this->updateGUI();
             return ret;
         });
@@ -782,14 +777,7 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
     this->controlScreen.cameraWindow->hpf->setCallback(
         [this, biases](int value)
         {    
-            bool ret = true;
-            /* Set the diff on value */
-            if(false == biases->set("bias_hpf", value))
-            {
-                std::cerr << "Failed to set bias_hpf to " << value << std::endl;
-                ret = false;
-            }
-    
+            const bool ret = this->setBiasWithHistory(*biases, "bias_hpf", value);
             this->updateGUI();
             return ret;
         });
@@ -798,14 +786,7 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
     this->controlScreen.cameraWindow->refr->setCallback(
         [this, biases](int value)
         {
-            bool ret = true;
-            /* Set the diff on value */
-            if(false == biases->set("bias_refr", value))
-            {
-                std::cerr << "Failed to set bias_refr to " << value << std::endl;
-                ret = false;
-            }
-
+            const bool ret = this->setBiasWithHistory(*biases, "bias_refr", value);
             this->updateGUI();
             return ret;
         });
@@ -822,6 +803,14 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
             return true;
         });
 
+    if (rawRecordingRoot)
+    {
+        this->controlScreen.capture->saveLocation->setValue(rawRecordingRoot->string());
+        if (!this->startRecording())
+        {
+            throw std::runtime_error("failed to start requested RAW recording");
+        }
+    }
     this->updateGUI();
 
     /* Start the GUI*/
@@ -1058,6 +1047,42 @@ bool EBCSyncCapture::stop_recording(const std::string &path)
     return false;
 }
 
+bool EBCSyncCapture::setBiasWithHistory(Metavision::I_LL_Biases &biases,
+                                        const std::string &name, int value)
+{
+    const int previous = biases.get(name);
+    if (!biases.set(name, value))
+    {
+        std::cerr << "Failed to set " << name << " to " << value << std::endl;
+        return false;
+    }
+    const int readback = biases.get(name);
+    if (!this->recordingSession || !this->recordingSession->active())
+    {
+        return true;
+    }
+    try
+    {
+        const auto receipt = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch())
+                                 .count();
+        this->recordingSession->append_bias_change(
+            -1, receipt, name, value, readback, "manual", "GUI adjustment");
+        return true;
+    }
+    catch (const std::exception &error)
+    {
+        std::cerr << "Could not persist bias change; restoring " << name << ": "
+                  << error.what() << std::endl;
+        if (!biases.set(name, previous) || biases.get(name) != previous)
+        {
+            std::cerr << "Failed to restore " << name
+                      << " after bias-history logging failure" << std::endl;
+        }
+        return false;
+    }
+}
+
 void EBCSyncCapture::updateGUI()
 {
     if(true == this->isTransmissionEnabled.load())
@@ -1204,7 +1229,39 @@ bool EBCSyncCapture::createRecordingDirectory()
         }
         metadata.sensor_width = static_cast<std::uint16_t>(this->camera.geometry().width());
         metadata.sensor_height = static_cast<std::uint16_t>(this->camera.geometry().height());
+        metadata.roi_width = metadata.sensor_width;
+        metadata.roi_height = metadata.sensor_height;
         metadata.software_version = "0.2.0";
+#ifdef EBC_GIT_COMMIT
+        metadata.git_commit = EBC_GIT_COMMIT;
+#endif
+        if (auto *cameraBiases = this->camera.get_device().get_facility<Metavision::I_LL_Biases>())
+        {
+            metadata.initial_biases = cameraBiases->get_all_biases();
+        }
+        if (auto *trigger = this->camera.get_device().get_facility<Metavision::I_TriggerIn>())
+        {
+            for (const auto &[channel, id] : trigger->get_available_channels())
+            {
+                metadata.trigger_inputs["channel_" + std::to_string(id)] =
+                    trigger->is_enabled(channel);
+            }
+        }
+        const auto timing = this->ppsSync.latest();
+        metadata.timing_quality = std::string(ebc::timing::to_string(timing.time.quality));
+        metadata.timing_uncertainty_ns = timing.time.uncertainty_ns.value_or(-1);
+        const auto gps = this->gnss.snapshot();
+        metadata.gnss_time_valid = gps.timeValid;
+        metadata.gnss_position_valid = gps.positionValid;
+        if (gps.positionValid)
+        {
+            metadata.latitude_deg = gps.latitude;
+            metadata.longitude_deg = gps.longitude;
+        }
+        if (gps.altitudeValid)
+        {
+            metadata.altitude_msl_m = gps.altitudeMSL;
+        }
         const auto startUtcNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                     std::chrono::system_clock::now().time_since_epoch())
                                     .count();
@@ -1231,7 +1288,8 @@ int main(int argc, char **argv)
         const auto options = parse_options(argc, argv);
         EBCSyncCapture application;
         application.run(options.auto_exit, options.start_preview,
-                        options.start_detection, options.scientific_hdf5);
+                        options.start_detection, options.scientific_hdf5,
+                        options.raw_recording_root);
         return EXIT_SUCCESS;
     }
     catch (const std::exception &error)
