@@ -35,22 +35,22 @@ GUIControl::GUIControl()
         new EBCControlScreen(
             Eigen::Vector2i(
                 600,
-                925),
+                965),
             "EBCSyncCapture");
 
     capture =
         new GUICaptureWindow(
             controlScreen,
-            250,
+            290,
             600,
             0,
             0);
 
     cameraWindow =
-        new GUICameraWindow(controlScreen, 350, 600, 0, 250);
+        new GUICameraWindow(controlScreen, 350, 600, 0, 290);
 
     gnssWindow =
-        new GUIGNSSWindow(controlScreen, 325, 600, 0, 600);
+        new GUIGNSSWindow(controlScreen, 325, 600, 0, 640);
     this->capture->setVisible(true);
     this->cameraWindow->setVisible(true);
     this->gnssWindow->setVisible(true);

@@ -65,6 +65,18 @@ application must show both states as recording-integrity failures and must not
 automatically delete them; partial RAW data may still be scientifically useful.
 
 The current live GUI uses this session allocator and asynchronous timing audit
-for native RAW. Detector-configuration and complete diagnostic log-row wiring
+for native RAW. The Capture panel retains the latest RAW recording outcome:
+`RECORDING`, `COMPLETE`, `INCOMPLETE`, or `STOP FAILED - WRITER MAY BE ACTIVE`.
+Hover over the status to read the full observation path. A cancelled directory
+picker preserves the previous selection. Status changes occur on the UI thread.
+These states describe RAW; scientific HDF5 reports its integrity separately.
+
+Validation on 2026-12-29: the full application compiled, all 19 Release CTest
+tests passed with the staged dependency libraries on `LD_LIBRARY_PATH`, and a
+1.5-second automatic-exit camera run completed with 11,845,676 decoded events
+and zero reported software queue rejections. This is a lifecycle smoke check,
+not a sustained throughput measurement or a hardware-loss measurement.
+
+Detector-configuration and complete diagnostic log-row wiring
 remain in progress. Disposable-filesystem disk-full and physical disconnect
 validation also remain outstanding.

@@ -1,4 +1,11 @@
+#pragma once
+
 #include "nanogui/include/nanogui/nanogui.h"
+#include <cstdio>
+#include <filesystem>
+#include <iostream>
+#include <stdexcept>
+#include <string>
 
 class GUICaptureWindow : public nanogui::Window
 {
@@ -37,8 +44,8 @@ public:
             {
                 try
                 {
-                    char buffer[1000];
-                    std::string string;
+                    char buffer[1000]{};
+                    std::string selectedPath;
                     FILE *output = popen("zenity --file-selection --directory", "r");
                     if (output == nullptr)
                     {
@@ -48,17 +55,22 @@ public:
                     {
                         while (fgets(buffer, sizeof(buffer), output))
                         {
+                            selectedPath += buffer;
                         }
-                        pclose(output);
-                        string = buffer;
-                        string.erase(std::remove(string.begin(), string.end(), '\n'), string.end());
-                        if (!std::filesystem::exists(string))
+                        const int result = pclose(output);
+                        // Cancellation produces no path. Keep the previous
+                        // selection intact, including when zenity cannot run.
+                        if (result != 0 || selectedPath.empty())
+                            return;
+                        if (selectedPath.back() == '\n')
+                            selectedPath.pop_back();
+                        if (!std::filesystem::is_directory(selectedPath))
                         {
-                            // Directory doesn't exit... somethings wrong
-                            throw std::runtime_error("Directory doesnt exist...");
+                            throw std::runtime_error("Selected path is not a directory");
                         }
 
-                        saveLocation->setValue(string);
+                        saveLocation->setValue(selectedPath);
+                        saveLocation->setTooltip(selectedPath);
                     }
                 }
                 catch (const std::exception &e)
@@ -70,12 +82,24 @@ public:
         this->saveLocation =
             new nanogui::TextBox(this, "");
         this->saveLocation->setEditable(false);
+
+        this->recordingStatus =
+            new nanogui::TextBox(this, "IDLE");
+        this->recordingStatus->setEditable(false);
+        this->recordingStatus->setFontSize(14);
     };
+
+    void setRecordingStatus(const std::string &status)
+    {
+        recordingStatus->setValue(status);
+        recordingStatus->setTooltip(status);
+    }
 
     nanogui::Button *transmissionButton;
     nanogui::Button *recordingButton;
     nanogui::TextBox *connectedCamera;
     nanogui::TextBox *saveLocation = nullptr;
+    nanogui::TextBox *recordingStatus = nullptr;
 
     const nanogui::Color GREEN = nanogui::Color(50, 255, 50, 100);
     const nanogui::Color RED = nanogui::Color(255, 50, 50, 100);

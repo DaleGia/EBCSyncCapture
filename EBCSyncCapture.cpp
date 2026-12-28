@@ -971,6 +971,8 @@ bool EBCSyncCapture::startRecording()
     if(false == this->createRecordingDirectory())
     {
         std::cerr << "Failed to create recording directory" << std::endl;
+        this->controlScreen.capture->setRecordingStatus(
+            "NOT RECORDING: session allocation failed");
         return false;
     }
     this->backendFailure.clear();
@@ -986,6 +988,8 @@ bool EBCSyncCapture::startRecording()
             startFailure += ": " + this->backendFailure;
         }
         std::cerr << startFailure << std::endl;
+        this->controlScreen.capture->setRecordingStatus(
+            "INCOMPLETE: " + this->currentSavePath);
         pendingAudit->close();
         pendingAudit.reset();
         if (this->recordingSession)
@@ -1006,6 +1010,8 @@ bool EBCSyncCapture::startRecording()
         this->recordingAudit = std::move(pendingAudit);
     }
     this->isRecordingEnabled.store(true);
+    this->controlScreen.capture->setRecordingStatus(
+        "RECORDING: " + this->currentSavePath);
     this->nextDiskSpaceCheck = std::chrono::steady_clock::now();
     return true;
 }
@@ -1022,6 +1028,8 @@ bool EBCSyncCapture::stopRecording(const std::string &completionReason)
             stopFailure += ": " + this->backendFailure;
         }
         std::cerr << stopFailure << std::endl;
+        this->controlScreen.capture->setRecordingStatus(
+            "STOP FAILED - WRITER MAY BE ACTIVE: " + this->currentSavePath);
         // The backend may still be writing. Keep the session and its audit
         // sink active so a later orderly shutdown can retry without silently
         // dropping timing rows. An unfinalised process exit remains visibly
@@ -1034,6 +1042,8 @@ bool EBCSyncCapture::stopRecording(const std::string &completionReason)
     {
         const std::string failure = "observation timing audit failed: " + auditFailure;
         std::cerr << failure << std::endl;
+        this->controlScreen.capture->setRecordingStatus(
+            "INCOMPLETE: " + this->currentSavePath);
         if (this->recordingSession && this->recordingSession->active())
         {
             try
@@ -1067,15 +1077,20 @@ bool EBCSyncCapture::stopRecording(const std::string &completionReason)
             throw std::logic_error(
                 "RAW writer stopped after the observation was already marked failed");
         }
+        const auto completedPath = this->recordingSession->final_directory().string();
         this->recordingSession->finalize(endUtcNs, completionReason);
         this->recordingSession.reset();
         this->isRecordingEnabled.store(false);
+        this->controlScreen.capture->setRecordingStatus(
+            "COMPLETE: " + completedPath);
         return true;
     }
     catch (const std::exception &error)
     {
         std::cerr << "RAW data stopped but observation finalisation failed: "
                   << error.what() << std::endl;
+        this->controlScreen.capture->setRecordingStatus(
+            "INCOMPLETE: " + this->currentSavePath);
         if (this->recordingSession)
         {
             try
@@ -1473,6 +1488,8 @@ bool EBCSyncCapture::createRecordingDirectory()
             this->currentRootSavePath, startUtcNs, std::move(metadata), 1ULL << 30);
         this->currentSavePath = this->recordingSession->working_directory().string();
         this->currentSaveName = this->recordingSession->raw_path().string();
+        this->controlScreen.capture->setRecordingStatus(
+            "SESSION ALLOCATED: " + this->currentSavePath);
         return true;
     }
     catch (const std::exception &error)
