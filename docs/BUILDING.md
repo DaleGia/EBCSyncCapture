@@ -111,6 +111,13 @@ name appears only after every timing segment is closed and the writer has
 flushed and synchronised a complete file. Upstream queue, ring, processing, or
 writer loss instead leaves an explicitly incomplete `.partial` file.
 
+Use `--continuous-hdf5 UNIQUE_OUTPUT.h5` instead when every decoded original
+event must be stored continuously. This mode does not enable detection by
+itself; combine it with `--start-detection` when candidate and trigger-window
+metadata are also required. In that combination, window rows reference the
+already stored source-index ranges and do not duplicate event payloads.
+`--scientific-hdf5` and `--continuous-hdf5` are mutually exclusive.
+
 The live HDF5 path records camera identity and detection configuration at open,
 ordered segment boundaries, candidates, full-sensor unfiltered windows, and a
 sparse paired host-monotonic/system-clock callback receipt approximately every
@@ -129,6 +136,8 @@ For a bounded native-RAW integration run, add
 continuous stream and callbacks are ready, uses the normal atomic observation
 session, and stops and finalizes through the ordinary shutdown path. Existing
 observations are never overwritten.
+It can be combined with `--continuous-hdf5` to obtain simultaneous independent
+native RAW and scientific HDF5 outputs from the same continuous stream.
 
 The IDS udev rule and membership in `ueye-evs-users` are still system-level
 requirements. Review the vendor rule before installing it. A logout/login or

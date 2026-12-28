@@ -48,6 +48,7 @@ public:
              bool startPreview = false, bool startDetection = false,
              const std::optional<std::filesystem::path> &scientificOutput =
                  std::nullopt,
+             bool continuousHdf5 = false,
              const std::optional<std::filesystem::path> &rawRecordingRoot =
                  std::nullopt);
 

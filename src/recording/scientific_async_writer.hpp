@@ -126,6 +126,32 @@ public:
         return try_push(std::move(command));
     }
 
+    // Continuous recordings already contain every source event. Preserve the
+    // detection-window audit row without appending duplicate event payloads or
+    // retaining ring-buffer blocks in the writer queue.
+    bool try_window_metadata(MaterializedTriggerWindow window) {
+        Command command;
+        command.type = CommandType::WindowMetadata;
+        window.slices.clear();
+        command.window = std::move(window);
+        command.bytes = sizeof(Command) +
+                        command.window.candidate_ids.capacity() *
+                            sizeof(std::uint64_t);
+        return try_push(std::move(command));
+    }
+
+    bool try_block(acquisition::EventBlockRef block) {
+        if (!block) {
+            return false;
+        }
+        Command command;
+        command.type = CommandType::ContinuousBlock;
+        command.event_count = block->events().size();
+        command.bytes = block->storage_bytes();
+        command.block = std::move(block);
+        return try_push(std::move(command));
+    }
+
     bool try_end_segment(std::uint64_t segment,
                          std::uint64_t last_source_index_exclusive) {
         Command command;
@@ -211,6 +237,8 @@ private:
         BeginSegment,
         Candidate,
         Window,
+        WindowMetadata,
+        ContinuousBlock,
         EndSegment,
         SystemReceipt,
         Gnss,
@@ -232,6 +260,7 @@ private:
         std::size_t bytes{0};
         std::optional<detection::Candidate> candidate;
         MaterializedTriggerWindow window;
+        acquisition::EventBlockRef block;
     };
 
     static std::unique_ptr<scientific::Writer>
@@ -375,7 +404,17 @@ private:
             break;
         }
         case CommandType::Window:
-            write_window(command.window);
+            write_window(command.window, true);
+            break;
+        case CommandType::WindowMetadata:
+            write_window(command.window, false);
+            break;
+        case CommandType::ContinuousBlock:
+            writer_->append(command.block);
+            {
+                std::lock_guard<std::mutex> guard(mutex_);
+                written_events_ += command.event_count;
+            }
             break;
         case CommandType::EndSegment:
             writer_->end_segment(command.segment, command.last_source);
@@ -402,7 +441,8 @@ private:
         }
     }
 
-    void write_window(const MaterializedTriggerWindow &window) {
+    void write_window(const MaterializedTriggerWindow &window,
+                      bool include_events) {
         if (window.source_range_known &&
             (window.first_source_index >
                  static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
@@ -430,22 +470,27 @@ private:
             integrity_flags, static_cast<std::int64_t>(window.termination),
             static_cast<std::int64_t>(window.candidate_ids.size()));
 
-        for (const auto &slice : window.slices) {
-            const auto coverage_begin = std::max(
-                window.begin_camera_us,
-                slice.block->metadata().software_coverage_begin_us);
-            const auto coverage_end = std::min(
-                window.available_end_camera_us_exclusive - 1,
-                slice.block->metadata().software_coverage_end_us);
-            writer_->append_slice(slice.block, slice.begin_offset, slice.end_offset,
-                                  coverage_begin, coverage_end);
-        }
-        if (window.slices.empty() && window.software_coverage_complete &&
-            window.source_range_known &&
-            window.first_source_index == window.last_source_index_exclusive) {
-            writer_->append_empty_coverage(
-                window.segment, window.first_source_index, window.begin_camera_us,
-                window.available_end_camera_us_exclusive - 1);
+        if (include_events) {
+            for (const auto &slice : window.slices) {
+                const auto coverage_begin = std::max(
+                    window.begin_camera_us,
+                    slice.block->metadata().software_coverage_begin_us);
+                const auto coverage_end = std::min(
+                    window.available_end_camera_us_exclusive - 1,
+                    slice.block->metadata().software_coverage_end_us);
+                writer_->append_slice(slice.block, slice.begin_offset,
+                                      slice.end_offset, coverage_begin,
+                                      coverage_end);
+            }
+            if (window.slices.empty() && window.software_coverage_complete &&
+                window.source_range_known &&
+                window.first_source_index ==
+                    window.last_source_index_exclusive) {
+                writer_->append_empty_coverage(
+                    window.segment, window.first_source_index,
+                    window.begin_camera_us,
+                    window.available_end_camera_us_exclusive - 1);
+            }
         }
         if (window.source_range_known) {
             writer_->add_event_range(
@@ -453,8 +498,10 @@ private:
                 window.available_end_camera_us_exclusive,
                 window.first_source_index, window.last_source_index_exclusive);
         }
-        std::lock_guard<std::mutex> guard(mutex_);
-        written_events_ += window.event_count();
+        if (include_events) {
+            std::lock_guard<std::mutex> guard(mutex_);
+            written_events_ += window.event_count();
+        }
     }
 
     const std::size_t maximum_commands_;

@@ -52,6 +52,7 @@ struct ApplicationOptions {
     bool start_preview{false};
     bool start_detection{false};
     std::optional<std::filesystem::path> scientific_hdf5;
+    bool continuous_hdf5{false};
     std::optional<std::filesystem::path> raw_recording_root;
 };
 
@@ -88,6 +89,21 @@ ApplicationOptions parse_options(int argc, char **argv) {
             options.start_detection = true;
             continue;
         }
+        if (argument == "--continuous-hdf5") {
+            if (options.scientific_hdf5 || index + 1 >= argc) {
+                throw std::invalid_argument(
+                    "--continuous-hdf5 requires one unique output path and "
+                    "cannot be combined with --scientific-hdf5");
+            }
+            const std::filesystem::path path = argv[++index];
+            if (path.empty()) {
+                throw std::invalid_argument(
+                    "--continuous-hdf5 requires a non-empty output path");
+            }
+            options.scientific_hdf5 = path;
+            options.continuous_hdf5 = true;
+            continue;
+        }
         if (argument == "--raw-recording-root") {
             if (options.raw_recording_root || index + 1 >= argc) {
                 throw std::invalid_argument(
@@ -105,6 +121,7 @@ ApplicationOptions parse_options(int argc, char **argv) {
             throw std::invalid_argument(
                 "usage: EBCSyncCapture [--start-preview] [--start-detection] "
                 "[--scientific-hdf5 UNIQUE_OUTPUT.h5] "
+                "[--continuous-hdf5 UNIQUE_OUTPUT.h5] "
                 "[--raw-recording-root EXISTING_DIRECTORY] "
                 "[--auto-exit-ms POSITIVE_INTEGER]");
         }
@@ -134,6 +151,7 @@ public:
                    Metavision::PeriodicFrameGenerationAlgorithm &frame_generator,
                    std::atomic<bool> &preview_enabled, bool detection_enabled,
                    const std::optional<std::filesystem::path> &scientific_output,
+                   bool scientific_continuous,
                    ebc::recording::ScientificWriterInitialMetadata
                        scientific_metadata,
                    std::function<void(std::uint64_t)> timing_segment_sink,
@@ -143,6 +161,7 @@ public:
           preview_queue_(256, preview_queue_bytes),
           science_queue_(4096, science_queue_bytes),
           ring_(required_history_us, ring_bytes),
+          scientific_continuous_(scientific_continuous),
           timing_segment_sink_(std::move(timing_segment_sink)),
           observation_audit_sink_(std::move(observation_audit_sink)),
           scientific_writer_(scientific_output
@@ -151,7 +170,8 @@ public:
                                        writer_queue_bytes, 1,
                                        std::move(scientific_metadata))
                                  : nullptr),
-          science_pipeline_((detection_enabled || scientific_writer_)
+          science_pipeline_((detection_enabled ||
+                             (scientific_writer_ && !scientific_continuous_))
                                 ? make_science_pipeline()
                                 : nullptr),
           source_(width, height, [this](const ebc::acquisition::EventBlockRef &block) {
@@ -360,7 +380,14 @@ private:
                 if (science_pipeline_) {
                     science_pipeline_->consume(block);
                 } else {
+                    update_writer_segment(block);
                     ring_.append(block);
+                }
+                if (scientific_writer_ && scientific_continuous_ &&
+                    !scientific_writer_->try_block(block)) {
+                    throw std::runtime_error(
+                        "scientific writer rejected a continuous event block: " +
+                        scientific_writer_->error());
                 }
                 record_system_receipt(block);
                 monitor_.observe(
@@ -380,6 +407,14 @@ private:
             } catch (const std::exception &error) {
                 record_processing_error(error);
             }
+        } else if (scientific_writer_ && have_direct_writer_segment_) {
+            if (!scientific_writer_->try_end_segment(
+                    direct_writer_segment_, direct_writer_last_source_)) {
+                record_processing_error(std::runtime_error(
+                    "scientific writer rejected a continuous timing-segment end: " +
+                    scientific_writer_->error()));
+            }
+            have_direct_writer_segment_ = false;
         }
     }
 
@@ -399,8 +434,14 @@ private:
                 }
             },
             [this](ebc::recording::MaterializedTriggerWindow &&window) {
-                if (scientific_writer_ &&
-                    !scientific_writer_->try_window(std::move(window))) {
+                if (!scientific_writer_) {
+                    return;
+                }
+                const bool accepted =
+                    scientific_continuous_
+                        ? scientific_writer_->try_window_metadata(std::move(window))
+                        : scientific_writer_->try_window(std::move(window));
+                if (!accepted) {
                     throw std::runtime_error(
                         "scientific writer rejected a trigger window: " +
                         scientific_writer_->error());
@@ -438,6 +479,44 @@ private:
                         scientific_writer_->error());
                 }
             });
+    }
+
+    void update_writer_segment(
+        const ebc::acquisition::EventBlockRef &block) {
+        if (!scientific_writer_) {
+            return;
+        }
+        const auto &metadata = block->metadata();
+        if (!have_direct_writer_segment_ ||
+            direct_writer_segment_ != metadata.segment) {
+            if (have_direct_writer_segment_ &&
+                !scientific_writer_->try_end_segment(
+                    direct_writer_segment_, direct_writer_last_source_)) {
+                throw std::runtime_error(
+                    "scientific writer rejected a continuous timing-segment end: " +
+                    scientific_writer_->error());
+            }
+            const auto receipt = metadata.receipt_monotonic_ns;
+            if (!have_observation_receipt_) {
+                observation_first_receipt_ns_ = receipt;
+                have_observation_receipt_ = true;
+            }
+            if (receipt < observation_first_receipt_ns_) {
+                throw std::runtime_error(
+                    "host monotonic receipt moved backwards at a timing-segment start");
+            }
+            if (!scientific_writer_->try_begin_segment(
+                    metadata.segment, block->first_camera_us(),
+                    (receipt - observation_first_receipt_ns_) / 1'000,
+                    metadata.first_event_index)) {
+                throw std::runtime_error(
+                    "scientific writer rejected a continuous timing-segment start: " +
+                    scientific_writer_->error());
+            }
+            direct_writer_segment_ = metadata.segment;
+            have_direct_writer_segment_ = true;
+        }
+        direct_writer_last_source_ = block->end_event_index();
     }
 
     void record_system_receipt(
@@ -504,6 +583,7 @@ private:
     ebc::acquisition::BoundedEventQueue preview_queue_;
     ebc::acquisition::BoundedEventQueue science_queue_;
     ebc::acquisition::UnfilteredRingBuffer ring_;
+    bool scientific_continuous_{false};
     std::function<void(std::uint64_t)> timing_segment_sink_;
     std::function<void(const ebc::acquisition::EventBlockRef &)>
         observation_audit_sink_;
@@ -524,6 +604,9 @@ private:
     std::uint64_t system_receipt_segment_{0};
     std::int64_t last_system_receipt_ns_{0};
     bool have_system_receipt_{false};
+    std::uint64_t direct_writer_segment_{0};
+    std::uint64_t direct_writer_last_source_{0};
+    bool have_direct_writer_segment_{false};
 };
 
 struct CameraStopGuard {
@@ -559,6 +642,7 @@ EBCSyncCapture::~EBCSyncCapture()
 void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
                          bool startDetection,
                          const std::optional<std::filesystem::path> &scientificOutput,
+                         bool continuousHdf5,
                          const std::optional<std::filesystem::path> &rawRecordingRoot)
 {
     // GPSD updates only the thread-safe model. NanoGUI widgets are refreshed by
@@ -593,6 +677,7 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
         static_cast<std::uint16_t>(camera.geometry().width()),
         static_cast<std::uint16_t>(camera.geometry().height()), frame_gen,
         this->isTransmissionEnabled, startDetection, scientificOutput,
+        continuousHdf5,
         [&] {
             ebc::recording::ScientificWriterInitialMetadata metadata;
             const auto &configuration = camera.get_camera_configuration();
@@ -616,7 +701,9 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
                     {"session_time_basis_uncertainty",
                      "transport latency is uncalibrated"},
                     {"absolute_utc_status",
-                     "unavailable until explicit PPS epoch association; GPSD TPV reports are logged independently"}}
+                     "unavailable until explicit PPS epoch association; GPSD TPV reports are logged independently"},
+                    {"recording_mode", continuousHdf5 ? "continuous_unfiltered"
+                                                       : "triggered_unfiltered"}}
                     .dump();
             return metadata;
         }(),
@@ -1406,6 +1493,7 @@ int main(int argc, char **argv)
         EBCSyncCapture application;
         application.run(options.auto_exit, options.start_preview,
                         options.start_detection, options.scientific_hdf5,
+                        options.continuous_hdf5,
                         options.raw_recording_root);
         return EXIT_SUCCESS;
     }

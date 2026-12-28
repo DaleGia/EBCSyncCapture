@@ -9,6 +9,12 @@ bounded asynchronous adapter in `src/recording/scientific_async_writer.hpp`.
 Short covered-sensor lifecycle runs have been validated; long-duration and
 hardware-triggered event-recovery tests remain outstanding.
 
+The live executable exposes two non-overlapping modes. `--scientific-hdf5`
+stores triggered unfiltered full-sensor windows. `--continuous-hdf5` queues
+every immutable decoded block and stores all original decoded events. Optional
+detection in continuous mode writes candidates and window/source-range audit
+metadata without duplicating the event payload.
+
 ## Publication and integrity
 
 The writer creates `NAME.h5.partial` with root attributes
@@ -176,6 +182,21 @@ present is reported as an incomplete recording.
 - Validate real PPS association and uncertainty with an external time reference.
 
 ## 2026-12-28 covered-sensor live validation
+
+A simultaneous three-second native RAW plus continuous HDF5 run processed
+5,015,447 events in 16,036 decoded blocks. The HDF5 worker wrote all 5,015,447
+events, finalized cleanly, rejected no commands/events, and reached only
+674,864 bytes of queued immutable block storage. Preserve-time RAW replay also
+decoded exactly 5,015,447 events with zero rejection. The Python reader found
+contiguous HDF5 source indices `[0, 5015447)`, the same one-segment endpoint,
+and a `complete=yes` file marker. Synthetic cross-language tests compare every x, y,
+polarity and camera timestamp; the hardware comparison independently confirms
+counts and source bounds from the same live stream.
+
+The native RAW occupied 25,437,500 bytes (about 5.07 bytes/event). Deflate-1
+scientific HDF5 occupied 23,974,044 bytes (4.780 bytes/event) and sustained the
+covered-sensor rate of about 1.67 MEv/s without backlog or loss. This short,
+cache-affected covered-sensor run is not a 10 MEv/s endurance result.
 
 The full application ran `--scientific-hdf5` for five seconds on the connected
 IMX636, serial 4108867923, with no lens and the sensor covered. It accepted and

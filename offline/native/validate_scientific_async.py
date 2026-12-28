@@ -83,6 +83,21 @@ class ScientificAsyncWriterTests(unittest.TestCase):
         with h5py.File(partial) as handle:
             self.assertEqual(handle.attrs["complete"], b"no")
 
+    def test_continuous_block_is_exact(self):
+        subprocess.run([exe, self.path, "--continuous"], check=True)
+        recording = ScientificRecording(self.path)
+        blocks = list(recording.blocks())
+        self.assertEqual(sum(len(item["events"]) for item in blocks), 4)
+        events = np.concatenate([item["events"] for item in blocks])
+        self.assertEqual(events[:, 0].tolist(), [0, 10000, 15000, 30000])
+        self.assertEqual(events[:, 1].tolist(), [1, 914, 914, 3])
+        self.assertEqual(events[:, 2].tolist(), [2, 605, 605, 4])
+        self.assertEqual(events[:, 3].tolist(), [0, 1, 0, 1])
+        np.testing.assert_array_equal(
+            recording.trigger_windows(),
+            [[0, 10000, 20000, 20000, 1, 3, 17, 0, 1]],
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

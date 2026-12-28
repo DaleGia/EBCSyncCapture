@@ -62,10 +62,12 @@ int main(int argc, char **argv) {
     try {
         if (argc < 2 || argc > 3) {
             throw std::runtime_error(
-                "usage: scientific_async_writer_demo OUTPUT [--overload|--abort]");
+                "usage: scientific_async_writer_demo OUTPUT "
+                "[--overload|--abort|--continuous]");
         }
         const std::string mode = argc == 3 ? argv[2] : "";
-        if (!mode.empty() && mode != "--overload" && mode != "--abort") {
+        if (!mode.empty() && mode != "--overload" && mode != "--abort" &&
+            mode != "--continuous") {
             throw std::runtime_error("unknown asynchronous writer demo mode");
         }
         if (mode == "--overload") {
@@ -83,6 +85,24 @@ int main(int argc, char **argv) {
             writer.abort("simulated upstream loss");
             if (writer.close() || writer.error() != "simulated upstream loss") {
                 throw std::runtime_error("aborted writer published output");
+            }
+            return EXIT_SUCCESS;
+        }
+        if (mode == "--continuous") {
+            ScientificAsyncWriter writer(argv[1], 1280, 720, 16, 1 << 20, -1);
+            const auto events = block();
+            if (!writer.try_begin_segment(0, 0, 0, 0) ||
+                !writer.try_block(events) ||
+                !writer.try_window_metadata(event_window(events)) ||
+                !writer.try_end_segment(0, 4) ||
+                !writer.close()) {
+                throw std::runtime_error("continuous writer failed: " +
+                                         writer.error());
+            }
+            const auto metrics = writer.metrics();
+            if (metrics.written_events != 4 || metrics.accepted_events != 4 ||
+                metrics.rejected_events != 0 || !metrics.finalized) {
+                throw std::runtime_error("invalid continuous writer metrics");
             }
             return EXIT_SUCCESS;
         }
