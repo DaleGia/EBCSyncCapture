@@ -70,6 +70,17 @@ for native RAW. The Capture panel retains the latest RAW recording outcome:
 Hover over the status to read the full observation path. A cancelled directory
 picker preserves the previous selection. Status changes occur on the UI thread.
 These states describe RAW; scientific HDF5 reports its integrity separately.
+While recording, the UI checks audit health once per second alongside free
+space. An audit failure requests a RAW stop and retains an incomplete output;
+a failed backend stop remains explicitly marked as possibly still writing.
+Queue allocation failure is reported through the same integrity mechanism.
+The error buffer itself does not allocate memory.
+
+The recording-session regression suite also imposes a 64-byte kernel file-size
+limit in an isolated child after opening a session and starting its audit
+worker. It verifies that a real log-write failure becomes observable before
+close and that close reports failure. This does not simulate an actual full
+filesystem or physical camera disconnection.
 
 Validation on 2026-12-29: the full application compiled, all 19 Release CTest
 tests passed with the staged dependency libraries on `LD_LIBRARY_PATH`, and a

@@ -2,11 +2,13 @@
 #include "recording/session_audit.hpp"
 
 #include <cstdlib>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 #include <signal.h>
 #include <sys/resource.h>
@@ -132,6 +134,38 @@ int main() {
     require(::waitpid(limited_child, &limited_status, 0) == limited_child &&
                 WIFEXITED(limited_status) && WEXITSTATUS(limited_status) == 0,
             "kernel write-limit failure is detected without filling disk");
+
+    // Fail an already-running audit writer, rather than session allocation.
+    // The failure must be observable before close so the UI can stop RAW.
+    const pid_t audit_child = ::fork();
+    require(audit_child >= 0, "fork asynchronous audit write-limit child");
+    if (audit_child == 0) {
+        ::signal(SIGXFSZ, SIG_IGN);
+        try {
+            ObservationSession session(limited_root, start + 1, metadata);
+            ObservationAuditWriter audit(session);
+            const rlimit limit{64, 64};
+            if (::setrlimit(RLIMIT_FSIZE, &limit) != 0) _exit(2);
+            if (!audit.try_gnss({1, std::nullopt, std::nullopt, 0,
+                                std::nullopt, std::nullopt, std::nullopt,
+                                false, false})) _exit(3);
+            const auto deadline = std::chrono::steady_clock::now() +
+                                  std::chrono::seconds(2);
+            while (!audit.metrics().failed &&
+                   std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            const bool visible = audit.metrics().failed && !audit.error().empty();
+            const bool closed = audit.close();
+            _exit(visible && !closed ? 0 : 4);
+        } catch (...) {
+            _exit(5);
+        }
+    }
+    int audit_status = 0;
+    require(::waitpid(audit_child, &audit_status, 0) == audit_child &&
+                WIFEXITED(audit_status) && WEXITSTATUS(audit_status) == 0,
+            "running audit exposes kernel write failure before close");
 
     bool rejected_space = false;
     try {

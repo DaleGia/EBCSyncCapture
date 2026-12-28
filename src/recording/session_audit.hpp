@@ -4,6 +4,8 @@
 #include "recording/session.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cstdio>
 #include <condition_variable>
 #include <cmath>
 #include <cstdlib>
@@ -124,7 +126,7 @@ public:
 
     std::string error() const {
         std::lock_guard<std::mutex> guard(mutex_);
-        return error_;
+        return error_.data();
     }
 
 private:
@@ -159,7 +161,14 @@ private:
             condition_.notify_all();
             return false;
         }
-        queue_.push_back(std::move(command));
+        try {
+            queue_.push_back(std::move(command));
+        } catch (const std::exception &) {
+            ++rejected_commands_;
+            fail_locked("observation audit queue allocation failed");
+            condition_.notify_all();
+            return false;
+        }
         ++accepted_commands_;
         high_water_commands_ = std::max(high_water_commands_, queue_.size());
         condition_.notify_one();
@@ -170,8 +179,10 @@ private:
         rejected_commands_ += queue_.size();
         queue_.clear();
         failed_ = true;
-        if (error_.empty()) {
-            error_ = reason;
+        if (error_[0] == '\0') {
+            // Reporting memory pressure must not itself allocate and terminate
+            // an acquisition callback declared noexcept.
+            std::snprintf(error_.data(), error_.size(), "%s", reason);
         }
     }
 
@@ -292,7 +303,7 @@ private:
     std::uint64_t rejected_commands_{0};
     bool closed_{false};
     bool failed_{false};
-    std::string error_;
+    std::array<char, 512> error_{};
 
     bool have_first_receipt_{false};
     std::int64_t first_receipt_monotonic_ns_{0};

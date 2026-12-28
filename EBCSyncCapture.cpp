@@ -1353,6 +1353,20 @@ void EBCSyncCapture::updateTimingGUI()
         now >= this->nextDiskSpaceCheck)
     {
         this->nextDiskSpaceCheck = now + std::chrono::seconds(1);
+        bool auditFailed = false;
+        {
+            std::lock_guard<std::mutex> guard(this->recordingAuditMutex);
+            auditFailed = this->recordingAudit &&
+                          this->recordingAudit->metrics().failed;
+        }
+        if (auditFailed)
+        {
+            // stopRecording drains/detaches the audit and preserves the
+            // failed observation as partial. Do not wait for operator stop.
+            this->stopRecording("automatic stop after timing audit failure");
+            this->updateGUI();
+            return;
+        }
         try
         {
             this->recordingSession->require_free_space(recordingFreeSpaceReserve);
