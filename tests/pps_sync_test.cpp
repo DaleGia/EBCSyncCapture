@@ -1,7 +1,10 @@
 #include "PPSSync.hpp"
+#include "acquisition/lifecycle.hpp"
 
 #include <cstdlib>
+#include <set>
 #include <stdexcept>
+#include <string>
 
 namespace {
 
@@ -10,6 +13,27 @@ void require(bool condition, const char *message) {
         throw std::runtime_error(message);
     }
 }
+
+struct LifecycleBackend : ebc::acquisition::Backend {
+    int stream_starts{0};
+    int stream_stops{0};
+    std::set<std::string> recordings;
+
+    bool start_stream() override {
+        ++stream_starts;
+        return true;
+    }
+    bool stop_stream() override {
+        ++stream_stops;
+        return true;
+    }
+    bool start_recording(const std::string &path) override {
+        return recordings.insert(path).second;
+    }
+    bool stop_recording(const std::string &path) override {
+        return recordings.erase(path) == 1;
+    }
+};
 
 } // namespace
 
@@ -49,7 +73,24 @@ int main() {
     require(sync.latest().time.quality == ebc::timing::Quality::Locked,
             "latest snapshot refreshed after epoch association");
 
-    const auto duplicate = sync.observeRisingEdge(7'000'004, 12'100'000'000LL);
+    // Preview is only a consumer of the continuous stream. Toggling it must
+    // neither restart acquisition nor create a new PPS timing segment.
+    LifecycleBackend lifecycle_backend;
+    ebc::acquisition::Lifecycle lifecycle(lifecycle_backend, true);
+    require(lifecycle.connect().ok && lifecycle.start_streaming().ok,
+            "continuous stream started for PPS lifecycle integration");
+    require(lifecycle.set_preview(true).ok && lifecycle.set_preview(false).ok &&
+                lifecycle.set_preview(true).ok && lifecycle.set_preview(false).ok,
+            "preview toggles succeed around PPS edges");
+    const auto after_preview = sync.observeRisingEdge(8'000'007, 13'000'000'000LL);
+    require(after_preview.edgeAccepted && after_preview.intervalUs == 1'000'003 &&
+                after_preview.jitterUs == 3 && lifecycle_backend.stream_starts == 1 &&
+                lifecycle_backend.stream_stops == 0,
+            "preview toggles preserve the continuous stream and PPS interval state");
+    require(lifecycle.disconnect().ok && lifecycle_backend.stream_stops == 1,
+            "disconnect stops the stream once after PPS lifecycle test");
+
+    const auto duplicate = sync.observeRisingEdge(8'000'007, 13'100'000'000LL);
     require(!duplicate.edgeAccepted && duplicate.duplicateEdge, "duplicate camera edge rejected");
 
     sync.startSegment(8);
