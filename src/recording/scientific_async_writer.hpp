@@ -44,6 +44,18 @@ struct ScientificWriterInitialMetadata {
     std::string observation_json{"{}"};
 };
 
+struct ScientificGnssSample {
+    std::int64_t receipt_monotonic_ns{0};
+    std::int64_t utc_ns{0};
+    // -1 means GPSD did not provide a defensible time uncertainty.
+    std::int64_t uncertainty_ns{-1};
+    std::int64_t mode{0};
+    // INT64_MIN means that the corresponding position field was unavailable.
+    std::int64_t latitude_nanodeg{std::numeric_limits<std::int64_t>::min()};
+    std::int64_t longitude_nanodeg{std::numeric_limits<std::int64_t>::min()};
+    std::int64_t altitude_mm{std::numeric_limits<std::int64_t>::min()};
+};
+
 // Bounded single-consumer publication queue. The science worker submits
 // metadata and immutable event slices without performing HDF5 calls. Queue
 // rejection and writer failure are explicit integrity failures.
@@ -131,6 +143,14 @@ public:
         return try_push(std::move(command));
     }
 
+    bool try_gnss(ScientificGnssSample sample) {
+        Command command;
+        command.type = CommandType::Gnss;
+        command.gnss = sample;
+        command.bytes = sizeof(Command);
+        return try_push(std::move(command));
+    }
+
     bool close() noexcept {
         {
             std::lock_guard<std::mutex> guard(mutex_);
@@ -176,6 +196,7 @@ private:
         Window,
         EndSegment,
         SystemReceipt,
+        Gnss,
     };
 
     struct Command {
@@ -188,6 +209,7 @@ private:
         std::uint64_t event_count{0};
         std::uint64_t source_count{0};
         std::int64_t receipt_utc_ns{-1};
+        ScientificGnssSample gnss;
         std::size_t bytes{0};
         std::optional<detection::Candidate> candidate;
         MaterializedTriggerWindow window;
@@ -343,6 +365,13 @@ private:
             writer_->add_system_receipt(
                 command.segment, command.first_source, command.source_count,
                 command.first_time, command.second_time, command.receipt_utc_ns);
+            break;
+        case CommandType::Gnss:
+            writer_->add_gnss(
+                command.gnss.receipt_monotonic_ns, command.gnss.utc_ns,
+                command.gnss.uncertainty_ns, command.gnss.mode,
+                command.gnss.latitude_nanodeg, command.gnss.longitude_nanodeg,
+                command.gnss.altitude_mm);
             break;
         }
     }

@@ -69,8 +69,10 @@ boundaries. The source-index bounds are half-open. `/timing/pps` stores only
 explicitly associated PPS rising edges: segment, camera microseconds, UTC
 nanoseconds, uncertainty, measured interval, jitter, and a positive quality
 code. `/timing/system` stores acquisition callback receipt observations, and
-`/timing/gnss` stores GNSS reports separately. A GNSS report is not implicitly
-paired with a PPS edge.
+`/timing/gnss` stores time-valid GPSD TPV reports separately. A GNSS report is
+not implicitly paired with a PPS edge. Unknown GNSS uncertainty is `-1`;
+unavailable latitude, longitude, or altitude fields use signed 64-bit minimum
+as a sentinel rather than a physically misleading zero.
 
 The Python reader linearly interpolates UTC only between two valid PPS anchors
 in the same segment and returns a validity mask and uncertainty array. Host
@@ -85,8 +87,9 @@ host-monotonic receipt delta relative to the first decoded callback. It samples
 `/timing/system` at segment start and approximately every 100 ms thereafter.
 These are sparse transport observations, not timestamps for every callback;
 the USB, buffering, decoding, and scheduling delay is uncalibrated. It stores
-`receipt_utc_ns=-1` and explicit observation metadata declaring absolute UTC
-unavailable until the GNSS/PPS association is integrated.
+`receipt_utc_ns=-1`. Time-valid GPSD reports are queued independently, but the
+observation metadata declares absolute UTC unavailable until an explicit PPS
+epoch source is associated with camera trigger edges.
 
 For streaming acquisition, `begin_segment` records the known origin and first
 source index without inventing a future endpoint. `end_segment` later supplies

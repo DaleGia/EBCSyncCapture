@@ -115,8 +115,9 @@ The live HDF5 path records camera identity and detection configuration at open,
 ordered segment boundaries, candidates, full-sensor unfiltered windows, and a
 sparse host-monotonic callback receipt approximately every 100 ms. These host
 receipts measure callback arrival, include unknown USB/decoder latency, and are
-not UTC. GNSS/PPS association is not yet connected to this path, and the stored
-observation metadata says so explicitly. The shutdown summary reports detection
+not UTC. Time-valid GPSD TPV reports are logged separately and are never
+implicitly treated as PPS epochs. Explicit PPS epoch association is not yet
+connected to this path, and the stored observation metadata says so. The shutdown summary reports detection
 candidates, windows, original events selected, incomplete windows, writer queue
 pressure, finalisation state, and all known software rejection counts.
 The diagnostic limit is one hour. Normal observing runs omit the auto-exit

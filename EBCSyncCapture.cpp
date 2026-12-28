@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <ctime>
 #include <filesystem>
 #include <iostream>
@@ -174,6 +175,37 @@ public:
             callback_failures_.fetch_add(1, std::memory_order_relaxed);
             std::lock_guard<std::mutex> guard(error_mutex_);
             last_error_ = error.what();
+        }
+    }
+
+    void submit_gnss(const GNSSSnapshot &snapshot) noexcept {
+        if (!scientific_writer_ || !snapshot.timeValid) {
+            return;
+        }
+        constexpr auto unavailable = std::numeric_limits<std::int64_t>::min();
+        ebc::recording::ScientificGnssSample sample;
+        sample.receipt_monotonic_ns = snapshot.receiptMonotonicNanoseconds;
+        sample.utc_ns = snapshot.utcNanoseconds;
+        sample.uncertainty_ns =
+            snapshot.timeUncertaintyNanoseconds.value_or(-1);
+        sample.mode = snapshot.mode;
+        sample.latitude_nanodeg =
+            snapshot.positionValid
+                ? static_cast<std::int64_t>(std::llround(snapshot.latitude * 1e9))
+                : unavailable;
+        sample.longitude_nanodeg =
+            snapshot.positionValid
+                ? static_cast<std::int64_t>(std::llround(snapshot.longitude * 1e9))
+                : unavailable;
+        sample.altitude_mm =
+            snapshot.altitudeValid
+                ? static_cast<std::int64_t>(std::llround(snapshot.altitudeMSL * 1e3))
+                : unavailable;
+        if (!scientific_writer_->try_gnss(sample)) {
+            processing_failures_.fetch_add(1, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> guard(error_mutex_);
+            last_error_ = "scientific writer rejected a GNSS report: " +
+                          scientific_writer_->error();
         }
     }
 
@@ -471,6 +503,11 @@ struct CameraStopGuard {
     }
 };
 
+struct GnssStopGuard {
+    GNSS &gnss;
+    ~GnssStopGuard() noexcept { gnss.stop(); }
+};
+
 } // namespace
 
 /*****************************************************************************/
@@ -491,7 +528,6 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
     // GPSD updates only the thread-safe model. NanoGUI widgets are refreshed by
     // EBCControlScreen on the UI thread. A generic GPSD TPV timestamp is not
     // assumed to identify a PPS epoch.
-    this->gnss.start();
     this->ppsSync.startSegment(0);
     this->isTransmissionEnabled.store(startPreview);
     this->controlScreen.setRefreshCallback([this] { this->updateTimingGUI(); });
@@ -544,11 +580,15 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
                     {"session_time_basis_uncertainty",
                      "transport latency is uncalibrated"},
                     {"absolute_utc_status",
-                     "unavailable; GNSS/PPS anchors are not yet connected to this live HDF5 path"}}
+                     "unavailable until explicit PPS epoch association; GPSD TPV reports are logged independently"}}
                     .dump();
             return metadata;
         }());
     CameraStopGuard camera_stop_guard{this->camera};
+    GnssStopGuard gnss_stop_guard{this->gnss};
+    this->gnss.start([&live_processing](const GNSSSnapshot &snapshot) {
+        live_processing.submit_gnss(snapshot);
+    });
 
     camera.cd().add_callback(
     [&live_processing]
@@ -773,8 +813,8 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
     {
         this->camera.stop();
     }
-    live_processing.stop();
     this->gnss.stop();
+    live_processing.stop();
 }
 
 void EBCSyncCapture::stop()

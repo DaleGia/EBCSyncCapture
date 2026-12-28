@@ -42,6 +42,12 @@ class ScientificAsyncWriterTests(unittest.TestCase):
             np.testing.assert_array_equal(
                 handle["timing/system"][:], [[0, 0, 4, 30000, 1000000, -1]]
             )
+            sentinel = np.iinfo(np.int64).min
+            np.testing.assert_array_equal(
+                handle["timing/gnss"][:],
+                [[900000, 1800000000000000000, -1, 1,
+                  sentinel, sentinel, sentinel]],
+            )
             np.testing.assert_array_equal(
                 handle["detections/event_ranges"][:],
                 [[0, 10000, 20000, 1, 3], [0, 20000, 30000, 3, 3]],
