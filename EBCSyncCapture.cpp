@@ -902,10 +902,11 @@ bool EBCSyncCapture::startRecording()
         return false;
     }
     this->isRecordingEnabled.store(true);
+    this->nextDiskSpaceCheck = std::chrono::steady_clock::now();
     return true;
 }
 
-bool EBCSyncCapture::stopRecording()
+bool EBCSyncCapture::stopRecording(const std::string &completionReason)
 {
     bool ret;
     ret = true;
@@ -959,7 +960,7 @@ bool EBCSyncCapture::stopRecording()
                 throw std::logic_error(
                     "RAW writer stopped after the observation was already marked failed");
             }
-            this->recordingSession->finalize(endUtcNs);
+            this->recordingSession->finalize(endUtcNs, completionReason);
             this->recordingSession.reset();
             this->isRecordingEnabled.store(false);
             ret = true;
@@ -1032,6 +1033,32 @@ void EBCSyncCapture::updateGUI()
 
 void EBCSyncCapture::updateTimingGUI()
 {
+    constexpr std::uintmax_t recordingFreeSpaceReserve = 1ULL << 30;
+    const auto now = std::chrono::steady_clock::now();
+    if (this->isRecordingEnabled.load() && this->recordingSession &&
+        now >= this->nextDiskSpaceCheck)
+    {
+        this->nextDiskSpaceCheck = now + std::chrono::seconds(1);
+        try
+        {
+            this->recordingSession->require_free_space(recordingFreeSpaceReserve);
+        }
+        catch (const std::exception &error)
+        {
+            const std::string reason =
+                std::string("automatic stop at recording free-space reserve: ") +
+                error.what();
+            std::cerr << reason << std::endl;
+            if (!this->stopRecording(reason))
+            {
+                std::cerr << "RAW recording could not be cleanly stopped after the "
+                             "disk-space warning"
+                          << std::endl;
+            }
+            this->updateGUI();
+        }
+    }
+
     const auto formatUtc = [](std::int64_t utcNanoseconds) {
         const auto seconds = static_cast<time_t>(utcNanoseconds / 1'000'000'000LL);
         const auto nanoseconds = utcNanoseconds % 1'000'000'000LL;

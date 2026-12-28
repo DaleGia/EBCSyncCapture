@@ -118,15 +118,15 @@ public:
         active_ = false;
     }
 
-    void finalize(std::int64_t end_utc_ns) {
+    void finalize(std::int64_t end_utc_ns, const std::string &reason = {}) {
         if (!active_ || end_utc_ns < start_utc_ns_) {
             throw std::logic_error("invalid observation finalisation");
         }
-        write_status("finalizing", end_utc_ns, {});
+        write_status("finalizing", end_utc_ns, reason);
         // Commit the complete manifest while the directory is still visibly
         // partial. The no-replace rename is then the single publication point,
         // so a final directory can never appear with a finalizing manifest.
-        write_status("complete", end_utc_ns, {});
+        write_status("complete", end_utc_ns, reason);
         atomic_rename_no_replace(partial_path_, final_path_);
         partial_path_ = final_path_;
         sync_directory(root_);

@@ -108,7 +108,8 @@ int main() {
         require(active.find("\"state\": \"active\"") != std::string::npos &&
                     active.find("SERIAL\\\"42") != std::string::npos,
                 "active manifest is validly escaped and explicit");
-        first.finalize(start + 10'000'000'000LL);
+        first.finalize(start + 10'000'000'000LL,
+                       "automatic stop at recording free-space reserve");
     }
     require(std::filesystem::is_directory(first_final) &&
                 !std::filesystem::exists(temporary.path / (first_name + ".partial")),
@@ -116,6 +117,9 @@ int main() {
     const auto complete = read_file(first_final / "observation.json");
     require(complete.find("\"state\": \"complete\"") != std::string::npos,
             "published observation is marked complete");
+    require(complete.find("automatic stop at recording free-space reserve") !=
+                std::string::npos,
+            "clean automatic stop reason is preserved in the complete manifest");
 
     std::filesystem::path failed_path;
     {

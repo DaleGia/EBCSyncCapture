@@ -13,7 +13,10 @@ version and optional observing metadata are stored in the manifest. Strings are
 JSON-escaped.
 
 Before allocation the filesystem is checked for an operator-configured free
-space reserve. Writers can repeat this check during acquisition. Empty/cancelled
+space reserve. While native RAW is active, the UI thread repeats the check at
+most once per second and requests a clean writer stop when the available space
+reaches the 1 GiB reserve. A successful automatic stop remains a complete
+observation and records its reason in the manifest. Empty/cancelled
 paths, non-directories, permission failures and insufficient space fail before
 a camera writer starts.
 

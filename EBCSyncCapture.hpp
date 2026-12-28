@@ -62,6 +62,7 @@ private:
     std::string currentSavePath;
     std::string currentSaveName;
     std::unique_ptr<ebc::recording::ObservationSession> recordingSession;
+    std::chrono::steady_clock::time_point nextDiskSpaceCheck{};
 
 
     GNSS gnss;
@@ -101,7 +102,7 @@ private:
      * @brief
      *
      */
-    bool stopRecording(void);
+    bool stopRecording(const std::string &completionReason = {});
 
     /**
      * @brief Create a New F I T S object
