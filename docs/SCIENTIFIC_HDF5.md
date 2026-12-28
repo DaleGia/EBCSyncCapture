@@ -3,8 +3,9 @@
 `EBC-scientific-1` is the compact, lossless scientific event format under
 development for EBCSyncCapture. It is separate from the earlier
 `EBC-stream-1` experiment. The native writer is currently a production
-candidate: it has cross-language round-trip tests, but is not yet connected to
-the live camera recording worker or validated during a long hardware run.
+candidate in `src/recording/scientific_writer.hpp`: it has cross-language
+round-trip tests, but is not yet connected to the live camera recording worker
+or validated during a long hardware run.
 
 ## Publication and integrity
 
@@ -76,6 +77,14 @@ PPS interval stability alone is not evidence of absolute accuracy; antenna,
 receiver, association, trigger, camera, and optical latency all require physical
 validation. The present computer has no satellite view or physical PPS, so no
 absolute timing accuracy is claimed.
+
+For streaming acquisition, `begin_segment` records the known origin and first
+source index without inventing a future endpoint. `end_segment` later supplies
+the observed exclusive endpoint and rejects any value before an already-written
+event. Segment rows are emitted only during finalisation, which refuses to
+publish while a live segment remains open. Fixed replay/export jobs may still
+declare both bounds with `add_segment`. The round-trip regression exercises
+both lifecycle forms and produces identical reader-visible timing rows.
 
 ## Metadata and diagnostics
 

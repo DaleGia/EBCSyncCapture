@@ -1,4 +1,4 @@
-#include "scientific_writer.hpp"
+#include "recording/scientific_writer.hpp"
 
 #include <cstdlib>
 #include <filesystem>
@@ -24,9 +24,16 @@ EventBlockRef block(std::uint64_t segment, std::uint64_t sequence,
 int main(int argc, char **argv) {
     try {
         if (argc < 2 || argc > 3) {
-            throw std::runtime_error("usage: scientific_writer_demo OUTPUT [--leave-partial]");
+            throw std::runtime_error(
+                "usage: scientific_writer_demo OUTPUT "
+                "[--leave-partial|--leave-open-segment]");
         }
-        scientific::Writer writer(argv[1], 1280, 720, 1, 65'536);
+        const std::string mode = argc == 3 ? argv[2] : "";
+        if (!mode.empty() && mode != "--leave-partial" &&
+            mode != "--leave-open-segment") {
+            throw std::runtime_error("unknown scientific writer demo mode");
+        }
+        ebc::recording::scientific::Writer writer(argv[1], 1280, 720, 1, 65'536);
         writer.set_camera_configuration(
             R"({"serial":"synthetic","bias_codes":{"0":"bias_diff_on"}})");
         writer.set_filter_configuration(R"({"profile":"roundtrip"})");
@@ -57,10 +64,13 @@ int main(int argc, char **argv) {
         writer.append(block(0, 1, 10, 70'000, 70'000,
                             {{70'000, 914, 605, 1}, {70'000, 914, 605, 0}}));
         writer.append_empty_coverage(0, 12, 80'000, 90'000);
-        writer.add_segment(1, 5, 100'000, 12, 14);
+        writer.begin_segment(1, 5, 100'000, 12);
         writer.append(block(1, 0, 12, 5, 10,
                             {{5, 1, 2, 0}, {10, 3, 4, 1}}));
-        if (argc == 3 && std::string(argv[2]) == "--leave-partial") {
+        if (mode != "--leave-open-segment") {
+            writer.end_segment(1, 14);
+        }
+        if (mode == "--leave-partial") {
             return EXIT_SUCCESS;
         }
         writer.finalize();

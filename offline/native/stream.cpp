@@ -1,5 +1,5 @@
 #include "../core.hpp"
-#include "writer.hpp"
+#include "recording/hdf5_stream.hpp"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -8,7 +8,7 @@
 #include <iostream>
 #include <map>
 #include <thread>
-using namespace stream;
+using namespace ebc::recording::hdf5;
 using namespace ebc;
 using namespace std;
 using Clock = chrono::steady_clock;

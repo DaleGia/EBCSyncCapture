@@ -149,6 +149,17 @@ class ScientificWriterTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "incomplete"):
             list(ScientificRecording(self.path).blocks())
 
+    def test_open_live_segment_prevents_publication(self):
+        result = subprocess.run(
+            [exe, self.path, "--leave-open-segment"], capture_output=True
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.path.exists())
+        partial = Path(str(self.path) + ".partial")
+        self.assertTrue(partial.exists())
+        with h5py.File(partial) as handle:
+            self.assertEqual(handle.attrs["complete"], b"no")
+
     def test_reader_rejects_missing_required_dataset(self):
         subprocess.run([exe, self.path], check=True)
         with h5py.File(self.path, "r+") as handle:

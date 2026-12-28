@@ -1,7 +1,7 @@
 #pragma once
 
-#include "../../src/acquisition/event_block.hpp"
-#include "writer.hpp"
+#include "acquisition/event_block.hpp"
+#include "recording/hdf5_stream.hpp"
 
 #include <array>
 #include <algorithm>
@@ -19,13 +19,13 @@
 #include <fcntl.h>
 #include <unistd.h>
 
-namespace scientific {
+namespace ebc::recording::scientific {
 
 using ebc::acquisition::EventBlockRef;
-using stream::File;
-using stream::Group;
-using stream::Table;
-using stream::checked;
+using hdf5::File;
+using hdf5::Group;
+using hdf5::Table;
+using hdf5::checked;
 
 class Writer final {
 public:
@@ -112,16 +112,34 @@ public:
     void add_segment(std::uint64_t segment, std::int64_t origin_camera_us,
                      std::int64_t session_start_us, std::uint64_t first_source_index,
                      std::uint64_t last_source_index_exclusive) {
+        add_segment_state(segment, origin_camera_us, session_start_us,
+                          first_source_index, last_source_index_exclusive, true);
+    }
+
+    // Live writers do not know the final observation-wide source index when a
+    // segment begins. The segment row is published only at finalize, after the
+    // caller closes the segment with its actual exclusive endpoint.
+    void begin_segment(std::uint64_t segment, std::int64_t origin_camera_us,
+                       std::int64_t session_start_us,
+                       std::uint64_t first_source_index) {
+        add_segment_state(segment, origin_camera_us, session_start_us,
+                          first_source_index,
+                          std::numeric_limits<std::uint64_t>::max(), false);
+    }
+
+    void end_segment(std::uint64_t segment,
+                     std::uint64_t last_source_index_exclusive) {
         ensure_open();
-        if (origin_camera_us < 0 || session_start_us < 0 ||
-            last_source_index_exclusive < first_source_index || find_segment(segment)) {
-            throw std::invalid_argument("invalid or duplicate timing segment");
+        auto *state = find_segment(segment);
+        if (!state || state->closed ||
+            last_source_index_exclusive < state->first_source ||
+            last_source_index_exclusive < state->maximum_written_source_exclusive ||
+            last_source_index_exclusive >
+                static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+            throw std::invalid_argument("invalid live timing-segment endpoint");
         }
-        segments_->add({to_i64(segment), origin_camera_us, session_start_us,
-                        to_i64(first_source_index),
-                        to_i64(last_source_index_exclusive)});
-        segment_states_.push_back({segment, origin_camera_us, first_source_index,
-                                   last_source_index_exclusive, -1, -1, -1});
+        state->last_source_exclusive = last_source_index_exclusive;
+        state->closed = true;
     }
 
     void append(const EventBlockRef &block) {
@@ -189,6 +207,9 @@ public:
             begin = end;
         }
         segment->last_camera_us = events[end_offset - 1].camera_us;
+        segment->maximum_written_source_exclusive = std::max(
+            segment->maximum_written_source_exclusive,
+            last_source_index_exclusive);
         last_source_exclusive_ = last_source_index_exclusive;
         have_source_events_ = true;
     }
@@ -321,13 +342,15 @@ public:
         if (coverage_begin_us < 0 || coverage_end_us < coverage_begin_us) {
             throw std::invalid_argument("invalid empty coverage block");
         }
-        const auto *state = find_segment(segment);
+        auto *state = find_segment(segment);
         if (!state || source_index < state->first_source ||
             source_index > state->last_source_exclusive) {
             throw std::invalid_argument("empty coverage is outside its timing segment");
         }
         blocks_->add({to_i64(segment), to_i64(event_offset_), to_i64(source_index), 0,
                       coverage_begin_us, coverage_begin_us, coverage_end_us});
+        state->maximum_written_source_exclusive = std::max(
+            state->maximum_written_source_exclusive, source_index);
     }
 
     void finalize() {
@@ -439,12 +462,36 @@ private:
     struct SegmentState {
         std::uint64_t id;
         std::int64_t origin_camera_us;
+        std::int64_t session_start_us;
         std::uint64_t first_source;
         std::uint64_t last_source_exclusive;
+        std::uint64_t maximum_written_source_exclusive;
         std::int64_t last_camera_us;
         std::int64_t last_pps_camera_us;
         std::int64_t last_pps_utc_ns;
+        bool closed;
     };
+
+    void add_segment_state(std::uint64_t segment, std::int64_t origin_camera_us,
+                           std::int64_t session_start_us,
+                           std::uint64_t first_source_index,
+                           std::uint64_t last_source_index_exclusive,
+                           bool closed) {
+        ensure_open();
+        if (origin_camera_us < 0 || session_start_us < 0 ||
+            last_source_index_exclusive < first_source_index || find_segment(segment) ||
+            segment > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+            first_source_index >
+                static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+            (closed && last_source_index_exclusive >
+                           static_cast<std::uint64_t>(
+                               std::numeric_limits<std::int64_t>::max()))) {
+            throw std::invalid_argument("invalid or duplicate timing segment");
+        }
+        segment_states_.push_back(
+            {segment, origin_camera_us, session_start_us, first_source_index,
+             last_source_index_exclusive, first_source_index, -1, -1, -1, closed});
+    }
 
     SegmentState *find_segment(std::uint64_t id) {
         const auto found = std::find_if(segment_states_.begin(), segment_states_.end(),
@@ -472,6 +519,14 @@ private:
         gnss_->close();
         system_->close();
         pps_->close();
+        for (const auto &segment : segment_states_) {
+            if (!segment.closed) {
+                throw std::logic_error("cannot finalize HDF5 with an open timing segment");
+            }
+            segments_->add({to_i64(segment.id), segment.origin_camera_us,
+                            segment.session_start_us, to_i64(segment.first_source),
+                            to_i64(segment.last_source_exclusive)});
+        }
         segments_->close();
         blocks_->close();
         data_->close();
@@ -505,4 +560,4 @@ private:
     bool finalized_{false};
 };
 
-} // namespace scientific
+} // namespace ebc::recording::scientific

@@ -1,4 +1,4 @@
-#include "scientific_writer.hpp"
+#include "recording/scientific_writer.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -52,7 +52,8 @@ int main(int argc, char **argv) {
         constexpr std::uint64_t events_per_callback = 65'536;
 
         const auto start = std::chrono::steady_clock::now();
-        scientific::Writer writer(argv[1], width, height, compression_level);
+        ebc::recording::scientific::Writer writer(argv[1], width, height,
+                                                   compression_level);
         writer.set_observation_metadata(R"({"purpose":"synthetic-throughput"})");
         writer.add_segment(0, 0, 0, 0, event_count);
         std::uint64_t sequence = 0;

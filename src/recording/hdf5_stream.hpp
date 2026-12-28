@@ -32,7 +32,7 @@ constexpr hid_t H5P_DEFAULT = 0;
 #include <hdf5.h>
 #include <hdf5_hl.h>
 #endif
-namespace stream {
+namespace ebc::recording::hdf5 {
 template <class T> T checked(T n) {
   if (n < 0)
     throw std::runtime_error("HDF5 failure");
@@ -107,4 +107,4 @@ public:
       H5PTclose(id);
   }
 };
-} // namespace stream
+} // namespace ebc::recording::hdf5
