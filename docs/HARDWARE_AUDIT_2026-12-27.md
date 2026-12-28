@@ -36,9 +36,12 @@ camera opened and streamed without elevated privileges.
 
 ### Bias facilities
 
-All six reported biases are modifiable. Values were read only; no bias was
-changed during this audit. Automatic event-rate directions remain unverified
-until a controlled optical sweep is performed.
+All six reported biases are modifiable. They were initially zero. On
+2026-12-28, controlled contrast-bias sweeps changed only one contrast bias at a
+time by +/-10 inside its recommended range while one event stream remained
+active. Every requested value matched immediate hardware readback. Every run
+restored all six original values and verified them as zero; a deliberate SIGINT
+during a modified run also exercised and verified the exception-path restore.
 
 | Bias | Current | Recommended | Allowed | Category |
 |---|---:|---:|---:|---|
@@ -48,6 +51,33 @@ until a controlled optical sweep is performed.
 | `bias_fo` | 0 | -35..55 | -150..200 | Low-pass bandwidth |
 | `bias_hpf` | 0 | 0..120 | 0..255 | High-pass bandwidth |
 | `bias_refr` | 0 | -20..235 | -50..255 | Refractory period |
+
+The one-second bracketed measurements under the available indoor scene found:
+
+| Bias setting | Repeats | Observed total rate (MEv/s) | Dominant response |
+|---|---:|---:|---|
+| `bias_diff_on=-10` | 2 | 2.17, 2.39 | Both polarities increased |
+| bracketed `bias_diff_on=0` | 5 | 0.86--1.49 | Scene-dependent baseline |
+| `bias_diff_on=+10` | 2 | 0.35, 0.73 | Both polarities decreased |
+| `bias_diff_off=-10` | 2 | 9.77, 9.94 | OFF rose to 7.75--8.07 MEv/s |
+| bracketed `bias_diff_off=0` | 5 | 1.41--2.72 | Scene-dependent baseline |
+| `bias_diff_off=+10` | 2 | 0.54, 0.63 | Both polarities decreased |
+
+Thus the experimentally observed local register-to-total-rate slope is
+negative for both contrast offsets on camera serial 4108867923 near the default
+setting. The OFF-specific effect of `bias_diff_off=-10` is particularly clear.
+The ON sweep also changes OFF activity, so these controls must not be modelled
+as independent ideal polarity channels.
+
+Additional 100 ms bins detected rate changes in the first bin after a write,
+which establishes only an upper bound of 100 ms on observable response latency.
+They do not establish the physical register-write latency. Significant scene
+drift and transients remained across bracketed baselines, so a reliable settling
+time, temperature dependence, safe PID gain and hysteresis magnitude are not
+yet established. Keep at least 500 ms of post-write controller inhibition as a
+conservative provisional value. Production automatic writes remain gated until
+the sweep is repeated under stable dark/flat-field illumination and its
+evidence is explicitly supplied to the hardware adapter.
 
 ### Timestamp restart experiment
 
@@ -136,6 +166,9 @@ a kernel PPS source.
 ## Validation performed
 
 - Headless camera capability query completed without bias or trigger writes.
+- Restore-guarded +/-10 sweeps of both contrast biases completed with verified
+  readback, continuous streaming and full restoration; interrupted-run
+  restoration was also physically verified.
 - Ten same-device 500 ms and 100 same-device 100 ms stream start/stop cycles
   completed without an error.
 - Three device close/reopen cycles completed and reproduced timestamp reset.

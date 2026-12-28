@@ -145,6 +145,11 @@ if(EBC_BUILD_CAMERA_TOOLS)
     target_link_libraries(ebc_camera_recording_test PRIVATE Metavision::HAL_discovery)
     target_compile_options(ebc_camera_recording_test PRIVATE -Wall -Wextra -Wpedantic)
 
+    add_executable(ebc_camera_bias_sweep tools/camera_bias_sweep.cpp)
+    target_compile_features(ebc_camera_bias_sweep PRIVATE cxx_std_17)
+    target_link_libraries(ebc_camera_bias_sweep PRIVATE Metavision::HAL_discovery)
+    target_compile_options(ebc_camera_bias_sweep PRIVATE -Wall -Wextra -Wpedantic)
+
     add_executable(ebc_raw_replay tools/raw_replay.cpp)
     target_compile_features(ebc_raw_replay PRIVATE cxx_std_17)
     target_link_libraries(ebc_raw_replay PRIVATE
@@ -184,6 +189,6 @@ if(EBC_BUILD_APP)
     install(TARGETS EBCSyncCapture RUNTIME DESTINATION bin)
 endif()
 if(EBC_BUILD_CAMERA_TOOLS)
-    install(TARGETS ebc_camera_info ebc_camera_recording_test ebc_raw_replay
+    install(TARGETS ebc_camera_info ebc_camera_recording_test ebc_camera_bias_sweep ebc_raw_replay
         RUNTIME DESTINATION bin)
 endif()

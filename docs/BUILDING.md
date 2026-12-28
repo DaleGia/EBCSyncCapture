@@ -59,6 +59,11 @@ cmake --build build/camera -j2
 recording_test_dir=$(mktemp -d)
 ./build/camera/ebc_camera_recording_test "$recording_test_dir" \
   --cycles 10 --record-ms 250 --gap-ms 50
+
+# This command changes camera biases. Read the safety notes below first.
+./build/camera/ebc_camera_bias_sweep --bias bias_diff_on \
+  --offset 10 --settle-ms 500 --settle-bin-ms 100 --measure-ms 1000 \
+  --confirm-writes
 ```
 
 The OpenEB build uses a small compatibility header for GCC 15/Boost 1.90 and
@@ -72,6 +77,18 @@ checks do not pull in GUI/OpenCV runtime dependencies. It is read-only unless
 writes a bias or changes trigger enable state.
 It reports the serial, firmware, encoding, geometry, available bias ranges and
 trigger channels. Cycle output exposes whether decoded camera timestamps reset.
+
+`ebc_camera_bias_sweep` is deliberately write-gated: without
+`--confirm-writes` it prints the original settings and exits without calling a
+setter. It accepts only `bias_diff_on` or `bias_diff_off`, clamps the experiment
+to the camera-reported recommended range, keeps one stream active, verifies
+every write/readback, and restores and verifies every original camera bias.
+SIGINT/SIGTERM and exception exits use a best-effort restoration guard. The
+output includes unfiltered ON/OFF/total rates, active pixels, a 16x9 spatial
+concentration statistic, and short settling bins. Use stable illumination,
+keep the terminal output as calibration evidence, and always confirm the final
+readbacks with `ebc_camera_info`. A rate response is not an optical sensitivity
+calibration.
 
 `ebc_camera_recording_test` is intentionally separate because it writes RAW
 data. It keeps one live stream active while repeatedly starting and stopping

@@ -81,23 +81,30 @@ unreachable; it is never silently reported as convergence.
 
 This is control-software validation, not camera calibration. The connected USB
 device identified during the 2026-12-27 audit is an IDS UE-39B0XCP with an
-IMX636, despite the initial IMX646 description. Camera access and streaming are
-now working for the acquisition user, and the current values plus manufacturer
-recommended/allowed ranges have been read. No controlled bias write has yet
-been made, so live direction, latency, settling, stability and safe tuning gain
-remain unestablished. Automatic writes must remain disabled.
+IMX636, despite the initial IMX646 description. On 2026-12-28,
+`ebc_camera_bias_sweep` physically tested +/-10 offsets around the zero defaults
+for both contrast biases, with bracketed baselines and uninterrupted streaming.
+The observed local register-to-total-rate slope was negative for both. Every
+write matched readback, every normal run restored all six original biases, and
+an interrupted run verified the emergency restoration path. Detailed rates are
+in `HARDWARE_AUDIT_2026-12-27.md`.
+
+This first experiment used an uncontrolled indoor scene. Rate changes were
+visible in the first 100 ms measurement bin, but baseline drift prevented a
+defensible settling-time or PID-gain estimate. The physical sign is recorded as
+preliminary sensor-specific evidence, not installed as a global default:
+`MetavisionHardware` still requires the caller to supply evidence explicitly.
+Production automatic writes must remain disabled until a stable dark/flat-field
+repeat establishes settling, hysteresis, stability and safe gain.
 
 ## Required physical characterization
 
-The capability snapshot from `ebc_camera_info` is recorded in the hardware
-audit. Before characterization, capture a fresh original-bias snapshot and
-install an exception-safe restoration guard. With stable dark/sky illumination,
-vary one contrast bias at a time by small steps strictly inside its recommended
-range, restore after each sweep, and record unfiltered ON/OFF rates, spatial
-distribution, write/readback, response latency, settling time, temperature,
-and inhibition state. Repeat in both directions to expose hysteresis. Only the
-sign and range demonstrated for that physical sensor and configuration may be
-entered as verified capability.
+The capability snapshot and first sweep are recorded in the hardware audit.
+Repeat `ebc_camera_bias_sweep` with stable dark/flat-field illumination and a
+temperature measurement. Extend the hold at each point until rate stability is
+quantified, use multiple small steps in both directions, and retain the output
+as calibration evidence. Only the sign and range demonstrated for that physical
+sensor, serial and configuration may be entered as verified capability.
 
 Do not infer astronomical sensitivity from event-rate regulation. Optical
 injection and field recordings are required to determine detection completeness
