@@ -13,6 +13,7 @@
 /*****************************************************************************/
 #include <iostream>
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include "GNSS.hpp"
@@ -39,7 +40,8 @@ public:
      * @brief
      *
      */
-    void run();
+    void run(std::chrono::milliseconds autoExit = std::chrono::milliseconds{0},
+             bool startPreview = false);
 
 private:
     // Metavision::Camera cam; // create the camera

@@ -9,6 +9,9 @@
 /*INLCUDES                                                                   */
 /*****************************************************************************/
 #include "GUIControl.hpp"
+#include <condition_variable>
+#include <mutex>
+#include <stdexcept>
 #include <thread>
 
 /**************************s***************************************************/
@@ -62,9 +65,48 @@ GUIControl::~GUIControl()
     nanogui::shutdown();
 }
 
-void GUIControl::start()
+void GUIControl::start(std::chrono::milliseconds autoExit)
 {
+    if (autoExit.count() < 0)
+    {
+        throw std::invalid_argument("GUI automatic exit duration cannot be negative");
+    }
+    std::mutex timerMutex;
+    std::condition_variable timerCondition;
+    bool mainloopFinished = false;
+    std::thread timer;
+    if (autoExit.count() > 0)
+    {
+        timer = std::thread([&]
+        {
+            std::unique_lock<std::mutex> guard(timerMutex);
+            while (!mainloopFinished && !nanogui::active())
+            {
+                guard.unlock();
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                guard.lock();
+            }
+            if (mainloopFinished)
+            {
+                return;
+            }
+            if (!timerCondition.wait_for(guard, autoExit,
+                                         [&] { return mainloopFinished; }))
+            {
+                nanogui::leave();
+            }
+        });
+    }
     nanogui::mainloop();
+    {
+        std::lock_guard<std::mutex> guard(timerMutex);
+        mainloopFinished = true;
+    }
+    timerCondition.notify_all();
+    if (timer.joinable())
+    {
+        timer.join();
+    }
 }
 
 void GUIControl::setRefreshCallback(std::function<void()> callback)

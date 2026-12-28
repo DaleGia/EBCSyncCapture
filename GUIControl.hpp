@@ -15,6 +15,7 @@
 #include "GUIGNSSWindow.hpp"
 #include "GUICaptureWindow.hpp"
 
+#include <chrono>
 #include <functional>
 #include <utility>
 
@@ -60,7 +61,7 @@ public:
     GUICaptureWindow *capture;
     GUICameraWindow *cameraWindow;
     GUIGNSSWindow *gnssWindow;
-    void start();
+    void start(std::chrono::milliseconds autoExit = std::chrono::milliseconds{0});
     void setRefreshCallback(std::function<void()> callback);
 
 private:

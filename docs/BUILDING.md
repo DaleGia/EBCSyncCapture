@@ -81,6 +81,12 @@ recovers the exact live CD event count and first/last camera timestamps for
 each recording. Use a temporary directory with adequate free space; a bright
 or moving scene can produce substantially more data than the audit run.
 
+For a bounded live GUI smoke test, `EBCSyncCapture --auto-exit-ms 5000` uses
+NanoGUI's normal leave path after five seconds. Add `--start-preview` to enable
+preview immediately and exercise the preview worker without UI interaction.
+The diagnostic limit is one hour. Normal observing runs omit the auto-exit
+option and continue until the user closes the application.
+
 The IDS udev rule and membership in `ueye-evs-users` are still system-level
 requirements. Review the vendor rule before installing it. A logout/login or
 replug is required after changing group membership. This repository deliberately

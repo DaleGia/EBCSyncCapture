@@ -39,6 +39,42 @@
 
 namespace {
 
+struct ApplicationOptions {
+    std::chrono::milliseconds auto_exit{0};
+    bool start_preview{false};
+};
+
+ApplicationOptions parse_options(int argc, char **argv) {
+    ApplicationOptions options;
+    bool have_auto_exit = false;
+    for (int index = 1; index < argc; ++index) {
+        const std::string argument = argv[index];
+        if (argument == "--start-preview") {
+            if (options.start_preview) {
+                throw std::invalid_argument("--start-preview was specified more than once");
+            }
+            options.start_preview = true;
+            continue;
+        }
+        if (argument != "--auto-exit-ms" || have_auto_exit || index + 1 >= argc) {
+            throw std::invalid_argument(
+                "usage: EBCSyncCapture [--start-preview] "
+                "[--auto-exit-ms POSITIVE_INTEGER]");
+        }
+        const std::string value = argv[++index];
+        std::size_t consumed = 0;
+        const auto milliseconds = std::stoll(value, &consumed);
+        if (consumed != value.size() || milliseconds <= 0 ||
+            milliseconds > 3'600'000) {
+            throw std::invalid_argument(
+                "--auto-exit-ms must be between 1 and 3600000");
+        }
+        options.auto_exit = std::chrono::milliseconds{milliseconds};
+        have_auto_exit = true;
+    }
+    return options;
+}
+
 class LiveProcessing final {
 public:
     LiveProcessing(std::uint16_t width, std::uint16_t height,
@@ -113,6 +149,18 @@ public:
         const auto preview = preview_queue_.metrics();
         const auto science = science_queue_.metrics();
         const auto ring = ring_.metrics();
+        const auto source = source_.snapshot();
+        std::cout << "Live processing summary: received_events=" << source.events
+                  << " blocks=" << source.blocks
+                  << " segments=" << source.segments
+                  << " preview_accepted_events=" << preview.accepted_events
+                  << " preview_rejected_events=" << preview.rejected_events
+                  << " science_accepted_events=" << science.accepted_events
+                  << " science_rejected_events=" << science.rejected_events
+                  << " ring_history_us=" << ring.retained_history_us
+                  << " ring_high_water_bytes=" << ring.high_water_bytes
+                  << " ring_rejected_events=" << ring.rejected_events
+                  << std::endl;
         if (callback_failures_.load() != 0 || preview.rejected_events != 0 ||
             science.rejected_events != 0 || ring.rejected_events != 0 ||
             processing_failures_.load() != 0) {
@@ -216,13 +264,14 @@ EBCSyncCapture::~EBCSyncCapture()
 {
     this->stop();
 };
-void EBCSyncCapture::run()
+void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview)
 {
     // GPSD updates only the thread-safe model. NanoGUI widgets are refreshed by
     // EBCControlScreen on the UI thread. A generic GPSD TPV timestamp is not
     // assumed to identify a PPS epoch.
     this->gnss.start();
     this->ppsSync.startSegment(0);
+    this->isTransmissionEnabled.store(startPreview);
     this->controlScreen.setRefreshCallback([this] { this->updateTimingGUI(); });
 
     /* CONNECT TO CAMERA */
@@ -460,9 +509,10 @@ void EBCSyncCapture::run()
             return true;
         });
 
+    this->updateGUI();
 
     /* Start the GUI*/
-    this->controlScreen.start();
+    this->controlScreen.start(autoExit);
 
     this->exitFlag.store(true);
     this->controlScreen.setRefreshCallback({});
@@ -748,12 +798,13 @@ bool EBCSyncCapture::createRecordingDirectory()
 
 
 
-int main()
+int main(int argc, char **argv)
 {
     try
     {
+        const auto options = parse_options(argc, argv);
         EBCSyncCapture application;
-        application.run();
+        application.run(options.auto_exit, options.start_preview);
         return EXIT_SUCCESS;
     }
     catch (const std::exception &error)

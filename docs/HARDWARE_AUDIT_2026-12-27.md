@@ -90,6 +90,27 @@ scientific replay paths must request timestamp preservation explicitly and
 must retain recording/session anchors; independently shifted RAW files cannot
 be concatenated as though their decoded timestamps shared an epoch.
 
+### Integrated live application smoke tests
+
+The complete NanoGUI application linked and ran against the physical camera on
+Ubuntu 26.04 after completing an isolated local OpenCV runtime dependency
+closure. No system package or service was changed. Two normal auto-exit runs
+exercised camera start, continuous SDK callbacks, worker drain and camera stop:
+
+- Ten seconds with preview disabled received 45,280,425 CD events in 142,920
+  immutable blocks and one timing segment. The science queue and two-second
+  unfiltered ring rejected zero events. Ring high-water storage was 293,926,768
+  bytes and retained history was 2,000,025 microseconds.
+- Five seconds with preview enabled received 9,923,705 CD events in 31,644
+  blocks. Both preview and science queues accepted every event, the ring
+  rejected zero events, and shutdown joined both workers cleanly. Ring
+  high-water storage was 114,908,112 bytes.
+
+These runs demonstrate application-level callback and queue preservation under
+the observed scene rates. They do not establish zero USB/sensor loss because
+the available hardware interface did not expose an independent transport-loss
+counter.
+
 ## GNSS and PPS
 
 - Serial adapter: QinHeng CH340 (`1a86:7523`) at `/dev/ttyUSB0`
@@ -120,6 +141,9 @@ a kernel PPS source.
 - Three device close/reopen cycles completed and reproduced timestamp reset.
 - Ten continuous-stream RAW writer start/stop cycles completed; preserve-time
   replay recovered every event and both timestamp endpoints exactly.
+- Integrated live GUI runs completed with preview both disabled and enabled;
+  55,204,130 total events crossed the new bounded live transport with no
+  software queue or ring rejection.
 - Camera-enabled build: 13/13 automated tests passed.
 - Fresh Release offline build: 17/17 automated tests passed, including native
   pipeline validation and scientific HDF5 round-trip tests.
