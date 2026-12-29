@@ -64,6 +64,7 @@ int main() {
     metadata.target = "Moon";
     metadata.telescope = "Telescope";
     metadata.filter = "IR";
+    metadata.detection_configuration_json = "{\"enabled\":false}";
     metadata.roi_width = 1280;
     metadata.roi_height = 720;
     metadata.initial_biases = {{"bias_diff_off", -3}, {"bias_diff_on", 4}};
@@ -286,6 +287,10 @@ int main() {
                     {{17, 4, 5, 0}})),
                 "sub-interval final block is retained at close");
         require(audit.close(), "audit queue drains without an integrity failure");
+        const auto digest = audit.digest_after_close();
+        require(digest.count == 6 && digest.first_source == 100 &&
+                    digest.first_camera == 50'000 && digest.last_camera == 17,
+                "audit fingerprint covers original sequence and source bounds");
         const auto metrics = audit.metrics();
         require(metrics.accepted_commands == 7 && metrics.rejected_commands == 0 &&
                     metrics.closed && !metrics.failed,
@@ -293,6 +298,10 @@ int main() {
         audited.finalize(start + 1'000);
     }
     const auto segments = read_file(audited_final / "timing_segments.csv");
+    require(read_file(audited_final / "detection_configuration.json") ==
+                "{\"enabled\":false}\n", "complete detection snapshot is retained");
+    require(read_file(audited_final / "diagnostics.csv").find("pending_raw_replay") !=
+                std::string::npos, "diagnostics explicitly await RAW verification");
     require(segments.find("4,50000,0,100,104") != std::string::npos &&
                 segments.find("5,7,200000,104,106") != std::string::npos,
             "timing segments preserve observation-relative time and source bounds");

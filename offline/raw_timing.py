@@ -14,6 +14,8 @@ class RawTimingAudit:
     def __init__(self, directory):
         directory = Path(directory)
         self.manifest = json.loads((directory / "observation.json").read_text())
+        proof = directory / "raw_verification.json"
+        self.raw_verification = json.loads(proof.read_text()) if proof.exists() else None
         if (directory.name.endswith(".partial")
                 or self.manifest.get("schema") != "EBC-observation-session-1"
                 or self.manifest.get("state") != "complete"):
@@ -90,3 +92,22 @@ class RawTimingAudit:
                 result.update(host_utc_ns=left[3] + ((camera_us - left[1]) * du + dc // 2) // dc,
                               timing_quality="HOST_INTERPOLATED")
         return result
+
+    def raw_event_time(self, file_index, camera_us):
+        """Use the replay-verified file-to-acquisition index mapping.
+
+        This certificate describes publication-time verification. Re-run
+        ebc_validate_raw if the RAW file might have changed since publication.
+        """
+        proof = self.raw_verification
+        if (not proof or proof.get("schema") != "EBC-raw-verification-1"
+                or proof.get("verified") is not True
+                or proof.get("timestamp_shift") != "preserve"):
+            raise ValueError("RAW file alignment has not been verified")
+        if type(file_index) is not int or not 0 <= file_index < proof["events"]:
+            raise ValueError("RAW file index out of bounds")
+        source = proof["first_source_index"] + file_index
+        for sid, (_, _, first, end) in self.segments.items():
+            if first <= source < end:
+                return self.event_time(sid, source, camera_us)
+        raise ValueError("RAW file index is not covered by the audit")

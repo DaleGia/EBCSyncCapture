@@ -39,16 +39,19 @@ struct ObservationMetadata {
     std::string target;
     std::string telescope;
     std::string filter;
+    std::string detection_configuration_json;
     std::uint16_t roi_x{0};
     std::uint16_t roi_y{0};
     std::uint16_t roi_width{0};
     std::uint16_t roi_height{0};
+    std::string roi_configuration_json{"{\"status\":\"unavailable\"}"};
     std::map<std::string, int> initial_biases;
     std::map<std::string, bool> trigger_inputs;
     std::string timing_quality{"NO_SIGNAL"};
     std::int64_t timing_uncertainty_ns{-1};
     bool gnss_time_valid{false};
     bool gnss_position_valid{false};
+    bool gnss_altitude_valid{false};
     double latitude_deg{0};
     double longitude_deg{0};
     double altitude_msl_m{0};
@@ -78,6 +81,15 @@ public:
         try {
             create_logs();
             write_initial_bias_history();
+            if (!metadata_.detection_configuration_json.empty()) {
+                const auto config_path = partial_path_ / "detection_configuration.json";
+                std::ofstream config(config_path);
+                config.exceptions(std::ios::failbit | std::ios::badbit);
+                config << metadata_.detection_configuration_json << '\n';
+                config.close();
+                sync_file(config_path);
+                append_log("detection_configuration", "-1,-1,lunar-night-live,1,,detection_configuration.json");
+            }
             write_status("active", -1, {});
         } catch (...) {
             try {
@@ -230,6 +242,38 @@ public:
         }
         write_status("failed", end_utc_ns, reason);
         active_ = false;
+    }
+
+    void append_raw_diagnostics(std::int64_t receipt_ns, std::uint64_t segment,
+                                std::int64_t camera_us, std::optional<double> incoming_rate,
+                                double audit_queue_fill) {
+        if (!active_) throw std::logic_error("inactive diagnostic session");
+        std::ostringstream row;
+        row << receipt_ns << ',' << segment << ',' << camera_us << ',';
+        append_optional(row, incoming_rate);
+        // Processing/written rates and latencies are unavailable at this RAW
+        // audit stage. Empty fields are unknown, not measured zeros.
+        row << ",,,,," << audit_queue_fill << ",0,,0,pending_raw_replay";
+        append_log("diagnostics", row.str());
+    }
+
+    void write_raw_verification(std::uint64_t events, std::uint64_t hash,
+                                std::uint64_t first_source, std::int64_t first_camera,
+                                std::int64_t last_camera, std::uint64_t payload_bytes) {
+        if (!active_) throw std::logic_error("session is inactive");
+        sync_file(raw_path());
+        const auto path = partial_path_ / "raw_verification.json";
+        std::ofstream output(path);
+        output.exceptions(std::ios::failbit | std::ios::badbit);
+        output << "{\"schema\":\"EBC-raw-verification-1\",\"verified\":true,"
+                  "\"timestamp_shift\":\"preserve\",\"events\":" << events
+               << ",\"first_source_index\":" << first_source
+               << ",\"first_camera_us\":" << first_camera
+               << ",\"last_camera_us\":" << last_camera
+               << ",\"payload_bytes\":" << payload_bytes
+               << ",\"tuple_fingerprint_fnv64\":\"" << hash << "\"}\n";
+        output.close();
+        sync_file(path);
     }
 
     void finalize(std::int64_t end_utc_ns, const std::string &reason = {}) {
@@ -411,7 +455,7 @@ private:
         create_log("bias_history",
                    "camera_us,receipt_monotonic_ns,bias_name,requested_value,readback_value,mode,reason");
         create_log("detection_configuration",
-                   "camera_us,receipt_monotonic_ns,profile_name,profile_revision,json_sha256");
+                   "camera_us,receipt_monotonic_ns,profile_name,profile_revision,json_sha256,configuration_file");
         create_log("diagnostics",
                    "receipt_monotonic_ns,segment,latest_camera_us,incoming_ev_s,processed_ev_s,written_ev_s,processing_lag_us,recording_lag_us,queue_fill,software_dropped_events,transport_dropped_events,transport_loss_known,recording_integrity");
     }
@@ -472,7 +516,8 @@ private:
         const auto status = partial_path_ / "observation.json";
         std::ofstream output(temporary, std::ios::out | std::ios::binary | std::ios::trunc);
         output.exceptions(std::ios::failbit | std::ios::badbit);
-        output << "{\n"
+        output << std::setprecision(std::numeric_limits<double>::max_digits10)
+               << "{\n"
                << "  \"schema\": \"EBC-observation-session-1\",\n"
                << "  \"state\": \"" << escape_json(state) << "\",\n"
                << "  \"name\": \"" << escape_json(name_) << "\",\n"
@@ -487,6 +532,7 @@ private:
                << ", \"y\": " << metadata_.roi_y
                << ", \"width\": " << metadata_.roi_width
                << ", \"height\": " << metadata_.roi_height << "},\n"
+               << "  \"roi_configuration\": " << metadata_.roi_configuration_json << ",\n"
                << "  \"software_version\": \"" << escape_json(metadata_.software_version) << "\",\n"
                << "  \"git_commit\": \"" << escape_json(metadata_.git_commit) << "\",\n"
                << "  \"target\": \"" << escape_json(metadata_.target) << "\",\n"
@@ -504,6 +550,8 @@ private:
                << (metadata_.gnss_time_valid ? "true" : "false") << ",\n"
                << "  \"gnss_position_valid\": "
                << (metadata_.gnss_position_valid ? "true" : "false") << ",\n"
+               << "  \"gnss_altitude_valid\": "
+               << (metadata_.gnss_altitude_valid ? "true" : "false") << ",\n"
                << "  \"latitude_deg\": " << metadata_.latitude_deg << ",\n"
                << "  \"longitude_deg\": " << metadata_.longitude_deg << ",\n"
                << "  \"altitude_msl_m\": " << metadata_.altitude_msl_m << ",\n"

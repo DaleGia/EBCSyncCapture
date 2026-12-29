@@ -151,6 +151,10 @@ endif()
 if(EBC_BUILD_CAMERA_TOOLS)
     find_package(MetavisionHAL 4.6.2 EXACT REQUIRED)
 
+    add_executable(ebc_validate_raw tools/validate_raw.cpp)
+    target_link_libraries(ebc_validate_raw PRIVATE ebc_acquisition ebc_json Metavision::HAL_discovery)
+    target_compile_options(ebc_validate_raw PRIVATE -Wall -Wextra -Wpedantic)
+
     add_executable(ebc_camera_info tools/camera_info.cpp)
     target_compile_features(ebc_camera_info PRIVATE cxx_std_17)
     target_link_libraries(ebc_camera_info PRIVATE Metavision::HAL_discovery)
@@ -224,6 +228,6 @@ if(EBC_BUILD_APP)
     install(TARGETS EBCSyncCapture RUNTIME DESTINATION bin)
 endif()
 if(EBC_BUILD_CAMERA_TOOLS)
-    install(TARGETS ebc_camera_info ebc_camera_recording_test ebc_camera_bias_sweep ebc_raw_replay
+    install(TARGETS ebc_camera_info ebc_camera_recording_test ebc_camera_bias_sweep ebc_raw_replay ebc_validate_raw
         RUNTIME DESTINATION bin)
 endif()

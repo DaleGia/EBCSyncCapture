@@ -55,6 +55,18 @@ class RawTimingTests(unittest.TestCase):
         self.write_anchors(self.rows + self.rows.splitlines()[0] + "\n")
         with self.assertRaises(ValueError):
             RawTimingAudit(self.root)
+
+    def test_verified_raw_file_index_mapping(self):
+        with self.assertRaises(ValueError):
+            RawTimingAudit(self.root).raw_event_time(0, 100)
+        (self.root / "raw_verification.json").write_text(json.dumps(dict(
+            schema="EBC-raw-verification-1", verified=True, timestamp_shift="preserve",
+            events=12, first_source_index=1000)))
+        reader = RawTimingAudit(self.root)
+        self.assertEqual(reader.raw_event_time(5, 150)["session_us"], 50)
+        self.assertEqual(reader.raw_event_time(11, 6)["session_us"], 1001)
+        with self.assertRaises(ValueError):
+            reader.raw_event_time(12, 6)
         self.write_anchors(self.rows)
         (self.root / "observation.json").write_text(json.dumps(
             dict(schema="EBC-observation-session-1", state="failed")))

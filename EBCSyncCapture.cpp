@@ -9,10 +9,12 @@
 /*INLCUDES                                                                   */
 /*****************************************************************************/
 #include <metavision/sdk/driver/camera.h>
+#include <metavision/sdk/driver/biases.h>
 #include <metavision/sdk/core/algorithms/periodic_frame_generation_algorithm.h>
 #include <metavision/sdk/ui/utils/mt_window.h>
 #include <metavision/hal/facilities/i_ll_biases.h>
 #include <metavision/hal/facilities/i_trigger_in.h>
+#include <metavision/hal/facilities/i_roi.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -44,8 +46,28 @@
 #include "performance/monitor.hpp"
 #include "processing/live_science.hpp"
 #include "recording/scientific_async_writer.hpp"
+#include "recording/raw_validation.hpp"
 
 namespace {
+
+ebc::detection::Profile live_detection_profile() {
+    ebc::detection::Profile profile;
+    profile.id = "lunar-night-live";
+    profile.revision = 1;
+    return profile;
+}
+
+std::string live_detection_configuration(bool enabled) {
+    const auto p = live_detection_profile();
+    return nlohmann::json{{"enabled", enabled}, {"profile_id", p.id}, {"revision", p.revision},
+        {"support_radius_px", p.support_radius_px}, {"support_lookback_us", p.support_lookback_us},
+        {"minimum_neighbours", p.minimum_neighbours}, {"cluster_radius_px", p.cluster_radius_px},
+        {"minimum_unique_pixels", p.minimum_unique_pixels}, {"minimum_cluster_events", p.minimum_cluster_events},
+        {"bin_us", p.bin_us}, {"bin_origin_us", p.bin_origin_us}, {"polarity", static_cast<int>(p.polarity)},
+        {"maximum_supported_events_per_bin", p.maximum_supported_events_per_bin},
+        {"pre_trigger_us", 100'000}, {"post_trigger_us", 250'000},
+        {"hot_pixel_mask", "empty"}, {"adaptive_threshold", false}}.dump();
+}
 
 struct ApplicationOptions {
     std::chrono::milliseconds auto_exit{0};
@@ -54,6 +76,9 @@ struct ApplicationOptions {
     std::optional<std::filesystem::path> scientific_hdf5;
     bool continuous_hdf5{false};
     std::optional<std::filesystem::path> raw_recording_root;
+    std::uintmax_t raw_reserve_bytes{1ULL << 30};
+    std::chrono::milliseconds raw_cycle{0};
+    ebc::recording::ObservationMetadata observing_metadata;
 };
 
 ApplicationOptions parse_options(int argc, char **argv) {
@@ -61,6 +86,27 @@ ApplicationOptions parse_options(int argc, char **argv) {
     bool have_auto_exit = false;
     for (int index = 1; index < argc; ++index) {
         const std::string argument = argv[index];
+        if (argument == "--target" || argument == "--telescope" || argument == "--filter") {
+            if (index + 1 >= argc) throw std::invalid_argument("missing observing metadata value");
+            const std::string value = argv[++index];
+            if (argument == "--target") options.observing_metadata.target = value;
+            if (argument == "--telescope") options.observing_metadata.telescope = value;
+            if (argument == "--filter") options.observing_metadata.filter = value;
+            continue;
+        }
+        if (argument == "--raw-reserve-bytes" || argument == "--raw-cycle-ms") {
+            if (index + 1 >= argc) throw std::invalid_argument("missing RAW option value");
+            const std::string value = argv[++index];
+            if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos)
+                throw std::invalid_argument("RAW option must be a nonnegative integer");
+            const auto number = std::stoull(value);
+            if (argument == "--raw-reserve-bytes") options.raw_reserve_bytes = number;
+            else {
+                if (number < 100 || number > 60'000) throw std::invalid_argument("RAW cycle must be 100..60000 ms");
+                options.raw_cycle = std::chrono::milliseconds(number);
+            }
+            continue;
+        }
         if (argument == "--start-preview") {
             if (options.start_preview) {
                 throw std::invalid_argument("--start-preview was specified more than once");
@@ -123,6 +169,8 @@ ApplicationOptions parse_options(int argc, char **argv) {
                 "[--scientific-hdf5 UNIQUE_OUTPUT.h5] "
                 "[--continuous-hdf5 UNIQUE_OUTPUT.h5] "
                 "[--raw-recording-root EXISTING_DIRECTORY] "
+                "[--raw-reserve-bytes BYTES] [--raw-cycle-ms INTERVAL] "
+                "[--target NAME] [--telescope NAME] [--filter NAME] "
                 "[--auto-exit-ms POSITIVE_INTEGER]");
         }
         const std::string value = argv[++index];
@@ -136,6 +184,8 @@ ApplicationOptions parse_options(int argc, char **argv) {
         options.auto_exit = std::chrono::milliseconds{milliseconds};
         have_auto_exit = true;
     }
+    if (options.raw_cycle.count() && (!options.raw_recording_root || options.auto_exit.count() == 0))
+        throw std::invalid_argument("RAW cycling requires --raw-recording-root and --auto-exit-ms");
     return options;
 }
 
@@ -420,9 +470,7 @@ private:
 
     std::unique_ptr<ebc::processing::LiveSciencePipeline>
     make_science_pipeline() {
-        ebc::detection::Profile profile;
-        profile.id = "lunar-night-live";
-        profile.revision = 1;
+        auto profile = live_detection_profile();
         return std::make_unique<ebc::processing::LiveSciencePipeline>(
             required_history_us, ring_bytes, std::move(profile), 100'000, 250'000,
             [this](std::uint64_t, const ebc::detection::Candidate &candidate) {
@@ -643,8 +691,14 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
                          bool startDetection,
                          const std::optional<std::filesystem::path> &scientificOutput,
                          bool continuousHdf5,
-                         const std::optional<std::filesystem::path> &rawRecordingRoot)
+                         const std::optional<std::filesystem::path> &rawRecordingRoot,
+                         std::uintmax_t rawReserveBytes, std::chrono::milliseconds rawCycle,
+                         ebc::recording::ObservationMetadata observingMetadata)
 {
+    this->observingMetadata = std::move(observingMetadata);
+    this->detectionConfiguration = live_detection_configuration(startDetection);
+    this->rawReserveBytes = rawReserveBytes;
+    this->rawCycle = rawCycle;
     // GPSD updates only the thread-safe model. NanoGUI widgets are refreshed by
     // EBCControlScreen on the UI thread. A generic GPSD TPV timestamp is not
     // assumed to identify a PPS epoch.
@@ -655,6 +709,10 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
     /* CONNECT TO CAMERA */
     // open the first available camera
     this->camera = Metavision::Camera::from_first_available();
+    this->camera.add_runtime_error_callback([this](const Metavision::CameraException &error) {
+        std::lock_guard<std::mutex> guard(this->cameraFaultMutex);
+        if (this->cameraFault.empty()) this->cameraFault = error.what();
+    });
     auto *biases = this->camera.get_device().get_facility<Metavision::I_LL_Biases>();
     if (biases == nullptr)
     {
@@ -724,6 +782,24 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
     const Metavision::EventCD *end)
     {
         live_processing.submit(begin, end);
+    });
+    // OpenEB calls RAW callbacks after all decoded callbacks for that buffer.
+    // Commit the raw bytes and their decoded audit together at this boundary.
+    camera.raw_data().add_callback([this](const std::uint8_t *data, std::size_t size) {
+        {
+            std::lock_guard<std::mutex> guard(this->recordingAuditMutex);
+            if (this->rawWriter && this->recordingAudit) {
+                if (!this->rawWriter->add_raw_data(data, size) || this->pendingRawOverflow)
+                    this->recordingAudit->try_block(nullptr);
+                else
+                    this->rawPayloadBytes += size;
+                for (const auto &block : this->pendingRawBlocks)
+                    this->recordingAudit->try_block(block);
+            }
+        }
+        this->pendingRawBlocks.clear();
+        this->pendingRawBytes = 0;
+        this->pendingRawOverflow = false;
     });
 
         // to render the frames, we create a window using the Window class of the UI module
@@ -935,6 +1011,7 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
     }
     this->gnss.stop();
     live_processing.stop();
+    this->pollRecordingCompletion(true);
 }
 
 void EBCSyncCapture::stop()
@@ -968,6 +1045,10 @@ bool EBCSyncCapture::stopTransmission()
 
 bool EBCSyncCapture::startRecording()
 {
+    this->pollRecordingCompletion();
+    if (this->recordingCompletion.valid()) return false;
+    if (this->isRecordingEnabled.load() || !this->camera.is_running()) return false;
+    this->recordingFailure.clear();
     if(false == this->createRecordingDirectory())
     {
         std::cerr << "Failed to create recording directory" << std::endl;
@@ -976,9 +1057,22 @@ bool EBCSyncCapture::startRecording()
         return false;
     }
     this->backendFailure.clear();
-    auto pendingAudit =
-        std::make_shared<ebc::recording::ObservationAuditWriter>(
+    std::shared_ptr<ebc::recording::ObservationAuditWriter> pendingAudit;
+    try {
+        pendingAudit = std::make_shared<ebc::recording::ObservationAuditWriter>(
             *this->recordingSession);
+    } catch (const std::exception &error) {
+        const std::string reason = std::string("cannot start RAW audit worker: ") + error.what();
+        try { this->recordingSession->mark_failed(reason); } catch (...) {}
+        this->recordingSession.reset();
+        this->controlScreen.capture->setRecordingStatus("INCOMPLETE: " + reason);
+        std::cerr << reason << '\n';
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> guard(this->recordingAuditMutex);
+        this->recordingAudit = pendingAudit;
+    }
     const auto recordingStarted = this->lifecycle.start_recording(this->currentSaveName);
     if (!recordingStarted.ok)
     {
@@ -990,6 +1084,10 @@ bool EBCSyncCapture::startRecording()
         std::cerr << startFailure << std::endl;
         this->controlScreen.capture->setRecordingStatus(
             "INCOMPLETE: " + this->currentSavePath);
+        {
+            std::lock_guard<std::mutex> guard(this->recordingAuditMutex);
+            this->recordingAudit.reset();
+        }
         pendingAudit->close();
         pendingAudit.reset();
         if (this->recordingSession)
@@ -1005,14 +1103,11 @@ bool EBCSyncCapture::startRecording()
         }
         return false;
     }
-    {
-        std::lock_guard<std::mutex> guard(this->recordingAuditMutex);
-        this->recordingAudit = std::move(pendingAudit);
-    }
     this->isRecordingEnabled.store(true);
     this->controlScreen.capture->setRecordingStatus(
         "RECORDING: " + this->currentSavePath);
     this->nextDiskSpaceCheck = std::chrono::steady_clock::now();
+    this->nextRawCycle = this->nextDiskSpaceCheck + this->rawCycle;
     return true;
 }
 
@@ -1028,6 +1123,7 @@ bool EBCSyncCapture::stopRecording(const std::string &completionReason)
             stopFailure += ": " + this->backendFailure;
         }
         std::cerr << stopFailure << std::endl;
+        this->recordingFailure = stopFailure;
         this->controlScreen.capture->setRecordingStatus(
             "STOP FAILED - WRITER MAY BE ACTIVE: " + this->currentSavePath);
         // The backend may still be writing. Keep the session and its audit
@@ -1077,12 +1173,32 @@ bool EBCSyncCapture::stopRecording(const std::string &completionReason)
             throw std::logic_error(
                 "RAW writer stopped after the observation was already marked failed");
         }
+        {
+            std::lock_guard<std::mutex> guard(this->cameraFaultMutex);
+            if (!this->cameraFault.empty()) this->recordingFailure = this->cameraFault;
+        }
+        if (!this->camera.is_running() && this->recordingFailure.empty())
+            this->recordingFailure = "camera stream ended unexpectedly during recording";
+        if (!this->recordingFailure.empty()) throw std::runtime_error(this->recordingFailure);
         const auto completedPath = this->recordingSession->final_directory().string();
-        this->recordingSession->finalize(endUtcNs, completionReason);
-        this->recordingSession.reset();
+        this->controlScreen.capture->setRecordingStatus("VERIFYING RAW: " + this->currentSavePath);
+        this->recordingCompletion = std::async(std::launch::async,
+            [session = std::move(this->recordingSession), digest = this->recordingDigest,
+             payloadBytes = this->rawPayloadBytes, endUtcNs, completionReason, completedPath]() {
+                try {
+                    ebc::recording::validate_raw(session->raw_path(),
+                                               session->log_path("system_clock"), digest, payloadBytes);
+                    session->write_raw_verification(digest.count, digest.hash, digest.first_source,
+                                                    digest.first_camera, digest.last_camera, payloadBytes);
+                    session->finalize(endUtcNs, completionReason);
+                    return std::make_pair(true, completedPath);
+                } catch (const std::exception &error) {
+                    const std::string message = session->working_directory().string() + ": " + error.what();
+                    try { session->mark_failed(error.what(), endUtcNs); } catch (...) {}
+                    return std::make_pair(false, message);
+                }
+            });
         this->isRecordingEnabled.store(false);
-        this->controlScreen.capture->setRecordingStatus(
-            "COMPLETE: " + completedPath);
         return true;
     }
     catch (const std::exception &error)
@@ -1107,14 +1223,29 @@ bool EBCSyncCapture::stopRecording(const std::string &completionReason)
     }
 }
 
+void EBCSyncCapture::pollRecordingCompletion(bool wait)
+{
+    if (!this->recordingCompletion.valid()) return;
+    if (!wait && this->recordingCompletion.wait_for(std::chrono::seconds(0)) !=
+                     std::future_status::ready) return;
+    const auto result = this->recordingCompletion.get();
+    this->controlScreen.capture->setRecordingStatus(
+        std::string(result.first ? "COMPLETE: " : "INCOMPLETE: ") + result.second);
+    std::cerr << (result.first ? "RAW verified: " : "RAW verification failed: ") << result.second << '\n';
+}
+
 void EBCSyncCapture::auditBlock(
     const ebc::acquisition::EventBlockRef &block) noexcept
 {
-    std::lock_guard<std::mutex> guard(this->recordingAuditMutex);
-    if (this->recordingAudit)
-    {
-        this->recordingAudit->try_block(block);
+    // Only the decoding thread accesses this per-RAW-buffer staging area.
+    if (block->storage_bytes() > 64 * 1024 * 1024 - this->pendingRawBytes) {
+        this->pendingRawOverflow = true;
+        return;
     }
+    try {
+        this->pendingRawBlocks.push_back(block);
+        this->pendingRawBytes += block->storage_bytes();
+    } catch (...) { this->pendingRawOverflow = true; }
 }
 
 void EBCSyncCapture::auditGnss(const GNSSSnapshot &snapshot) noexcept
@@ -1191,6 +1322,7 @@ bool EBCSyncCapture::closeRecordingAudit(std::string &failure) noexcept
         }
         return false;
     }
+    this->recordingDigest = audit->digest_after_close();
     return true;
 }
 
@@ -1235,11 +1367,17 @@ bool EBCSyncCapture::start_recording(const std::string &path)
     this->backendFailure.clear();
     try
     {
-        if (this->camera.start_recording(path))
-        {
-            return true;
+        if (this->camera.get_device().get_facility<Metavision::I_LL_Biases>()) {
+            auto biasPath = std::filesystem::path(path);
+            biasPath.replace_extension(".bias");
+            this->camera.biases().save_to_file(biasPath.string());
         }
-        this->backendFailure = "Metavision RAW writer start returned false";
+        auto writer = std::make_shared<Metavision::RAWEventFileWriter>(path);
+        writer->add_metadata_map_from_camera(this->camera);
+        std::lock_guard<std::mutex> guard(this->recordingAuditMutex);
+        this->rawPayloadBytes = 0;
+        this->rawWriter = std::move(writer);
+        return true;
     }
     catch (const std::exception &error)
     {
@@ -1250,14 +1388,18 @@ bool EBCSyncCapture::start_recording(const std::string &path)
 
 bool EBCSyncCapture::stop_recording(const std::string &path)
 {
+    (void)path;
     this->backendFailure.clear();
     try
     {
-        if (this->camera.stop_recording(path))
+        std::shared_ptr<Metavision::RAWEventFileWriter> writer;
         {
-            return true;
+            std::lock_guard<std::mutex> guard(this->recordingAuditMutex);
+            writer = std::move(this->rawWriter);
         }
-        this->backendFailure = "Metavision RAW writer stop returned false";
+        if (!writer) throw std::runtime_error("RAW writer was not active");
+        writer->close();
+        return true;
     }
     catch (const std::exception &error)
     {
@@ -1334,6 +1476,10 @@ void EBCSyncCapture::updateGUI()
             "Start Recording");
     }
 
+    if (!this->camera.is_running()) {
+        this->controlScreen.capture->connectedCamera->setValue("CAMERA STREAM STOPPED");
+        return;
+    }
     auto *biases = this->camera.get_device().get_facility<Metavision::I_LL_Biases>();
     if (biases != nullptr)
     {
@@ -1347,7 +1493,27 @@ void EBCSyncCapture::updateGUI()
 
 void EBCSyncCapture::updateTimingGUI()
 {
-    constexpr std::uintmax_t recordingFreeSpaceReserve = 1ULL << 30;
+    this->pollRecordingCompletion();
+    if (this->rawCycle.count() && std::chrono::steady_clock::now() >= this->nextRawCycle) {
+        if (this->isRecordingEnabled.load()) this->stopRecording("scheduled validation cycle");
+        else if (!this->recordingCompletion.valid()) this->startRecording();
+        this->nextRawCycle = std::chrono::steady_clock::now() + this->rawCycle;
+        this->updateGUI();
+    }
+    if (this->isRecordingEnabled.load()) {
+        {
+            std::lock_guard<std::mutex> guard(this->cameraFaultMutex);
+            if (!this->cameraFault.empty()) this->recordingFailure = this->cameraFault;
+        }
+        if (!this->camera.is_running() && this->recordingFailure.empty())
+            this->recordingFailure = "camera stream ended unexpectedly during recording";
+        if (!this->recordingFailure.empty()) {
+            this->stopRecording("camera transport/runtime failure");
+            this->updateGUI();
+            return;
+        }
+    }
+    const auto recordingFreeSpaceReserve = this->rawReserveBytes;
     const auto now = std::chrono::steady_clock::now();
     if (this->isRecordingEnabled.load() && this->recordingSession &&
         now >= this->nextDiskSpaceCheck)
@@ -1451,6 +1617,10 @@ bool EBCSyncCapture::createRecordingDirectory()
     {
         const auto &configuration = this->camera.get_camera_configuration();
         ebc::recording::ObservationMetadata metadata;
+        metadata.target = this->observingMetadata.target;
+        metadata.telescope = this->observingMetadata.telescope;
+        metadata.filter = this->observingMetadata.filter;
+        metadata.detection_configuration_json = this->detectionConfiguration;
         metadata.camera_serial = configuration.serial_number;
         metadata.camera_firmware = configuration.firmware_version;
         metadata.event_encoding = configuration.data_encoding_format;
@@ -1464,6 +1634,25 @@ bool EBCSyncCapture::createRecordingDirectory()
         metadata.sensor_height = static_cast<std::uint16_t>(this->camera.geometry().height());
         metadata.roi_width = metadata.sensor_width;
         metadata.roi_height = metadata.sensor_height;
+        if (auto *roi = this->camera.get_device().get_facility<Metavision::I_ROI>()) {
+            nlohmann::json configuration;
+            try {
+                configuration["enabled"] = roi->is_enabled();
+                if (roi->is_enabled()) {
+                    const auto windows = roi->get_windows();
+                    configuration["windows"] = nlohmann::json::array();
+                    for (const auto &window : windows)
+                        configuration["windows"].push_back({{"x", window.x}, {"y", window.y},
+                            {"width", window.width}, {"height", window.height}});
+                    std::vector<bool> columns, rows;
+                    if (roi->get_lines(columns, rows)) {
+                        configuration["columns"] = columns;
+                        configuration["rows"] = rows;
+                    }
+                }
+            } catch (const std::exception &error) { configuration["readback_error"] = error.what(); }
+            metadata.roi_configuration_json = configuration.dump();
+        }
         metadata.software_version = "0.2.0";
 #ifdef EBC_GIT_COMMIT
         metadata.git_commit = EBC_GIT_COMMIT;
@@ -1486,6 +1675,7 @@ bool EBCSyncCapture::createRecordingDirectory()
         const auto gps = this->gnss.snapshot();
         metadata.gnss_time_valid = gps.timeValid;
         metadata.gnss_position_valid = gps.positionValid;
+        metadata.gnss_altitude_valid = gps.altitudeValid;
         if (gps.positionValid)
         {
             metadata.latitude_deg = gps.latitude;
@@ -1499,7 +1689,7 @@ bool EBCSyncCapture::createRecordingDirectory()
                                     std::chrono::system_clock::now().time_since_epoch())
                                     .count();
         this->recordingSession = std::make_unique<ebc::recording::ObservationSession>(
-            this->currentRootSavePath, startUtcNs, std::move(metadata), 1ULL << 30);
+            this->currentRootSavePath, startUtcNs, std::move(metadata), this->rawReserveBytes);
         this->currentSavePath = this->recordingSession->working_directory().string();
         this->currentSaveName = this->recordingSession->raw_path().string();
         this->controlScreen.capture->setRecordingStatus(
@@ -1525,7 +1715,8 @@ int main(int argc, char **argv)
         application.run(options.auto_exit, options.start_preview,
                         options.start_detection, options.scientific_hdf5,
                         options.continuous_hdf5,
-                        options.raw_recording_root);
+                        options.raw_recording_root, options.raw_reserve_bytes, options.raw_cycle,
+                        options.observing_metadata);
         return EXIT_SUCCESS;
     }
     catch (const std::exception &error)

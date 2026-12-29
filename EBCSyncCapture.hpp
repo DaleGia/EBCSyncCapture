@@ -18,6 +18,7 @@
 #include <mutex>
 #include <optional>
 #include <filesystem>
+#include <future>
 #include "GNSS.hpp"
 #include "PPSSync.hpp"
 #include "acquisition/lifecycle.hpp"
@@ -25,6 +26,7 @@
 #include "recording/session_audit.hpp"
 #include "GUIControl.hpp"
 #include <metavision/sdk/driver/camera.h>
+#include <metavision/sdk/driver/raw_event_file_writer.h>
 
 /*****************************************************************************/
 /*MACROS                                                             */
@@ -50,7 +52,9 @@ public:
                  std::nullopt,
              bool continuousHdf5 = false,
              const std::optional<std::filesystem::path> &rawRecordingRoot =
-                 std::nullopt);
+             std::nullopt, std::uintmax_t rawReserveBytes = 1ULL << 30,
+             std::chrono::milliseconds rawCycle = std::chrono::milliseconds{0},
+             ebc::recording::ObservationMetadata observingMetadata = {});
 
 private:
     // Metavision::Camera cam; // create the camera
@@ -68,8 +72,24 @@ private:
     std::string currentSaveName;
     std::unique_ptr<ebc::recording::ObservationSession> recordingSession;
     std::shared_ptr<ebc::recording::ObservationAuditWriter> recordingAudit;
+    std::shared_ptr<Metavision::RAWEventFileWriter> rawWriter;
+    std::uint64_t rawPayloadBytes{0};
+    std::vector<ebc::acquisition::EventBlockRef> pendingRawBlocks;
+    std::size_t pendingRawBytes{0};
+    bool pendingRawOverflow{false};
     mutable std::mutex recordingAuditMutex;
     std::chrono::steady_clock::time_point nextDiskSpaceCheck{};
+    ebc::recording::EventDigest recordingDigest;
+    std::mutex cameraFaultMutex;
+    std::string cameraFault;
+    std::string recordingFailure;
+    std::uintmax_t rawReserveBytes{1ULL << 30};
+    ebc::recording::ObservationMetadata observingMetadata;
+    std::string detectionConfiguration;
+    std::chrono::milliseconds rawCycle{0};
+    std::chrono::steady_clock::time_point nextRawCycle{};
+    std::future<std::pair<bool, std::string>> recordingCompletion;
+    void pollRecordingCompletion(bool wait = false);
 
 
     GNSS gnss;

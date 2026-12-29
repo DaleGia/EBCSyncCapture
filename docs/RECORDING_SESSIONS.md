@@ -21,8 +21,10 @@ attempts to restore the previous hardware value and reports the operation as a
 failure instead of leaving an unlogged configuration change.
 
 Decoded event callbacks, GPSD reports and trigger callbacks feed one bounded
-`ObservationAuditWriter`. Producers copy only scalar records into memory; the
-worker thread performs all CSV writes, flushes and `fsync` calls. Queue
+`ObservationAuditWriter`. Producers submit scalar records and references to
+immutable decoded blocks. The audit queue limits both command count and retained
+event memory (64 MiB). Its worker fingerprints the events and performs CSV
+writes, flushes and `fsync` calls. Queue
 overflow, a producer active after close, or any filesystem error makes the
 audit fail closed and prevents the observation from being published as
 complete.
@@ -106,9 +108,24 @@ tests passed with the staged dependency libraries on `LD_LIBRARY_PATH`, and a
 and zero reported software queue rejections. This is a lifecycle smoke check,
 not a sustained throughput measurement or a hardware-loss measurement.
 
-Detector-configuration and complete diagnostic log-row wiring
-remain in progress. Camera-SDK disk-full and physical disconnect validation
-also remain outstanding.
+Each RAW session saves the active detector configuration and periodic audit
+diagnostics. Unavailable writer and transport counters are left blank. Optional
+observing metadata can be provided with `--target`, `--telescope`, and
+`--filter`. The camera's ROI facility is queried when available.
+
+The OpenEB RAW writer and decoded audit now share a single RAW-buffer boundary
+for starting and stopping. Before publishing a recording, a background worker
+replays it with timestamp shifting disabled. It checks payload length, decoded
+event count, the fingerprint of ordered `(t, x, y, p)` tuples, and timing-anchor
+indices and timestamps. A successful check is logged in `raw_verification.json`.
+The RAW payload is synced before publication. Fingerprints detect accidental
+changes and do not authenticate data. Preview and capture continue during the
+replay check. A new RAW recording can start after verification completes.
+
+Use `ebc_validate_raw OBSERVATION_DIRECTORY` to repeat verification. For a
+bounded test with the camera connected, `bash scripts/test_live_raw_enospc.sh
+/absolute/path/to/EBCSyncCapture` runs the application against a private 4 MiB
+tmpfs. Its zero-byte admission reserve applies only to that test invocation.
 
 ## Reading RAW timing sidecars
 
@@ -119,12 +136,11 @@ obtain the original camera time, observation-relative session time, host UTC
 estimate, and explicit timing quality. Arithmetic remains integer nanoseconds;
 the reader does not round large UTC epochs through floating point.
 
-Use original, unshifted timestamps when decoding RAW. `source_index` is the
-global decoded acquisition index recorded in the sidecar, **not** automatically
-the index within the RAW file. Verify file/audit start-boundary alignment before
-translating replay indices. Counts alone cannot prove that alignment. The reader
-rejects out-of-range indices and disagreements at or between recorded anchors,
-but cannot prove an arbitrary event is the corresponding original event.
+Use original, unshifted timestamps when decoding RAW. New recordings with a
+verification record support `raw_event_time(file_index, camera_us)`, which adds
+the verified first acquisition index to the zero-based replay index. For older
+recordings, use `event_time` with an independently verified acquisition index.
+The reader rejects out-of-range indices and disagreements with clock anchors.
 
 An exact anchor returns `HOST_RECEIPT`. Between anchors in the same segment,
 `HOST_INTERPOLATED` is available only without a flagged host step or a discrepancy
@@ -132,8 +148,20 @@ over 1 ms between the monotonic and UTC deltas. There is no extrapolation.
 USB/decoder/host latency is not calibrated, so host uncertainty remains `None`.
 The reader currently leaves GNSS UTC and GNSS uncertainty `None`; generic GPSD
 reports and unassociated PPS edges must not be promoted to absolute event UTC.
-PPS clock reconstruction and verified SDK replay-boundary alignment remain
-outstanding for the full RAW reconstruction acceptance check.
+Physical PPS association and absolute UTC validation are tracked in issue #4.
+
+Six consecutive RAW observations on the connected IDS IMX636 verified 1,918,297
+events and reproduced the exact stored host receipt times at all 26 anchors.
+The acquisition stream stayed in one segment, and the observation source ranges
+did not overlap. The live 4 MiB tmpfs test retained an incomplete output with no
+verification record after the SDK wrote a truncated file.
+
+To validate physical disconnect, start RAW recording into a disposable directory
+and unplug the camera's USB cable while the Capture panel shows `RECORDING`.
+The panel should report `INCOMPLETE` and the directory should remain `.partial`.
+Quit, reconnect the camera, and verify a new session can record and finalize.
+A host USB reset was attempted on this camera and left the stream running, so
+the cable-interruption check remains pending.
 
 Validation on 2026-12-29: all 21 Release tests passed, including integer reader
 reconstruction, reset segments, duplicate camera timestamps, host-step rejection,

@@ -2,6 +2,7 @@
 
 #include "acquisition/event_block.hpp"
 #include "recording/session.hpp"
+#include "recording/event_digest.hpp"
 
 #include <algorithm>
 #include <array>
@@ -88,6 +89,7 @@ public:
         command.origin_camera_us = block->first_camera_us();
         command.receipt_monotonic_ns = block->metadata().receipt_monotonic_ns;
         command.receipt_utc_ns = block->metadata().receipt_system_utc_ns;
+        command.block = block;
         return try_push(std::move(command));
     }
 
@@ -124,6 +126,11 @@ public:
                 rejected_commands_, closed_, failed_};
     }
 
+    EventDigest digest_after_close() const {
+        if (worker_.joinable()) throw std::logic_error("audit must be joined before reading digest");
+        return digest_;
+    }
+
     std::string error() const {
         std::lock_guard<std::mutex> guard(mutex_);
         return error_.data();
@@ -142,6 +149,7 @@ private:
         std::int64_t receipt_utc_ns{-1};
         AuditGnssSample gnss;
         AuditPpsSample pps;
+        acquisition::EventBlockRef block;
     };
 
     bool reject(const char *reason) noexcept {
@@ -154,7 +162,9 @@ private:
 
     bool try_push(Command command) noexcept {
         std::lock_guard<std::mutex> guard(mutex_);
-        if (closed_ || failed_ || queue_.size() >= maximum_commands_) {
+        const auto bytes = command.block ? command.block->storage_bytes() : 0;
+        if (closed_ || failed_ || queue_.size() >= maximum_commands_ ||
+            bytes > maximum_block_bytes_ - queued_block_bytes_) {
             ++rejected_commands_;
             fail_locked(closed_ ? "observation audit producer remained active after close"
                                 : "observation audit queue capacity exceeded");
@@ -170,6 +180,7 @@ private:
             return false;
         }
         ++accepted_commands_;
+        queued_block_bytes_ += bytes;
         high_water_commands_ = std::max(high_water_commands_, queue_.size());
         condition_.notify_one();
         return true;
@@ -178,6 +189,7 @@ private:
     void fail_locked(const char *reason) noexcept {
         rejected_commands_ += queue_.size();
         queue_.clear();
+        queued_block_bytes_ = 0;
         failed_ = true;
         if (error_[0] == '\0') {
             // Reporting memory pressure must not itself allocate and terminate
@@ -200,6 +212,7 @@ private:
                     }
                     command = std::move(queue_.front());
                     queue_.pop_front();
+                    if (command.block) queued_block_bytes_ -= command.block->storage_bytes();
                 }
                 process(command);
             }
@@ -238,6 +251,11 @@ private:
     }
 
     void process_block(const Command &command) {
+        if (digest_.count == 0) digest_.first_source = command.source_index;
+        if (command.source_index != digest_.first_source + digest_.count)
+            throw std::runtime_error("noncontiguous RAW audit event indices");
+        for (const auto &event : command.block->events())
+            digest_.add(event.camera_us, event.x, event.y, event.polarity);
         if (!have_segment_ || current_segment_ != command.segment) {
             finish_segment();
             have_segment_ = true;
@@ -257,6 +275,7 @@ private:
         }
 
         last_block_ = command;
+        last_block_.block.reset();
 
         const bool anchor_due =
             !have_system_anchor_ ||
@@ -265,6 +284,19 @@ private:
         if (!anchor_due || command.receipt_utc_ns < 0) {
             return;
         }
+        std::optional<double> rate;
+        if (last_diagnostic_receipt_ns_ >= 0 && command.receipt_monotonic_ns > last_diagnostic_receipt_ns_)
+            rate = static_cast<double>(digest_.count - last_diagnostic_count_) * 1e9 /
+                   (command.receipt_monotonic_ns - last_diagnostic_receipt_ns_);
+        double queue_fill;
+        {
+            std::lock_guard<std::mutex> guard(mutex_);
+            queue_fill = static_cast<double>(queued_block_bytes_) / maximum_block_bytes_;
+        }
+        session_.append_raw_diagnostics(command.receipt_monotonic_ns, command.segment,
+                                        command.camera_us, rate, queue_fill);
+        last_diagnostic_receipt_ns_ = command.receipt_monotonic_ns;
+        last_diagnostic_count_ = digest_.count;
         write_system_anchor(command);
     }
 
@@ -309,6 +341,11 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable condition_;
     std::deque<Command> queue_;
+    static constexpr std::size_t maximum_block_bytes_ = 64 * 1024 * 1024;
+    std::size_t queued_block_bytes_{0};
+    EventDigest digest_;
+    std::int64_t last_diagnostic_receipt_ns_{-1};
+    std::uint64_t last_diagnostic_count_{0};
     std::thread worker_;
     std::size_t high_water_commands_{0};
     std::uint64_t accepted_commands_{0};
