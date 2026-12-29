@@ -36,6 +36,8 @@ semantics are documented in
 RAW decoder policy, pacing, callback-boundary comparison and deterministic
 fault injection are documented in
 [the replay and fault guide](docs/REPLAY_AND_FAULTS.md).
+Observation startup, storage sizing, readback and open physical checks are
+covered in [the field validation guide](docs/FIELD_VALIDATION.md).
 
 ## Hardware-independent build
 
