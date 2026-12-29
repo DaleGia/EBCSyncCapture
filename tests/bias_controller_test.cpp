@@ -1,4 +1,4 @@
-#include "bias/controller.hpp"
+#include "bias/diagnostic_log.hpp"
 #include "processing/live_science.hpp"
 
 #include <cmath>
@@ -6,6 +6,7 @@
 #include <map>
 #include <optional>
 #include <stdexcept>
+#include <sstream>
 #include <string>
 
 using ebc::bias::Capability;
@@ -239,6 +240,21 @@ int main() {
     }
 
     {
+        MockHardware hardware(60);
+        Controller controller(hardware, fast_config());
+        controller.set_mode(Mode::AutoTrack);
+        hardware.readback_mismatch_name = "bias_diff_off";
+        std::int64_t time_ns = 1;
+        const auto diagnostic = feed(controller, hardware, time_ns, 3);
+        require(diagnostic.rollback_attempted && !diagnostic.rollback_succeeded &&
+                    controller.mode() == Mode::Manual,
+                "unverified restoration returns the loop to Manual");
+        const auto attempts = hardware.writes;
+        feed(controller, hardware, time_ns, 5);
+        require(hardware.writes == attempts, "failed rollback prevents autonomous retries");
+    }
+
+    {
         MockHardware hardware(50);
         auto config = fast_config();
         config.minimum_robust_samples = 1;
@@ -327,6 +343,44 @@ int main() {
         require(diagnostic.requested_on < diagnostic.before_on &&
                     diagnostic.requested_off > diagnostic.before_off,
                 "independent mode corrects ON and OFF channels in opposite directions");
+    }
+
+    {
+        MockHardware hardware(50, 48, 52);
+        auto config = fast_config();
+        config.minimum_robust_samples = 1;
+        config.allow_overload_target = true;
+        Controller controller(hardware, config);
+        std::stringstream log;
+        log << ebc::bias::log_header(config, hardware, "simulated").dump() << '\n';
+        bool saturated = false, rejected = false, inhibited = false;
+        for (std::uint64_t i = 1; i <= 18; ++i) {
+            if (i == 2) controller.set_mode(Mode::AutoTrack);
+            if (i == 9) controller.set_gains(1.0, 0.1, 0.05);
+            if (i == 16) controller.set_mode(Mode::Locked);
+            if (i == 9) hardware.reject_name = config.off_name;
+            if (i == 15) hardware.reject_name.clear();
+            ebc::bias::Iteration iteration;
+            iteration.requested_mode = controller.mode();
+            iteration.revision = i < 9 ? 0 : 1;
+            iteration.gains = i < 9 ? std::array<double, 3>{config.kp, config.ki, config.kd} :
+                                     std::array<double, 3>{1.0, 0.1, 0.05};
+            iteration.sample = make_sample(static_cast<std::int64_t>(i) * 100'000'000,
+                                           i < 9 ? 8'000'000 : 1.0);
+            iteration.sample.pointing_motion = i == 4;
+            iteration.sample.overload_target_active = i == 5;
+            iteration.sample.overload_total_target_eps = 500'000;
+            iteration.decision = controller.update(iteration.sample);
+            iteration.actual_on = hardware.values.at(config.on_name);
+            iteration.actual_off = hardware.values.at(config.off_name);
+            saturated |= iteration.decision.saturated;
+            rejected |= iteration.decision.rollback_attempted;
+            inhibited |= iteration.decision.inhibition_reason == "scientific_or_pointing_transient";
+            log << ebc::bias::iteration_row(iteration).dump() << '\n';
+        }
+        require(saturated && rejected && inhibited, "diagnostic fixture exercises actual decision outcomes");
+        require(ebc::bias::replay_diagnostics(log) == 18,
+                "all logged iterations replay exactly, including gain revisions and failed writes");
     }
 
     return 0;

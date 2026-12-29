@@ -115,3 +115,80 @@ sensor, serial and configuration may be entered as verified capability.
 Do not infer astronomical sensitivity from event-rate regulation. Optical
 injection and field recordings are required to determine detection completeness
 and photometric effects.
+
+## Live operation
+
+The Bias tab shows the live mode, hardware readback, and pointing inhibit.
+Manual is the normal startup mode. Load a serial-matched calibration with
+`--bias-calibration FILE.json`. After loading, select Auto Tune or Auto Track
+in the Bias tab or use `--bias-mode auto-tune|auto-track`. Auto Tune enters
+Locked after the required number of in-band updates. The calibrated ranges
+are intersected with the camera's recommended limits, and the starting ON
+and OFF values must lie within that intersection. The driver serial, both
+bias directions, range bounds and positive measured settling time are
+required. Calibration input uses schema `EBC-bias-calibration-1`, with
+`serial`, `settling_s`, and `directions` entries for `bias_diff_on` and
+`bias_diff_off`. Each direction has `rate_slope_sign`, `min`, `max`, and
+`evidence`. The optional `controller` object sets event-rate targets,
+gains, deadband, the robust window, update interval, step and integral
+limits, and coupling. `overload_target_eps` explicitly enables the
+adaptive target for Auto Track.
+
+The control worker samples pre-filter CD counts about every 100 ms. It
+uses a stream heartbeat, explicit telescope-motion control, detector
+notifications and a fast rate-burst veto. SDK bias I/O is serialized with
+manual adjustments. Both contrast biases are read back after automatic
+writes. On an unverified rollback, the controller returns to Manual.
+Use Restore original contrast biases to leave automatic mode and restore
+the starting values. Orderly shutdown restores contrast biases after an
+automatic write and verifies readback. A disconnected USB device cannot be
+restored until it is reachable again. The controller path does not write the
+bandwidth, high-pass or refractory settings.
+
+The covered-camera Manual verification compared all six hardware values
+before and after acquisition. The calibrated Auto Track loop, stable-scene
+settling, and live adaptive overload response remain physical acceptance
+items. The simulated nonlinear sensor covers reachable and unreachable
+targets, bursts, zero rate, disconnection, gain changes, rejected writes
+and restoration.
+
+## Diagnostics and deterministic readback
+
+The PID Diagnostics window displays 30-second, five-minute and 30-minute
+histories. The acquisition worker's bounded plot history is independent
+of the complete JSON Lines log. Gains can be changed as one revision from
+that window. Closing or refreshing the window does not control the sampling
+thread.
+
+The application writes a new log in `$XDG_STATE_HOME/EBCSyncCapture`
+or `~/.local/state/EBCSyncCapture`. Use `--pid-log FILE.jsonl` for a
+chosen unique location. RAW and HDF5 observation metadata include the log
+path. Keep the log with the recording when archiving it. The log contains
+the configuration, device capabilities, segment, camera and monotonic
+time, sample interval, configuration revision, complete decision, ordered
+device I/O outcomes and observed readbacks. A restore has its own record.
+`ebc_replay_bias_log FILE.jsonl` feeds the recorded hardware outcomes back
+through the same native controller and checks each decision and applicable
+readback.
+
+In the deterministic test all 18 iterations replayed exactly, including
+a gain revision, saturation, pointing inhibition and failed writes. On the
+covered camera, 29 normal-UI and 24 delayed-UI iterations replayed exactly.
+Median controller cadence was 100.1 and 100.2 ms, respectively. The UI
+with the 200 ms injected delay cycled through all six tabs and showed the
+PID diagnostics on the Bias tab. This measured the separation of control
+and rendering in Manual mode. No live PID gain or optical sensitivity
+was inferred from the camera run.
+
+## Repeat covered-sensor sweep
+
+Two bracketed sweeps used 2-unit offsets, two-second holds in 250 ms
+bins and 1.3-second measurement windows. Both preserved the stream and
+verified restoration of all six original zero biases. ON-sweep baselines
+fell from 233,080 to 18,267 total events/s, so the ON-rate response alone
+cannot give a stable local calibration. On the first OFF −2 step the total
+rate reached 9,991,798 events/s and 99.3% of events were in one 16×9 grid
+cell. The repeat OFF −2 step measured 16,682 events/s. The OFF +2
+steps measured 13,919 and 11,758 events/s. The large spatial concentration,
+baseline drift and poor repeatability leave settling and safe control gains
+unverified. These measurements are specific to the covered setup.

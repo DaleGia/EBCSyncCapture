@@ -4,6 +4,7 @@
 
 #include <metavision/hal/facilities/i_ll_biases.h>
 
+#include <algorithm>
 #include <map>
 #include <optional>
 #include <string>
@@ -18,6 +19,7 @@ public:
     struct VerifiedDirection {
         int rate_slope_sign{0};
         std::string evidence;
+        std::optional<std::pair<int, int>> calibrated_range;
     };
 
     explicit MetavisionHardware(
@@ -31,13 +33,17 @@ public:
             if (!biases_.get_bias_info(name, info)) {
                 return std::nullopt;
             }
-            const auto range = info.get_bias_recommended_range();
+            auto range = info.get_bias_recommended_range();
             const auto direction = verified_directions_.find(name);
             const bool verified =
                 direction != verified_directions_.end() &&
                 !direction->second.evidence.empty() &&
                 (direction->second.rate_slope_sign == -1 ||
                  direction->second.rate_slope_sign == 1);
+            if (verified && direction->second.calibrated_range) {
+                range.first = std::max(range.first, direction->second.calibrated_range->first);
+                range.second = std::min(range.second, direction->second.calibrated_range->second);
+            }
             return Capability{name, range.first, range.second, info.is_modifiable(),
                               verified ? direction->second.rate_slope_sign : 0,
                               verified};

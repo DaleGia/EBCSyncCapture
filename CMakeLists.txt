@@ -26,6 +26,11 @@ target_include_directories(ebc_json INTERFACE
 
 find_package(Threads REQUIRED)
 
+add_executable(ebc_replay_bias_log tools/replay_bias_log.cpp)
+target_link_libraries(ebc_replay_bias_log PRIVATE ebc_acquisition ebc_json Threads::Threads)
+target_compile_options(ebc_replay_bias_log PRIVATE -Wall -Wextra -Wpedantic)
+install(TARGETS ebc_replay_bias_log RUNTIME DESTINATION bin)
+
 if(BUILD_TESTING)
     add_executable(ebc_timing_test tests/timing_test.cpp)
     target_link_libraries(ebc_timing_test PRIVATE ebc_timing)
@@ -68,7 +73,7 @@ if(BUILD_TESTING)
     add_test(NAME deterministic_replay COMMAND ebc_replay_test)
 
     add_executable(ebc_bias_controller_test tests/bias_controller_test.cpp)
-    target_link_libraries(ebc_bias_controller_test PRIVATE ebc_acquisition)
+    target_link_libraries(ebc_bias_controller_test PRIVATE ebc_acquisition ebc_json Threads::Threads)
     target_compile_options(ebc_bias_controller_test PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME automatic_bias_controller COMMAND ebc_bias_controller_test)
 

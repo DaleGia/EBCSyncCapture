@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace ebc::bias {
 
@@ -100,8 +101,8 @@ struct Config {
     double settling_s{0.25};
     double stale_after_s{0.5};
     double rate_floor_eps{1.0};
-    double kp{3.0};
-    double ki{0.25};
+    double kp{1.0};
+    double ki{0.1};
     double kd{0.0};
     double integral_limit{8.0};
     double max_log_error{4.0};
@@ -123,6 +124,13 @@ struct Sample {
     bool pointing_motion{false};
     bool overload_target_active{false};
     double overload_total_target_eps{0.0};
+};
+
+struct Operation {
+    bool write;
+    std::string name;
+    int value;
+    bool success;
 };
 
 struct Diagnostic {
@@ -154,9 +162,19 @@ struct Diagnostic {
     bool write_attempted{false};
     bool write_succeeded{false};
     bool rollback_attempted{false};
+    bool rollback_succeeded{false};
+    double dt_s{0.0};
+    double unclamped_on{0.0};
+    double unclamped_off{0.0};
+    double limited_on{0.0};
+    double limited_off{0.0};
+    double integral_on{0.0};
+    double integral_off{0.0};
     bool saturated{false};
+    bool output_limited{false};
     bool unreachable{false};
     bool within_deadband{false};
+    std::vector<Operation> operations;
 };
 
 class Controller final {
@@ -182,6 +200,16 @@ public:
         }
         mode_ = mode;
         reset_control_state();
+    }
+
+    void set_gains(double kp, double ki, double kd) {
+        if (!(std::isfinite(kp) && std::isfinite(ki) && std::isfinite(kd)) ||
+            kp < 0 || ki < 0 || kd < 0 || kp > 100 || ki > 100 || kd > 100)
+            throw std::invalid_argument("PID gains must be in 0..100");
+        config_.kp = kp;
+        config_.ki = ki;
+        config_.kd = kd;
+        reset_pid_states();
     }
 
     Diagnostic update(const Sample &sample) {
@@ -254,13 +282,15 @@ public:
             return output;
         }
         output.update_due = true;
+        output.operations.reserve(12);
         const double dt = last_update_ns_ == 0
                               ? config_.update_interval_s
                               : static_cast<double>(sample.monotonic_ns - last_update_ns_) / 1e9;
+        output.dt_s = dt;
         last_update_ns_ = sample.monotonic_ns;
 
-        const auto before_on = hardware_.read(config_.on_name);
-        const auto before_off = hardware_.read(config_.off_name);
+        const auto before_on = read_bias(config_.on_name, output);
+        const auto before_off = read_bias(config_.off_name, output);
         if (!before_on || !before_off) {
             inhibit(output, "bias_read_failed");
             return output;
@@ -277,6 +307,10 @@ public:
             output.p_on = output.p_off = terms.p;
             output.i_on = output.i_off = terms.i;
             output.d_on = output.d_off = terms.d;
+            output.unclamped_on = output.unclamped_off = terms.p + terms.i + terms.d;
+            output.limited_on = output.limited_off = terms.output;
+            output.integral_on = output.integral_off = pid_linked_.integral;
+            output.output_limited |= terms.output != output.unclamped_on;
             if (!output.within_deadband) {
                 output.requested_on = requested_value(*before_on, *on_capability_, terms.output,
                                                       output.saturated);
@@ -284,10 +318,13 @@ public:
                                                        output.saturated);
             }
         } else {
-            output.error_on = log_error(output.robust_on_eps, config_.on_target_eps);
-            output.error_off = log_error(output.robust_off_eps, config_.off_target_eps);
-            const bool on_ok = in_deadband(output.robust_on_eps, config_.on_target_eps);
-            const bool off_ok = in_deadband(output.robust_off_eps, config_.off_target_eps);
+            const auto scale = output.effective_total_target_eps / config_.total_target_eps;
+            const auto on_target = config_.on_target_eps * scale;
+            const auto off_target = config_.off_target_eps * scale;
+            output.error_on = log_error(output.robust_on_eps, on_target);
+            output.error_off = log_error(output.robust_off_eps, off_target);
+            const bool on_ok = in_deadband(output.robust_on_eps, on_target);
+            const bool off_ok = in_deadband(output.robust_off_eps, off_target);
             const auto on_terms = calculate(pid_on_, on_ok ? 0.0 : output.error_on, dt);
             const auto off_terms = calculate(pid_off_, off_ok ? 0.0 : output.error_off, dt);
             output.p_on = on_terms.p;
@@ -296,6 +333,14 @@ public:
             output.p_off = off_terms.p;
             output.i_off = off_terms.i;
             output.d_off = off_terms.d;
+            output.unclamped_on = on_terms.p + on_terms.i + on_terms.d;
+            output.unclamped_off = off_terms.p + off_terms.i + off_terms.d;
+            output.limited_on = on_terms.output;
+            output.limited_off = off_terms.output;
+            output.integral_on = pid_on_.integral;
+            output.integral_off = pid_off_.integral;
+            output.output_limited |= on_terms.output != output.unclamped_on ||
+                                off_terms.output != output.unclamped_off;
             output.within_deadband = on_ok && off_ok;
             if (!on_ok) {
                 output.requested_on = requested_value(*before_on, *on_capability_,
@@ -329,20 +374,24 @@ public:
             return output;
         }
         output.write_attempted = true;
-        if (!write_and_verify(config_.on_name, output.requested_on, output.readback_on)) {
+        if (!write_and_verify(config_.on_name, output.requested_on, output.readback_on, output)) {
             output.rollback_attempted = true;
             restore_pair(*before_on, *before_off, output);
-            inhibit(output, "on_bias_write_or_readback_failed_rolled_back");
+            inhibit(output, output.rollback_succeeded ?
+                "on_bias_write_or_readback_failed_rolled_back" : "on_bias_rollback_failed");
             clear_history();
             reset_pid_states();
+            if (!output.rollback_succeeded) mode_ = output.mode = Mode::Manual;
             return output;
         }
-        if (!write_and_verify(config_.off_name, output.requested_off, output.readback_off)) {
+        if (!write_and_verify(config_.off_name, output.requested_off, output.readback_off, output)) {
             output.rollback_attempted = true;
             restore_pair(*before_on, *before_off, output);
-            inhibit(output, "off_bias_write_or_readback_failed_rolled_back");
+            inhibit(output, output.rollback_succeeded ?
+                "off_bias_write_or_readback_failed_rolled_back" : "off_bias_rollback_failed");
             clear_history();
             reset_pid_states();
+            if (!output.rollback_succeeded) mode_ = output.mode = Mode::Manual;
             return output;
         }
         output.write_succeeded = true;
@@ -390,7 +439,10 @@ private:
             config_.deadband_fraction >= 1.0 || config_.robust_window_s <= 0.0 ||
             config_.update_interval_s <= 0.0 || config_.settling_s < 0.0 ||
             config_.stale_after_s <= 0.0 || config_.rate_floor_eps <= 0.0 ||
+            config_.robust_window_s > 1800 || config_.update_interval_s > 1800 ||
+            config_.settling_s > 1800 || config_.stale_after_s > 1800 ||
             config_.kp < 0.0 || config_.ki < 0.0 || config_.kd < 0.0 ||
+            config_.kp > 100 || config_.ki > 100 || config_.kd > 100 ||
             config_.integral_limit < 0.0 || config_.max_log_error <= 0.0 ||
             config_.max_step <= 0 || config_.minimum_robust_samples == 0 ||
             config_.autotune_stable_updates == 0 || config_.unreachable_updates == 0) {
@@ -475,11 +527,23 @@ private:
         return static_cast<int>(bounded);
     }
 
-    bool write_and_verify(const std::string &name, int requested, int &readback) {
-        if (!hardware_.write(name, requested)) {
+    std::optional<int> read_bias(const std::string &name, Diagnostic &output) {
+        const auto value = hardware_.read(name);
+        output.operations.push_back({false, name, value.value_or(0), value.has_value()});
+        return value;
+    }
+
+    bool write_bias(const std::string &name, int value, Diagnostic &output) {
+        const auto success = hardware_.write(name, value);
+        output.operations.push_back({true, name, value, success});
+        return success;
+    }
+
+    bool write_and_verify(const std::string &name, int requested, int &readback, Diagnostic &output) {
+        if (!write_bias(name, requested, output)) {
             return false;
         }
-        const auto value = hardware_.read(name);
+        const auto value = read_bias(name, output);
         if (!value) {
             return false;
         }
@@ -488,10 +552,13 @@ private:
     }
 
     void restore_pair(int on, int off, Diagnostic &output) {
-        (void)hardware_.write(config_.on_name, on);
-        (void)hardware_.write(config_.off_name, off);
-        output.readback_on = hardware_.read(config_.on_name).value_or(output.readback_on);
-        output.readback_off = hardware_.read(config_.off_name).value_or(output.readback_off);
+        (void)write_bias(config_.on_name, on, output);
+        (void)write_bias(config_.off_name, off, output);
+        const auto read_on = read_bias(config_.on_name, output);
+        const auto read_off = read_bias(config_.off_name, output);
+        output.rollback_succeeded = read_on == on && read_off == off;
+        output.readback_on = read_on.value_or(output.readback_on);
+        output.readback_off = read_off.value_or(output.readback_off);
     }
 
     void rollback_integrators() {
