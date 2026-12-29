@@ -67,7 +67,9 @@ int main(int argc, char **argv) {
                 return profiles.apply_at(segment, boundary, source, time, serialized_end,
                     [&](auto revision) { check(writer.try_profile_revision(std::move(revision))); });
             }, initial.kind == ebc::profiles::ObservationKind::Meteor,
-            [&](const auto &track) { check(writer.try_meteor_track(track)); });
+            [&](const auto &track) { check(writer.try_meteor_track(track)); }, {},
+            ebc::profiles::lunar_confirmation(initial),
+            [&](const auto &flash) { check(writer.try_lunar_flash(flash)); });
         ebc::acquisition::DecodedEventSource source(width, height,
             [&](const auto &block) { pipeline.consume(block); });
         cd->add_event_buffer_callback([&](const Metavision::EventCD *first, const Metavision::EventCD *last) {

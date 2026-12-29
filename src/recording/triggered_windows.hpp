@@ -100,11 +100,11 @@ public:
     }
 
     void trigger(std::uint64_t candidate_id, std::uint64_t segment,
-                 std::int64_t camera_us) {
+                 std::int64_t camera_us, std::int64_t sealed_until = 0) {
         if (!candidate_ids_.insert(candidate_id).second) {
             throw std::invalid_argument("duplicate detection candidate id");
         }
-        trigger_range(candidate_id, segment, camera_us, camera_us, false, 0);
+        trigger_range(candidate_id, segment, camera_us, camera_us, false, sealed_until);
     }
 
     // A track uses one stable contributor ID. The sealed prefix is already
@@ -142,7 +142,11 @@ private:
         } else {
             pending.begin_us = trigger_begin - available_pre;
         }
-        if (track && sealed_until > pending.begin_us) {
+        // Sequential seeds with one active bin specification have ordered
+        // starts. A later seed can still overlap the last completed window
+        // through pre-trigger history. Preserve the union without rewriting
+        // source indices already emitted by the coordinator.
+        if (sealed_until > pending.begin_us) {
             pending.begin_us = sealed_until;
             pending.prehistory_truncated = false;
         }

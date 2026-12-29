@@ -187,5 +187,18 @@ int main() {
                 gapped.metrics().input_gaps == 1,
             "input discontinuity cannot yield a confirmed flash");
 
+    // Under a confirmation-only memory limit, the held seed still gets an
+    // explicit truncated outcome. The caller's original ring is independent.
+    auto tight_cfg = config(false);
+    tight_cfg.maximum_history_events = 8;
+    std::vector<LunarFlash> tight_results;
+    LunarFlashConfirmer tight(tight_cfg, [&](const auto &result) { tight_results.push_back(result); });
+    tight.consume(block(0, 0, 0, 0, 1'999, rise()));
+    require(tight.seed(seed()).has_value(), "budget fixture seeds before pressure");
+    tight.consume(block(0, 1, 8, 2'000, 5'999, tail()));
+    require(tight.metrics().history_budget_evictions == 3 &&
+                tight_results.size() == 1 && tight_results[0].coverage_truncated &&
+                !tight_results[0].confirmed, "confirmation memory pressure has an explicit coverage result");
+
     return EXIT_SUCCESS;
 }

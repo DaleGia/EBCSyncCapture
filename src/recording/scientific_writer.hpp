@@ -2,6 +2,7 @@
 #include "recording/profile_revision.hpp"
 #include "performance/overload.hpp"
 #include "detection/meteor_tracker.hpp"
+#include "detection/lunar_flash.hpp"
 
 #include "acquisition/event_block.hpp"
 #include "recording/hdf5_stream.hpp"
@@ -164,6 +165,18 @@ public:
             "segment begin_camera_us end_camera_us_exclusive first_source end_source_exclusive bins");
         file_->attr("/performance", "overload_change_columns",
             "segment camera_us source_index receipt_monotonic_ns policy action cause");
+        lunar_flashes_ = std::make_unique<Table<std::int64_t, 16>>(
+            *file_, "detections/lunar_flashes", H5T_NATIVE_LLONG, 256);
+        lunar_fits_ = std::make_unique<Table<double, 3>>(
+            *file_, "detections/lunar_fits", H5T_NATIVE_DOUBLE, 256);
+        lunar_trials_ = std::make_unique<Table<std::int64_t, 3>>(
+            *file_, "detections/lunar_trials", H5T_NATIVE_LLONG, 256);
+        file_->attr("/detections", "lunar_flash_columns",
+            "seed_id segment trigger_us trigger_available_us confirmation_us confirmation_available_us "
+            "onset_us last_camera_us first_source on_events off_events unique_pixels unique_on_pixels "
+            "selected_window_us profile_revision flags");
+        file_->attr("/detections", "lunar_fit_columns", "centroid_x centroid_y score");
+        file_->attr("/detections", "lunar_trial_columns", "seed_id window_us on_events");
         meteor_tracks_ = std::make_unique<Table<std::int64_t, 8>>(
             *file_, "detections/meteor_tracks", H5T_NATIVE_LLONG, 256);
         meteor_fits_ = std::make_unique<Table<double, 7>>(
@@ -406,6 +419,30 @@ public:
         ensure_open();
         require_write_space(56);
         overload_changes_->add(change);
+    }
+
+    void add_lunar_flash(const detection::LunarFlash &flash) {
+        ensure_open();
+        if (!find_segment(flash.segment) || flash.id == 0 || flash.initial_trigger_us < 0 ||
+            flash.trigger_available_us < flash.initial_trigger_us ||
+            flash.confirmation_us < flash.initial_trigger_us ||
+            flash.confirmation_available_us < flash.confirmation_us ||
+            flash.integration_window_us <= 0 || flash.onset_us < 0 ||
+            flash.trial_windows_us.size() != flash.on_counts_by_window.size() ||
+            !std::isfinite(flash.centroid_x) || !std::isfinite(flash.centroid_y) ||
+            !std::isfinite(flash.score))
+            throw std::invalid_argument("invalid lunar flash audit");
+        require_write_space(152 + flash.trial_windows_us.size() * 24);
+        const auto flags = (flash.confirmed ? 1 : 0) | (flash.coverage_truncated ? 2 : 0);
+        lunar_flashes_->add({to_i64(flash.id), to_i64(flash.segment), flash.initial_trigger_us,
+            flash.trigger_available_us, flash.confirmation_us, flash.confirmation_available_us,
+            flash.onset_us, flash.last_us, to_i64(flash.first_source_index), to_i64(flash.on_events),
+            to_i64(flash.off_events), to_i64(flash.unique_pixels), to_i64(flash.unique_on_pixels),
+            flash.integration_window_us, to_i64(flash.profile_revision), flags});
+        lunar_fits_->add({flash.centroid_x, flash.centroid_y, flash.score});
+        for (std::size_t i = 0; i < flash.trial_windows_us.size(); ++i)
+            lunar_trials_->add({to_i64(flash.id), flash.trial_windows_us[i],
+                                to_i64(flash.on_counts_by_window[i])});
     }
 
     void add_meteor_track(const detection::MeteorTrack &track) {
@@ -704,6 +741,9 @@ private:
     void close_tables() {
         external_triggers_->close();
         meteor_fits_->close();
+        lunar_flashes_->close();
+        lunar_fits_->close();
+        lunar_trials_->close();
         detection_gaps_->close();
         overload_changes_->close();
         meteor_tracks_->close();
@@ -754,6 +794,9 @@ private:
     std::unique_ptr<Table<std::int64_t, 8>> candidates_;
     std::unique_ptr<Table<std::int64_t, 6>> detection_gaps_;
     std::unique_ptr<Table<std::int64_t, 7>> overload_changes_;
+    std::unique_ptr<Table<std::int64_t, 16>> lunar_flashes_;
+    std::unique_ptr<Table<double, 3>> lunar_fits_;
+    std::unique_ptr<Table<std::int64_t, 3>> lunar_trials_;
     std::unique_ptr<Table<std::int64_t, 8>> meteor_tracks_;
     std::unique_ptr<Table<double, 7>> meteor_fits_;
     std::unique_ptr<Table<std::int64_t, 5>> ranges_;

@@ -676,6 +676,12 @@ public:
                   << " continuous_fallback=" << fallback_active_.load()
                   << " detection_candidates="
                   << (science_pipeline_ ? science_pipeline_->candidate_count() : 0)
+                  << " lunar_confirmed=" << (science_pipeline_ ? science_pipeline_->lunar_confirmed() : 0)
+                  << " lunar_truncated=" << (science_pipeline_ ? science_pipeline_->lunar_truncated() : 0)
+                  << " lunar_history_budget_evictions="
+                  << (science_pipeline_ ? science_pipeline_->lunar_history_budget_evictions() : 0)
+                  << " lunar_pending_budget_rejections="
+                  << (science_pipeline_ ? science_pipeline_->lunar_pending_budget_rejections() : 0)
                   << " triggered_windows="
                   << (science_pipeline_ ? science_pipeline_->completed_window_count() : 0)
                   << " triggered_events="
@@ -1095,6 +1101,9 @@ private:
                           << " skipped_bins=" << gap.bins << '\n';
                 if (has_scientific_writer() && !scientific_writer_->try_detection_gap(gap))
                     throw std::runtime_error("scientific writer rejected a detection coverage gap");
+            }, ebc::profiles::lunar_confirmation(profile), [this](const auto &flash) {
+                if (has_scientific_writer() && !scientific_writer_->try_lunar_flash(flash))
+                    throw std::runtime_error("scientific writer rejected lunar confirmation");
             });
     }
 

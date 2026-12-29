@@ -88,12 +88,16 @@ int main() {
     require(candidates.size() == 1 && candidates[0].first == 1 &&
                 candidates[0].second.supported_events == 2,
             "live detector emits one auditable candidate");
+    require(windows.empty(), "a callback ending at the final timestamp leaves the bin open");
+    const Event boundary_duplicate{299, 5, 1, 0};
+    pipeline.consume(block(0, 1, original.size(), 299, 300,
+                           {boundary_duplicate, {300, 7, 7, 0}}));
     require(windows.size() == 1 && windows[0].software_coverage_complete &&
                 windows[0].begin_camera_us == 0 &&
                 windows[0].end_camera_us_exclusive == 300,
             "candidate completes an exact three-bin recording window");
     const auto recovered = flatten(windows[0]);
-    require(recovered.size() == original.size(),
+    require(recovered.size() == original.size() + 1,
             "triggered output contains every original full-sensor event");
     for (std::size_t index = 0; index < original.size(); ++index) {
         const auto &[source, event] = recovered[index];
@@ -102,7 +106,11 @@ int main() {
                     event.polarity == original[index].polarity,
                 "triggered output preserves order, indices, timestamps and multiplicity");
     }
-    require(pipeline.completed_event_count() == original.size() &&
+    const auto &[boundary_source, boundary_event] = recovered.back();
+    require(boundary_source == original.size() && boundary_event.camera_us == 299 &&
+                boundary_event.x == boundary_duplicate.x,
+            "the final bin retains an equal-timestamp event delivered by a later callback");
+    require(pipeline.completed_event_count() == original.size() + 1 &&
                 pipeline.incomplete_window_count() == 0,
             "live pipeline reports complete recovered events");
 
@@ -186,6 +194,36 @@ int main() {
         require(selected.size() == 1 && ended == std::vector<std::uint64_t>{5} &&
                     fallback.skipped_detection_bins() == 1,
                 "fallback advances the source range with no new triggered windows");
+    }
+
+    {
+        ebc::detection::LunarConfirmationConfig lunar;
+        lunar.integration_windows_us = {50, 200};
+        lunar.minimum_on_events = 4;
+        lunar.off_support_us = 150;
+        lunar.minimum_off_events = 2;
+        lunar.seed_delay_us = 100;
+        lunar.duplicate_time_us = 50;
+        std::vector<ebc::detection::LunarFlash> flashes;
+        std::vector<MaterializedTriggerWindow> selected;
+        LiveSciencePipeline pipeline(2'000, 1 << 20, profile(), 100, 200, {},
+            [&](auto &&window) { selected.push_back(std::move(window)); },
+            {}, {}, {}, false, {}, {}, lunar,
+            [&](const auto &flash) { flashes.push_back(flash); });
+        pipeline.consume(block(0, 0, 0, 0, 200, {
+            {20, 7, 7, 0}, {100, 0, 0, 1}, {101, 1, 0, 1},
+            {102, 0, 1, 1}, {103, 1, 1, 1}, {200, 6, 7, 0}}));
+        require(pipeline.take_transient_inhibition() && pipeline.take_transient_inhibition() && flashes.empty(),
+                "the lunar seed inhibits bias repeatedly until OFF evidence is available");
+        pipeline.consume(block(0, 1, 6, 200, 400,
+            {{249, 0, 0, 0}, {253, 1, 1, 0}, {400, 7, 7, 0}}));
+        require(flashes.size() == 1 && flashes[0].confirmed && flashes[0].first_source_index == 1 &&
+                    flashes[0].confirmation_available_us == 400 &&
+                    pipeline.take_transient_inhibition() && !pipeline.take_transient_inhibition(),
+                "confirmation releases inhibition after the worker has observed the pending result");
+        require(selected.size() == 1 && selected[0].begin_camera_us == 0 &&
+                    selected[0].event_count() == 8,
+                "lunar recording retained the early background and inclusive late OFF evidence");
     }
 
     return EXIT_SUCCESS;

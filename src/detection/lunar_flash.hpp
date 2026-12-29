@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <deque>
 #include <functional>
+#include <map>
 #include <limits>
 #include <optional>
 #include <set>
@@ -28,6 +29,7 @@ struct LunarConfirmationConfig {
     std::size_t minimum_off_events{1};
     bool require_off_support{true};
     std::int64_t duplicate_time_us{20'000};
+    std::int64_t seed_delay_us{0};
     std::size_t maximum_history_events{2'000'000};
     std::size_t maximum_pending_candidates{1'024};
 };
@@ -37,6 +39,8 @@ struct LunarFlash {
     std::uint64_t segment{0};
     std::int64_t initial_trigger_us{0};
     std::int64_t confirmation_us{0};
+    std::int64_t trigger_available_us{0};
+    std::int64_t confirmation_available_us{0};
     std::int64_t onset_us{0};
     std::int64_t last_us{0};
     std::uint64_t first_source_index{0};
@@ -47,6 +51,7 @@ struct LunarFlash {
     std::size_t unique_pixels{0};
     std::size_t unique_on_pixels{0};
     std::int64_t integration_window_us{0};
+    std::vector<std::int64_t> trial_windows_us;
     std::vector<std::size_t> on_counts_by_window;
     double score{0.0};
     std::string profile_id;
@@ -63,6 +68,8 @@ struct LunarMetrics {
     std::uint64_t confirmed{0};
     std::uint64_t unconfirmed{0};
     std::uint64_t input_gaps{0};
+    std::uint64_t history_budget_evictions{0};
+    std::uint64_t pending_budget_rejections{0};
 };
 
 // Retrospectively evaluates spatial detector seeds against the original event
@@ -78,11 +85,25 @@ public:
         validate();
     }
 
-    void consume(const acquisition::EventBlockRef &block) {
+    LunarFlashConfirmer(const LunarFlashConfirmer &) = delete;
+    LunarFlashConfirmer &operator=(const LunarFlashConfirmer &) = delete;
+
+    // The live coordinator ingests first, submits all seeds emitted from this
+    // block, then settles. That keeps confirmation independent of SDK chunks.
+    void consume(const acquisition::EventBlockRef &block, bool defer = false) {
         if (!block) {
             throw std::invalid_argument("null lunar-confirmation event block");
         }
         const auto &metadata = block->metadata();
+        if (!have_block_) {
+            width_ = metadata.sensor_width;
+            height_ = metadata.sensor_height;
+            tile_columns_ = (width_ + tile_size_ - 1) / tile_size_;
+            const auto tile_rows = (height_ + tile_size_ - 1) / tile_size_;
+            tiles_.resize(tile_columns_ * tile_rows);
+        } else if (width_ != metadata.sensor_width || height_ != metadata.sensor_height) {
+            throw std::invalid_argument("lunar confirmation geometry changed");
+        }
         if (have_block_) {
             if (metadata.segment < segment_ ||
                 (metadata.segment == segment_ &&
@@ -92,6 +113,7 @@ public:
             }
             if (metadata.segment != segment_) {
                 finalize_segment(exclusive_end(previous_coverage_end_), true);
+                for (auto &tile : tiles_) tile.clear();
                 history_.clear();
                 if (metadata.first_event_index != previous_source_end_) {
                     ++metrics_.input_gaps;
@@ -110,7 +132,7 @@ public:
         }
         if (!have_block_ || metadata.segment != segment_) {
             segment_ = metadata.segment;
-            segment_coverage_begin_ = metadata.software_coverage_begin_us;
+            history_begin_us_ = metadata.software_coverage_begin_us;
         }
         have_block_ = true;
         previous_sequence_ = metadata.sequence;
@@ -119,21 +141,43 @@ public:
 
         for (std::size_t index = 0; index < block->events().size(); ++index) {
             const auto &event = block->events()[index];
-            history_.push_back({event, metadata.first_event_index + index});
-            if (history_.size() > configuration_.maximum_history_events) {
-                throw std::overflow_error("lunar confirmation history budget exceeded");
+            while (history_.size() >= configuration_.maximum_history_events) {
+                history_begin_us_ = std::max(history_begin_us_,
+                                             exclusive_end(history_.front().event.camera_us));
+                evict_history_front();
+                ++metrics_.history_budget_evictions;
             }
+            history_.push_back({event, metadata.first_event_index + index});
+            tiles_[tile_of(event)].push_back(&history_.back());
         }
-        finalize_ready(exclusive_end(metadata.software_coverage_end_us));
-        prune_history(exclusive_end(metadata.software_coverage_end_us));
+        deferred_ = defer;
+        if (!deferred_) settle();
     }
 
-    std::optional<std::uint64_t> seed(const Candidate &candidate) {
+    void settle() {
+        deferred_ = false;
+        if (!have_block_) return;
+        const auto coverage = exclusive_end(previous_coverage_end_);
+        finalize_ready(previous_coverage_end_);
+        prune_history(coverage);
+    }
+
+    void configure(LunarConfirmationConfig configuration) {
+        flush();
+        configuration_ = std::move(configuration);
+        validate();
+    }
+
+    std::optional<std::uint64_t> seed(const Candidate &candidate,
+                                      std::optional<std::uint64_t> recording_candidate = {}) {
         ++metrics_.seeds;
         if (!have_block_ || candidate.segment != segment_ ||
             candidate.last_us > previous_coverage_end_ || candidate.onset_us < 0 ||
+            candidate.last_us < candidate.onset_us ||
             !std::isfinite(candidate.centroid_x) ||
-            !std::isfinite(candidate.centroid_y)) {
+            !std::isfinite(candidate.centroid_y) || candidate.centroid_x < 0 ||
+            candidate.centroid_y < 0 || candidate.centroid_x >= width_ ||
+            candidate.centroid_y >= height_) {
             ++metrics_.rejected_seeds;
             return std::nullopt;
         }
@@ -156,18 +200,25 @@ public:
                 pending.coverage_truncated =
                     pending.coverage_truncated || candidate.segment_edge_truncated;
                 ++metrics_.merged_seeds;
-                finalize_ready(exclusive_end(previous_coverage_end_));
+                if (!deferred_) finalize_ready(previous_coverage_end_);
                 return pending.id;
             }
+        }
+
+        if (pending_.size() >= configuration_.maximum_pending_candidates) {
+            ++metrics_.pending_budget_rejections;
+            ++metrics_.rejected_seeds;
+            return std::nullopt;
         }
 
         Pending pending;
         if (next_id_ == std::numeric_limits<std::uint64_t>::max()) {
             throw std::overflow_error("lunar candidate id overflow");
         }
-        pending.id = next_id_++;
+        pending.id = recording_candidate ? *recording_candidate : next_id_++;
         pending.segment = candidate.segment;
         pending.trigger_us = candidate.last_us;
+        pending.trigger_available_us = previous_coverage_end_;
         pending.seed_x = candidate.centroid_x;
         pending.seed_y = candidate.centroid_y;
         pending.profile_id = candidate.profile_id;
@@ -181,20 +232,17 @@ public:
         pending.selected_window = counts.selected_window;
         pending.window_begin_us = counts.window_begin_us;
         pending.coverage_truncated = pending.coverage_truncated ||
-                                     counts.window_begin_us < segment_coverage_begin_ ||
+                                     counts.window_begin_us < history_begin_us_ ||
                                      (last_gap_end_us_ &&
                                       counts.window_begin_us <= *last_gap_end_us_);
         if (pending.selected_window == 0) {
             ++metrics_.rejected_seeds;
             return std::nullopt;
         }
-        if (pending_.size() >= configuration_.maximum_pending_candidates) {
-            throw std::overflow_error("lunar pending-candidate budget exceeded");
-        }
         const auto id = pending.id;
         pending_.push_back(std::move(pending));
         ++metrics_.accepted_seeds;
-        finalize_ready(exclusive_end(previous_coverage_end_));
+        if (!deferred_) finalize_ready(previous_coverage_end_);
         return id;
     }
 
@@ -217,6 +265,7 @@ private:
         std::uint64_t id{0};
         std::uint64_t segment{0};
         std::int64_t trigger_us{0};
+        std::int64_t trigger_available_us{0};
         std::int64_t deadline_us_exclusive{0};
         std::int64_t window_begin_us{0};
         std::int64_t selected_window{0};
@@ -248,6 +297,8 @@ private:
             configuration_.off_support_us < 0 ||
             configuration_.off_support_us > 60'000'000 ||
             configuration_.duplicate_time_us < 0 ||
+            configuration_.seed_delay_us < 0 ||
+            configuration_.seed_delay_us > 60'000'000 ||
             configuration_.duplicate_time_us > 60'000'000 ||
             configuration_.integration_windows_us.back() > 60'000'000 ||
             configuration_.maximum_history_events < 1 ||
@@ -274,27 +325,63 @@ private:
                configuration_.radius_px * configuration_.radius_px;
     }
 
-    WindowCounts window_counts(const Pending &pending) const {
-        WindowCounts result;
-        for (const auto window : configuration_.integration_windows_us) {
-            const auto begin = std::max<std::int64_t>(0, pending.trigger_us - window + 1);
-            std::size_t count = 0;
-            std::set<std::pair<std::uint16_t, std::uint16_t>> pixels;
-            for (const auto &item : history_) {
-                if (item.event.camera_us >= begin &&
-                    item.event.camera_us <= pending.trigger_us &&
-                    item.event.polarity == 1 &&
-                    spatial_match(item, pending.seed_x, pending.seed_y)) {
-                    ++count;
-                    pixels.emplace(item.event.x, item.event.y);
+    std::size_t tile_of(const acquisition::Event &event) const {
+        return (event.y / tile_size_) * tile_columns_ + event.x / tile_size_;
+    }
+
+    void evict_history_front() {
+        tiles_[tile_of(history_.front().event)].pop_front();
+        history_.pop_front();
+    }
+
+    template <typename Visitor>
+    void visit_local(const Pending &pending, std::int64_t begin, std::int64_t end,
+                     Visitor visitor) const {
+        const auto radius = configuration_.radius_px;
+        const auto x0 = static_cast<int>(std::max(0.0, pending.seed_x - radius)) / tile_size_;
+        const auto y0 = static_cast<int>(std::max(0.0, pending.seed_y - radius)) / tile_size_;
+        const auto x1 = static_cast<int>(std::min<double>(width_ - 1, pending.seed_x + radius)) / tile_size_;
+        const auto y1 = static_cast<int>(std::min<double>(height_ - 1, pending.seed_y + radius)) / tile_size_;
+        for (int y = y0; y <= y1; ++y) {
+            for (int x = x0; x <= x1; ++x) {
+                const auto &tile = tiles_[y * tile_columns_ + x];
+                auto at = std::lower_bound(tile.begin(), tile.end(), begin,
+                    [](const HistoricalEvent *item, auto time) { return item->event.camera_us < time; });
+                for (; at != tile.end() && (*at)->event.camera_us < end; ++at) {
+                    if (spatial_match(**at, pending.seed_x, pending.seed_y)) visitor(**at);
                 }
             }
-            result.counts.push_back(count);
-            if (result.selected_window == 0 &&
-                count >= configuration_.minimum_on_events &&
-                pixels.size() >= configuration_.minimum_unique_on_pixels) {
-                result.selected_window = window;
-                result.window_begin_us = begin;
+        }
+    }
+
+    WindowCounts window_counts(const Pending &pending) const {
+        WindowCounts result;
+        const auto &windows = configuration_.integration_windows_us;
+        result.counts.resize(windows.size());
+        std::map<std::pair<std::uint16_t, std::uint16_t>, std::size_t> first_window_by_pixel;
+        const auto earliest = std::max<std::int64_t>(0, pending.trigger_us - windows.back() + 1);
+        visit_local(pending, earliest, exclusive_end(pending.trigger_us), [&](const auto &item) {
+            if (item.event.polarity == 0) return;
+            const auto age = pending.trigger_us - item.event.camera_us + 1;
+            const auto index = static_cast<std::size_t>(
+                std::lower_bound(windows.begin(), windows.end(), age) - windows.begin());
+            ++result.counts[index];
+            auto [at, inserted] = first_window_by_pixel.try_emplace(
+                std::make_pair(item.event.x, item.event.y), index);
+            if (!inserted) at->second = std::min(at->second, index);
+        });
+
+        std::vector<std::size_t> distinct(windows.size());
+        for (const auto &pixel : first_window_by_pixel) ++distinct[pixel.second];
+        std::size_t count = 0, pixels = 0;
+        for (std::size_t index = 0; index < windows.size(); ++index) {
+            count += result.counts[index];
+            result.counts[index] = count;
+            pixels += distinct[index];
+            if (result.selected_window == 0 && count >= configuration_.minimum_on_events &&
+                pixels >= configuration_.minimum_unique_on_pixels) {
+                result.selected_window = windows[index];
+                result.window_begin_us = std::max<std::int64_t>(0, pending.trigger_us - windows[index] + 1);
             }
         }
         return result;
@@ -302,8 +389,11 @@ private:
 
     void finalize_ready(std::int64_t coverage_end_exclusive) {
         for (auto iterator = pending_.begin(); iterator != pending_.end();) {
-            if (iterator->deadline_us_exclusive <= coverage_end_exclusive) {
-                emit(*iterator, coverage_end_exclusive, false);
+            const auto dedup_end = configuration_.seed_delay_us == 0 ? 0 :
+                checked_add(iterator->trigger_us, configuration_.duplicate_time_us +
+                                                  configuration_.seed_delay_us + 1);
+            if (std::max(iterator->deadline_us_exclusive, dedup_end) <= coverage_end_exclusive) {
+                emit(*iterator, exclusive_end(previous_coverage_end_), false);
                 iterator = pending_.erase(iterator);
             } else {
                 ++iterator;
@@ -324,13 +414,17 @@ private:
         flash.id = pending.id;
         flash.segment = pending.segment;
         flash.initial_trigger_us = pending.trigger_us;
+        flash.trigger_available_us = pending.trigger_available_us;
+        flash.confirmation_available_us = coverage_end_exclusive - 1;
         flash.confirmation_us = std::min(pending.deadline_us_exclusive,
                                          coverage_end_exclusive) - 1;
         flash.profile_id = pending.profile_id;
         flash.profile_revision = pending.profile_revision;
         flash.integration_window_us = pending.selected_window;
+        flash.trial_windows_us = configuration_.integration_windows_us;
         flash.on_counts_by_window = pending.on_counts_by_window;
         flash.coverage_truncated = pending.coverage_truncated || forced_truncation ||
+                                   pending.window_begin_us < history_begin_us_ ||
                                    coverage_end_exclusive <
                                        pending.deadline_us_exclusive;
 
@@ -342,30 +436,21 @@ private:
         flash.first_source_index = std::numeric_limits<std::uint64_t>::max();
         const auto available_end = std::min(pending.deadline_us_exclusive,
                                             coverage_end_exclusive);
-        for (const auto &item : history_) {
-            if (item.event.camera_us < pending.window_begin_us ||
-                item.event.camera_us >= available_end ||
-                !spatial_match(item, pending.seed_x, pending.seed_y)) {
-                continue;
-            }
-            if (item.event.polarity == 0 &&
-                item.event.camera_us < pending.trigger_us) {
-                continue;
-            }
+        visit_local(pending, pending.window_begin_us, available_end, [&](const auto &item) {
+            if (item.event.polarity == 0 && item.event.camera_us < pending.trigger_us) return;
             if (item.event.polarity == 1) {
                 ++flash.on_events;
                 x_sum += item.event.x;
                 y_sum += item.event.y;
                 flash.onset_us = std::min(flash.onset_us, item.event.camera_us);
                 on_pixels.emplace(item.event.x, item.event.y);
-            } else if (item.event.camera_us >= pending.trigger_us) {
+            } else {
                 ++flash.off_events;
             }
             pixels.emplace(item.event.x, item.event.y);
             flash.last_us = std::max(flash.last_us, item.event.camera_us);
-            flash.first_source_index =
-                std::min(flash.first_source_index, item.source_index);
-        }
+            flash.first_source_index = std::min(flash.first_source_index, item.source_index);
+        });
         flash.unique_pixels = pixels.size();
         flash.unique_on_pixels = on_pixels.size();
         if (flash.on_events > 0) {
@@ -393,27 +478,34 @@ private:
         const auto retention = checked_add(
             configuration_.integration_windows_us.back(),
             checked_add(configuration_.off_support_us,
-                        checked_add(configuration_.duplicate_time_us, 1)));
+                        checked_add(configuration_.duplicate_time_us, configuration_.seed_delay_us + 1)));
         const auto cutoff = coverage_end_exclusive > retention
                                 ? coverage_end_exclusive - retention
                                 : 0;
+        history_begin_us_ = std::max(history_begin_us_, cutoff);
         while (!history_.empty() && history_.front().event.camera_us < cutoff) {
-            history_.pop_front();
+            evict_history_front();
         }
     }
 
     LunarConfirmationConfig configuration_;
     Sink sink_;
+    // Deque references survive pushes and removals at its ends. The
+    // spatial queues borrow references in the same source order.
+    static constexpr int tile_size_ = 16;
+    int width_{0}, height_{0}, tile_columns_{0};
     std::deque<HistoricalEvent> history_;
+    std::vector<std::deque<const HistoricalEvent *>> tiles_;
     std::vector<Pending> pending_;
     LunarMetrics metrics_;
     std::uint64_t next_id_{1};
     std::uint64_t segment_{0};
     std::uint64_t previous_sequence_{0};
     std::uint64_t previous_source_end_{0};
-    std::int64_t segment_coverage_begin_{0};
+    std::int64_t history_begin_us_{0};
     std::int64_t previous_coverage_end_{0};
     bool have_block_{false};
+    bool deferred_{false};
     std::optional<std::int64_t> last_gap_end_us_;
 };
 

@@ -46,7 +46,9 @@ def check_raw(root, benchmark):
 def write_validation_profile(base, profile_path):
     raw_profile = json.loads(base.read_text())
     profile = raw_profile.get("profile", raw_profile)
-    profile.update(id="mode-validation", name="Mode validation", builtin=False)
+    # The storage mode fixture deliberately generates large numbers of
+    # candidates. Lunar classification has dedicated replay fixtures.
+    profile.update(id="mode-validation", name="Mode validation", kind="custom", builtin=False)
     # The independent RAW writer starts after streaming. Delay detection
     # until the RAW and HDF5 writers are both active.
     profile["detection"].update(bin_origin_us=250_000, bin_us=20_000, spatial_radius_px=8,
@@ -97,8 +99,9 @@ def run(app, bench, parent):
         combined = root / "combined-raw"
         combined.mkdir()
         selected = root / "combined.h5"
-        capture("--scientific-hdf5", selected, "--detection-profile", profile_path,
+        combined_status = capture("--scientific-hdf5", selected, "--detection-profile", profile_path,
                 "--raw-recording-root", combined, "--hdf5-compression", "none")
+        assert "continuous_fallback=0" in combined_status, combined_status
         raw, proof, _ = check_raw(combined, bench)
         reference = root / "reference.h5"
         bounded_run([bench, "write", raw, reference, "none"])

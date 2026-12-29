@@ -9,6 +9,19 @@
 
 namespace ebc::profiles {
 
+inline std::optional<detection::LunarConfirmationConfig>
+lunar_confirmation(const DetectionProfile &profile) {
+    if (profile.kind != ObservationKind::LunarNight && profile.kind != ObservationKind::LunarDay)
+        return std::nullopt;
+    detection::LunarConfirmationConfig result;
+    result.integration_windows_us = profile.integration_windows_us;
+    result.minimum_on_events = profile.detector.minimum_cluster_events;
+    result.minimum_unique_on_pixels = profile.detector.minimum_unique_pixels;
+    result.require_off_support = profile.kind == ObservationKind::LunarNight;
+    result.seed_delay_us = profile.detector.bin_us;
+    return result;
+}
+
 // UI and replay submit fully validated profiles. Only the processing worker
 // assigns revisions and advances the active settings at detector boundaries.
 class LiveProfiles final {
@@ -54,7 +67,8 @@ public:
                 std::move(activation->resolved_json)});
         const auto &profile = activation->current;
         return processing::LiveSciencePipeline::Settings{profile.detector,
-            profile.pre_trigger_us, profile.post_trigger_us, profile.kind == ObservationKind::Meteor};
+            profile.pre_trigger_us, profile.post_trigger_us, profile.kind == ObservationKind::Meteor,
+            lunar_confirmation(profile)};
     }
 
     std::string status() const {

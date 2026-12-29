@@ -159,6 +159,16 @@ public:
         return try_push(std::move(command));
     }
 
+    bool try_lunar_flash(detection::LunarFlash flash) {
+        Command command;
+        command.type = CommandType::LunarFlash;
+        command.bytes = sizeof(Command) + flash.profile_id.capacity() +
+            flash.on_counts_by_window.capacity() * sizeof(std::size_t) +
+            flash.trial_windows_us.capacity() * sizeof(std::int64_t);
+        command.lunar_flash = std::move(flash);
+        return try_push(std::move(command));
+    }
+
     bool try_meteor_track(detection::MeteorTrack track) {
         Command command;
         command.type = CommandType::MeteorTrack;
@@ -299,6 +309,7 @@ private:
         Pps,
         ProfileRevision,
         MeteorTrack,
+        LunarFlash,
         ExternalTrigger,
     };
 
@@ -322,6 +333,7 @@ private:
         std::optional<detection::Candidate> candidate;
         ProfileRevision profile_revision;
         std::optional<detection::MeteorTrack> meteor_track;
+        std::optional<detection::LunarFlash> lunar_flash;
         MaterializedTriggerWindow window;
         acquisition::EventBlockRef block;
     };
@@ -488,6 +500,9 @@ private:
         case CommandType::ExternalTrigger:
             writer_->add_external_trigger(command.trigger[0], command.trigger[1], command.trigger[2],
                                           command.trigger[3], command.trigger[4]);
+            break;
+        case CommandType::LunarFlash:
+            writer_->add_lunar_flash(*command.lunar_flash);
             break;
         case CommandType::MeteorTrack:
             writer_->add_meteor_track(*command.meteor_track);

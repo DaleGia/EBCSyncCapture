@@ -282,6 +282,24 @@ class ScientificRecording:
                 raise ValueError("invalid meteor track or fit table")
             return tracks, fits
 
+    def lunar_flashes(self):
+        """Return aligned flash, fit and multi-scale trial rows, keyed by seed ID."""
+        with self._open() as handle:
+            group = handle["detections"]
+            names = ("lunar_flashes", "lunar_fits", "lunar_trials")
+            if not any(name in group for name in names):
+                return (np.empty((0, 16), dtype="i8"), np.empty((0, 3), dtype="f8"),
+                        np.empty((0, 3), dtype="i8"))
+            flashes, fits, trials = (group[name][:] for name in names)
+            if (flashes.shape != (len(fits), 16) or fits.shape != (len(flashes), 3)
+                    or trials.ndim != 2 or trials.shape[1] != 3 or np.any(flashes < 0)
+                    or np.any(trials < 0) or len(np.unique(flashes[:, 0])) != len(flashes)
+                    or not np.all(np.isin(trials[:, 0], flashes[:, 0]))
+                    or np.any(flashes[:, 3] < flashes[:, 2]) or np.any(flashes[:, 5] < flashes[:, 4])
+                    or np.any(~np.isfinite(fits))):
+                raise ValueError("invalid lunar flash audit table")
+            return flashes, fits, trials
+
     def external_triggers(self):
         """Return original trigger edges in callback order, with segment hints.
 

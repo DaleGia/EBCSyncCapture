@@ -3,6 +3,7 @@
 #include "acquisition/ring_buffer.hpp"
 #include "detection/spatiotemporal.hpp"
 #include "detection/meteor_tracker.hpp"
+#include "detection/lunar_flash.hpp"
 #include "recording/triggered_windows.hpp"
 #include "performance/overload.hpp"
 
@@ -29,12 +30,14 @@ public:
     using SegmentEndSink =
         std::function<void(std::uint64_t, std::uint64_t)>;
     using GapSink = std::function<void(const performance::DetectionGap &)>;
+    using LunarSink = std::function<void(const detection::LunarFlash &)>;
     using MeteorSink = std::function<void(const detection::MeteorTrack &)>;
     struct Settings {
         detection::Profile detector;
         std::int64_t pre_us;
         std::int64_t post_us;
         bool meteor{false};
+        std::optional<detection::LunarConfirmationConfig> lunar{};
     };
     using ProfileBoundary = std::function<std::optional<Settings>(
         std::uint64_t, std::int64_t, std::uint64_t, std::int64_t, std::int64_t)>;
@@ -47,7 +50,8 @@ public:
                         WindowSink window_sink = {},
                         SegmentBeginSink segment_begin_sink = {},
                         SegmentEndSink segment_end_sink = {}, ProfileBoundary profile_boundary = {},
-                        bool meteor = false, MeteorSink meteor_sink = {}, GapSink gap_sink = {})
+                        bool meteor = false, MeteorSink meteor_sink = {}, GapSink gap_sink = {},
+                        std::optional<detection::LunarConfirmationConfig> lunar = {}, LunarSink lunar_sink = {})
         : ring_(history_us, maximum_ring_bytes),
           recorder_(ring_, recording::TriggerWindowConfiguration{
                                profile.bin_us, profile.bin_origin_us,
@@ -57,6 +61,7 @@ public:
           segment_begin_sink_(std::move(segment_begin_sink)),
           segment_end_sink_(std::move(segment_end_sink)),
           meteor_sink_(std::move(meteor_sink)), gap_sink_(std::move(gap_sink)),
+          lunar_sink_(std::move(lunar_sink)),
           tracker_(meteor_config_, [this](const auto &track) {
               if (track.confirmed && meteor_sink_) meteor_sink_(track);
           }),
@@ -70,12 +75,15 @@ public:
               if (!settings) return std::nullopt;
               if (meteor_enabled_) tracker_.flush(detection::TrackTermination::ProfileChange);
               meteor_enabled_ = settings->meteor;
+              configure_lunar(settings->lunar);
               stream_windows_ |= meteor_enabled_;
               pre_trigger_us_ = settings->pre_us;
               recorder_.configure_future_triggers({settings->detector.bin_us,
                   settings->detector.bin_origin_us, settings->pre_us, settings->post_us});
               return std::move(settings->detector);
-          }, [this](auto segment, auto bin, auto end) { on_bin(segment, bin, end); }) {}
+          }, [this](auto segment, auto bin, auto end) { on_bin(segment, bin, end); }) {
+        configure_lunar(lunar);
+    }
 
     LiveSciencePipeline(const LiveSciencePipeline &) = delete;
     LiveSciencePipeline &operator=(const LiveSciencePipeline &) = delete;
@@ -94,7 +102,9 @@ public:
             // resident. Appending a new segment intentionally evicts that data.
             flush_detection_gap();
             detector_.flush();
+            if (lunar_) lunar_->flush();
             tracker_.flush(detection::TrackTermination::SegmentEnd);
+            emit(recorder_.complete_through(segment_, observed_end_exclusive_us_));
             emit(recorder_.terminate_segment(
                 segment_, observed_end_exclusive_us_,
                 recording::WindowTermination::TimestampReset));
@@ -116,15 +126,31 @@ public:
         have_segment_ = true;
         const bool retained = ring_.append(block);
         if (skip_detection || continuous_fallback_) {
+            if (lunar_) lunar_->flush();
             if (!pending_detection_gap_ && meteor_enabled_)
                 tracker_.flush(detection::TrackTermination::InputGap);
             record_detection_skip(block);
         } else {
             flush_detection_gap();
-            detector_.consume(block);
+            current_block_ = block;
+            if (lunar_) lunar_->consume(block, true);
+            try {
+                detector_.consume(block);
+            } catch (...) {
+                current_block_.reset();
+                if (lunar_) lunar_->flush();
+                throw;
+            }
+            current_block_.reset();
+            if (lunar_) {
+                lunar_inhibition_ |= lunar_->detection_active();
+                lunar_->settle();
+            }
         }
-        observed_end_exclusive_us_ = exclusive_after(
-            metadata.software_coverage_end_us);
+        observed_end_exclusive_us_ = exclusive_after(metadata.software_coverage_end_us);
+        // A decoder may deliver more events at the same timestamp in its
+        // next callback. Only a later watermark seals a boundary timestamp.
+        const auto watermark_exclusive = metadata.software_coverage_end_us;
         last_source_index_exclusive_ = block->end_event_index();
         last_sequence_ = metadata.sequence;
         if (stream_windows_) {
@@ -134,9 +160,9 @@ public:
             const auto lookback = rounded_pre + bin_us *
                 (meteor_enabled_ ? meteor_config_.maximum_confirmation_bins + 1 : 1);
             const auto safe_end = std::max<std::int64_t>(0, finalized_bin_end_us_ - lookback);
-            emit(recorder_.stream_through(segment_, observed_end_exclusive_us_, safe_end));
+            emit(recorder_.stream_through(segment_, watermark_exclusive, safe_end));
         } else {
-            emit(recorder_.complete_through(segment_, observed_end_exclusive_us_));
+            emit(recorder_.complete_through(segment_, watermark_exclusive));
         }
         if (!retained) {
             ++ring_rejected_blocks_seen_;
@@ -154,7 +180,9 @@ public:
         flush_detection_gap();
         if (have_segment_) {
             detector_.flush();
+            if (lunar_) lunar_->flush();
             tracker_.flush();
+            emit(recorder_.complete_through(segment_, observed_end_exclusive_us_));
             emit(recorder_.terminate_segment(segment_, observed_end_exclusive_us_,
                                               reason));
             end_segment();
@@ -168,6 +196,7 @@ public:
         // before the caller begins copying whole subsequent source blocks.
         if (have_segment_) {
             detector_.flush();
+            if (lunar_) lunar_->flush();
             tracker_.flush(detection::TrackTermination::InputGap);
             emit(recorder_.terminate_segment(segment_, observed_end_exclusive_us_,
                                               recording::WindowTermination::OverloadFallback));
@@ -186,11 +215,21 @@ public:
     std::uint64_t unlogged_ring_losses() const { return ring_.unlogged_loss_intervals(); }
 
     std::uint64_t candidate_count() const noexcept { return candidate_count_; }
+    std::uint64_t lunar_confirmed() const noexcept { return lunar_confirmed_; }
+    std::uint64_t lunar_truncated() const noexcept { return lunar_truncated_; }
+    std::uint64_t lunar_history_budget_evictions() const noexcept {
+        return lunar_history_budget_evictions_ + (lunar_ ? lunar_->metrics().history_budget_evictions : 0);
+    }
+    std::uint64_t lunar_pending_budget_rejections() const noexcept {
+        return lunar_pending_budget_rejections_ + (lunar_ ? lunar_->metrics().pending_budget_rejections : 0);
+    }
     // The rate controller samples on the same worker after detector consume.
     // Coalesce confirmed candidates until that sample so short flashes are
     // not missed between controller ticks.
     bool take_transient_inhibition() noexcept {
-        return std::exchange(transient_since_sample_, false);
+        const auto recent = std::exchange(transient_since_sample_, false);
+        const auto lunar_recent = std::exchange(lunar_inhibition_, false);
+        return recent || lunar_recent || (lunar_ && lunar_->detection_active());
     }
     std::uint64_t completed_window_count() const noexcept {
         return completed_window_count_;
@@ -206,6 +245,27 @@ public:
     }
 
 private:
+    void configure_lunar(const std::optional<detection::LunarConfirmationConfig> &configuration) {
+        if (!configuration) {
+            if (lunar_) {
+                lunar_->flush();
+                lunar_history_budget_evictions_ += lunar_->metrics().history_budget_evictions;
+                lunar_pending_budget_rejections_ += lunar_->metrics().pending_budget_rejections;
+                lunar_.reset();
+            }
+            return;
+        }
+        if (lunar_) lunar_->configure(*configuration);
+        else {
+            lunar_.emplace(*configuration, [this](const auto &flash) {
+                lunar_confirmed_ += flash.confirmed;
+                lunar_truncated_ += flash.coverage_truncated;
+                if (lunar_sink_) lunar_sink_(flash);
+            });
+            if (current_block_) lunar_->consume(current_block_, true);
+        }
+    }
+
     void record_detection_skip(const acquisition::EventBlockRef &block) {
         const auto range = detector_.skip(block);
         const auto &metadata = block->metadata();
@@ -264,7 +324,8 @@ private:
         transient_since_sample_ = true;
         // Arm scientific recovery before optional diagnostics. A logging/UI
         // sink failure must not prevent the unfiltered window from being pinned.
-        recorder_.trigger(id, candidate.segment, candidate.last_us);
+        recorder_.trigger(id, candidate.segment, candidate.last_us, serialized_end_us_);
+        if (lunar_ && lunar_->seed(candidate, id)) lunar_inhibition_ = true;
         if (candidate_sink_) {
             candidate_sink_(id, candidate);
         }
@@ -313,6 +374,14 @@ private:
     SegmentEndSink segment_end_sink_;
     MeteorSink meteor_sink_;
     GapSink gap_sink_;
+    LunarSink lunar_sink_;
+    std::optional<detection::LunarFlashConfirmer> lunar_;
+    acquisition::EventBlockRef current_block_;
+    bool lunar_inhibition_{false};
+    std::uint64_t lunar_confirmed_{0};
+    std::uint64_t lunar_truncated_{0};
+    std::uint64_t lunar_history_budget_evictions_{0};
+    std::uint64_t lunar_pending_budget_rejections_{0};
     std::optional<performance::DetectionGap> pending_detection_gap_;
     std::uint64_t skipped_detection_bins_{0};
     bool continuous_fallback_{false};

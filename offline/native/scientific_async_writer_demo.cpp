@@ -122,18 +122,18 @@ void replay_windows(const char *output) {
     require_write(writer.close());
 }
 
-void replay_meteors(const char *output) {
+void replay_detection(const char *output, std::size_t profile_index) {
     std::int64_t pre, post;
-    if (!(std::cin >> pre >> post)) throw std::runtime_error("missing meteor fixture configuration");
-    constexpr std::size_t maximum_ring_bytes = 512 * 1024;
-    constexpr std::int64_t history_us = 180'000;
-    auto profile = ebc::profiles::defaults().at(2);
+    if (!(std::cin >> pre >> post)) throw std::runtime_error("missing detection fixture configuration");
+    const std::size_t maximum_ring_bytes = profile_index == 2 ? 512 * 1024 : 64 << 20;
+    const std::int64_t history_us = profile_index == 2 ? 180'000 : 2'000'000;
+    auto profile = ebc::profiles::defaults().at(profile_index);
     profile.pre_trigger_us = pre;
     profile.post_trigger_us = post;
     ebc::profiles::LiveProfiles profiles(profile, 1280, 720, history_us);
     ScientificAsyncWriter writer(output, 1280, 720, 4096, 8 << 20, 1);
     const auto check = [&](bool accepted) {
-        if (!accepted) throw std::runtime_error("meteor replay writer: " + writer.error());
+        if (!accepted) throw std::runtime_error("detection replay writer: " + writer.error());
     };
     std::int64_t newest_camera_us = 0, max_decision_lag_us = 0, max_callback_ns = 0;
     std::int64_t max_confirmation_lag_us = 0;
@@ -149,13 +149,21 @@ void replay_meteors(const char *output) {
         [&](auto segment, auto boundary, auto source, auto time, auto serialized_end) {
             return profiles.apply_at(segment, boundary, source, time, serialized_end,
                 [&](auto revision) { check(writer.try_profile_revision(std::move(revision))); });
-        }, true, [&](const auto &track) {
+        }, profile_index == 2, [&](const auto &track) {
             if (track.termination == ebc::detection::TrackTermination::Active) {
                 max_decision_lag_us = std::max(max_decision_lag_us, newest_camera_us - track.last_camera_us);
                 if (confirmed.insert(track.id).second)
                     max_confirmation_lag_us = std::max(max_confirmation_lag_us, newest_camera_us - track.first_camera_us);
             }
             check(writer.try_meteor_track(track));
+        }, {}, ebc::profiles::lunar_confirmation(profile),
+        [&](const auto &flash) {
+            if (flash.confirmed) {
+                max_decision_lag_us = std::max(max_decision_lag_us, flash.trigger_available_us - flash.onset_us);
+                max_confirmation_lag_us = std::max(max_confirmation_lag_us,
+                                                   flash.confirmation_available_us - flash.onset_us);
+            }
+            check(writer.try_lunar_flash(flash));
         });
 
     std::uint64_t source_count = 0;
@@ -164,7 +172,7 @@ void replay_meteors(const char *output) {
            meta.software_coverage_end_us) {
         std::size_t count;
         if (!(std::cin >> count) || count == 0 || count > 8192)
-            throw std::runtime_error("invalid meteor fixture block size");
+            throw std::runtime_error("invalid detection fixture block size");
         meta.first_event_index = source_count;
         meta.sensor_width = 1280;
         meta.sensor_height = 720;
@@ -172,7 +180,7 @@ void replay_meteors(const char *output) {
         for (auto &event : events) {
             unsigned polarity;
             if (!(std::cin >> event.camera_us >> event.x >> event.y >> polarity) || polarity > 1)
-                throw std::runtime_error("invalid meteor fixture event");
+                throw std::runtime_error("invalid detection fixture event");
             event.polarity = static_cast<std::uint8_t>(polarity);
         }
         source_count += count;
@@ -185,7 +193,7 @@ void replay_meteors(const char *output) {
     pipeline.finish();
     check(writer.close());
     const auto ring = pipeline.ring_metrics();
-    if (ring.rejected_events) throw std::runtime_error("meteor replay rejected original events");
+    if (ring.rejected_events) throw std::runtime_error("detection replay rejected original events");
     std::cout << "{\"input_events\":" << source_count << ",\"peak_ring_bytes\":" << ring.high_water_bytes
               << ",\"peak_writer_queue_bytes\":" << writer.metrics().high_water_bytes
               << ",\"max_callback_ns\":" << max_callback_ns << ",\"max_decision_lag_us\":"
@@ -255,8 +263,9 @@ int main(int argc, char **argv) {
             replay_windows(argv[1]);
             return EXIT_SUCCESS;
         }
-        if (mode == "--replay-meteors") {
-            replay_meteors(argv[1]);
+        if (mode == "--replay-meteors" || mode == "--replay-lunar-night" || mode == "--replay-lunar-day") {
+            replay_detection(argv[1], mode == "--replay-meteors" ? 2 :
+                                       (mode == "--replay-lunar-day" ? 1 : 0));
             return EXIT_SUCCESS;
         }
         if (!mode.empty() && mode != "--overload" && mode != "--abort" &&

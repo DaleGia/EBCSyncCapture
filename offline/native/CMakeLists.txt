@@ -50,6 +50,8 @@ enable_testing()
 add_test(NAME validation COMMAND "${Python_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/validate.py" $<TARGET_FILE:ebc_stream>)
 add_test(NAME scientific_hdf5_roundtrip COMMAND "${Python_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/validate_scientific.py" $<TARGET_FILE:ebc_scientific_writer_demo>)
 add_test(NAME scientific_async_hdf5_roundtrip COMMAND "${Python_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/validate_scientific_async.py" $<TARGET_FILE:ebc_scientific_async_writer_demo>)
+add_test(NAME lunar_scientific_replay COMMAND "${Python_EXECUTABLE}" -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/validate_lunar_replay.py" $<TARGET_FILE:ebc_scientific_async_writer_demo>)
 add_test(NAME meteor_scientific_replay COMMAND "${Python_EXECUTABLE}" -B
     "${CMAKE_CURRENT_SOURCE_DIR}/validate_meteor_replay.py" $<TARGET_FILE:ebc_scientific_async_writer_demo>)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
