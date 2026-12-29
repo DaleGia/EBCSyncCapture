@@ -118,6 +118,12 @@ for starting and stopping. Before publishing a recording, a background worker
 replays it with timestamp shifting disabled. It checks payload length, decoded
 event count, the fingerprint of ordered `(t, x, y, p)` tuples, and timing-anchor
 indices and timestamps. A successful check is logged in `raw_verification.json`.
+An independently opened EVT3 file lacks the decoder's preceding rollover
+history. The certificate records `file_to_camera_offset_us` when preserve-time
+file decode needs a whole 16,777,216 µs epoch restored to match acquisition.
+Verification accepts that correction only for EVT3 and only when all mapped
+event tuples and clock-anchor timestamps agree. The file-domain and
+acquisition-domain fingerprints are both available in the certificate.
 The RAW payload is synced before publication. Fingerprints detect accidental
 changes and do not authenticate data. Preview and capture continue during the
 replay check. A new RAW recording can start after verification completes.
@@ -136,7 +142,7 @@ obtain the original camera time, observation-relative session time, host UTC
 estimate, and explicit timing quality. Arithmetic remains integer nanoseconds;
 the reader does not round large UTC epochs through floating point.
 
-Use original, unshifted timestamps when decoding RAW. New recordings with a
+Disable optional timestamp shifting when decoding RAW. New recordings with a
 verification record support `raw_event_time(file_index, camera_us)`, which adds
 the verified first acquisition index to the zero-based replay index. For older
 recordings, use `event_time` with an independently verified acquisition index.
@@ -146,8 +152,8 @@ An exact anchor returns `HOST_RECEIPT`. Between anchors in the same segment,
 `HOST_INTERPOLATED` is available only without a flagged host step or a discrepancy
 over 1 ms between the monotonic and UTC deltas. There is no extrapolation.
 USB/decoder/host latency is not calibrated, so host uncertainty remains `None`.
-The reader currently leaves GNSS UTC and GNSS uncertainty `None`; generic GPSD
-reports and unassociated PPS edges must not be promoted to absolute event UTC.
+The reader leaves GNSS UTC and GNSS uncertainty `None` without associated PPS
+anchors. Generic GPSD reports and unassociated PPS edges cannot establish event UTC.
 Physical PPS association and absolute UTC validation are tracked in issue #4.
 
 Six consecutive RAW observations on the connected IDS IMX636 verified 1,918,297
@@ -171,3 +177,19 @@ tests also passed ASan/UBSan. A 750 ms physical-camera session finalized with
 anchor at source index 7,117,062 and reproduced its host receipt nanoseconds
 exactly; GNSS UTC remained unavailable. This checks the live sidecar, not exact
 RAW replay alignment or absolute timing accuracy.
+
+## Live EVT3 rollover regression
+
+On the covered IDS IMX636 (serial 4108867923), one continuous camera stream
+completed 100 independent RAW writer cycles with 120 ms capture and 100 ms
+gaps. Both preserve-time and shifted replay verified the ordered relative
+tuples of all 12,088,009 events. Preserve-time replay recovered one full EVT3
+epoch for 24 files. Reproduce with `ebc_camera_recording_test DIRECTORY
+--cycles 100 --record-ms 120 --gap-ms 100` in an empty test directory.
+
+The production application separately finalized 13 observations with
+`--raw-cycle-ms 750 --auto-exit-ms 22100`. A second pass with
+`ebc_validate_raw` verified 7,098,437 events across disjoint source ranges.
+Ten files used the recorded offset of 16,777,216 µs. Python reconstructed the
+first audited event in every file, with GNSS UTC unavailable throughout.
+These runs exercised writer cycling and timer rollover on one live stream.

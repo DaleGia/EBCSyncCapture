@@ -85,6 +85,25 @@ class RawTimingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             RawTimingAudit(self.root)
 
+    def test_verified_raw_after_evt3_rollover(self):
+        offset = 1 << 24
+        (self.root / "timing_segments.csv").write_text(
+            "segment,origin_camera_us,session_start_us,start_source_index,end_source_index\n"
+            f"4,{offset + 100},0,1000,1002\n")
+        self.write_anchors(f"4,1001,{offset + 150},1100000,1800000000000100001,0\n")
+        proof = dict(schema="EBC-raw-verification-1", verified=True, timestamp_shift="preserve",
+                     events=2, first_source_index=1000, file_to_camera_offset_us=offset)
+        proof_path = self.root / "raw_verification.json"
+        proof_path.write_text(json.dumps(proof))
+        clock = RawTimingAudit(self.root).raw_event_time(1, 150)
+        self.assertEqual(clock["camera_us"], offset + 150)
+        self.assertEqual(clock["host_utc_ns"], 1800000000000100001)
+        self.assertEqual(clock["session_us"], 50)
+        proof["file_to_camera_offset_us"] = offset - 1
+        proof_path.write_text(json.dumps(proof))
+        with self.assertRaises(ValueError):
+            RawTimingAudit(self.root).raw_event_time(1, 150)
+
     def test_verified_raw_file_index_mapping(self):
         with self.assertRaises(ValueError):
             RawTimingAudit(self.root).raw_event_time(0, 100)

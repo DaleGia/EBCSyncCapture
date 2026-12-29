@@ -28,9 +28,14 @@ int main(int argc, char **argv) {
         std::optional<std::uint64_t> payload_bytes;
         if (proof.contains("payload_bytes")) payload_bytes = proof.at("payload_bytes");
         const auto result = ebc::recording::validate_raw(raw, root / "system_clock.csv", expected, payload_bytes);
-        std::cout << "RAW verified: events=" << result.count
+        if (result.file_to_camera_offset_us != proof.value("file_to_camera_offset_us", std::int64_t{0}) ||
+            (proof.contains("file_tuple_fingerprint_fnv64") &&
+             std::to_string(result.file_hash) != proof.at("file_tuple_fingerprint_fnv64").get<std::string>()))
+            throw std::runtime_error("RAW file epoch or file fingerprint disagrees with verification certificate");
+        std::cout << "RAW verified: events=" << result.acquisition.count
                   << " first_source_index=" << expected.first_source
-                  << " tuple_fingerprint=" << result.hash << '\n';
+                  << " file_to_camera_offset_us=" << result.file_to_camera_offset_us
+                  << " tuple_fingerprint=" << result.acquisition.hash << '\n';
         return 0;
     } catch (const std::exception &error) {
         std::cerr << "RAW verification failed: " << error.what() << '\n';

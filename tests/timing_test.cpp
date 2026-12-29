@@ -1,4 +1,5 @@
 #include "timing/clock_model.hpp"
+#include "recording/raw_epoch.hpp"
 
 #include <cstdlib>
 #include <iostream>
@@ -17,6 +18,17 @@ void require(bool condition, const char *message) {
 } // namespace
 
 int main() {
+    const auto evt3_wrap = ebc::recording::evt3_wrap_us;
+    require(ebc::recording::raw_epoch_offset("EVT3;height=720", 2 * evt3_wrap + 50, 50) == 2 * evt3_wrap &&
+                ebc::recording::restore_raw_epoch(evt3_wrap + 51, 2 * evt3_wrap) == 3 * evt3_wrap + 51,
+            "the file's initial EVT3 phase is restored across later wraps");
+    for (const auto &bad : {std::pair<const char *, std::int64_t>{"EVT3", evt3_wrap - 1},
+                             {"EVT2", evt3_wrap}, {"EVT3", -1}}) {
+        bool rejected = false;
+        try { (void)ebc::recording::raw_epoch_offset(bad.first, bad.second + 50, 50); }
+        catch (const std::runtime_error &) { rejected = true; }
+        require(rejected, "only a nonnegative integral EVT3 epoch is accepted");
+    }
     require(utc_ns(1'700'000'000, 250'000'000) == 1'700'000'000'250'000'000LL,
             "UTC seconds/nanoseconds conversion");
     const auto maximum = std::numeric_limits<std::int64_t>::max();

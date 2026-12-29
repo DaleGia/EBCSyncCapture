@@ -12,7 +12,7 @@ import tempfile
 import numpy as np
 
 from scientific import ScientificRecording
-from validate_recording_modes import bounded_run, check_raw, events, write_validation_profile
+from validate_recording_modes import bounded_run, check_raw, events, raw_events_in_camera_epoch, write_validation_profile
 
 
 def run(app, bench, parent):
@@ -52,7 +52,7 @@ def run(app, bench, parent):
             reference = root / f"{policy}-reference.h5"
             bounded_run([bench, "write", raw, reference, "none"])
             indices, decoded = events(output)
-            ref_ids, source = events(reference)
+            ref_ids, source = raw_events_in_camera_epoch(reference, proof)
             np.testing.assert_array_equal(ref_ids, np.arange(proof["events"]))
             assert (np.diff(indices) > 0).all()
             raw_offset = proof["first_source_index"]

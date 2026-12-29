@@ -4,9 +4,12 @@
 #include <metavision/hal/facilities/i_events_stream.h>
 #include <metavision/hal/facilities/i_events_stream_decoder.h>
 #include <metavision/hal/utils/raw_file_config.h>
+#include <metavision/hal/utils/raw_file_header.h>
 #include <metavision/sdk/base/events/event_cd.h>
 
 #include "recording/event_digest.hpp"
+#include "recording/raw_epoch.hpp"
+#include <fstream>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -146,6 +149,12 @@ void verify_recording(const std::filesystem::path &path, int cycle,
     events->stop();
 
     const auto offset = expected.first - stats.first;
+    if (!shift) {
+        std::ifstream input(path, std::ios::binary);
+        if (!input) throw std::runtime_error("cannot read RAW encoding");
+        const Metavision::RawFileHeader header(input);
+        (void)ebc::recording::raw_epoch_offset(header.get_field("format"), expected.first, stats.first);
+    }
     std::cout << "verify." << cycle << ".time_shift=" << (shift ? "zero" : "preserve") << '\n'
               << "verify." << cycle << ".file_offset_us=" << offset << '\n'
               << "verify." << cycle << ".events=" << stats.relative.count << '\n'
@@ -153,7 +162,7 @@ void verify_recording(const std::filesystem::path &path, int cycle,
               << "verify." << cycle << ".last_camera_us=" << stats.last << '\n';
     if (stats.relative.count != expected.relative.count ||
         stats.relative.hash != expected.relative.hash ||
-        expected.last - stats.last != offset || (!shift && offset != 0)) {
+        expected.last - stats.last != offset) {
         throw std::runtime_error("RAW replay does not match the live CD sequence: " + path.string());
     }
 }

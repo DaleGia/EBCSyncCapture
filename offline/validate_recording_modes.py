@@ -39,8 +39,14 @@ def check_raw(root, benchmark):
     proof = json.loads((directory / "raw_verification.json").read_text())
     path, = directory.glob("*.raw")
     metrics = dict(item.split("=", 1) for item in bounded_run([benchmark, "read", path, "raw"]).split())
-    assert int(metrics["events"]) == proof["events"] and metrics["hash"] == proof["tuple_fingerprint_fnv64"]
+    file_hash = proof.get("file_tuple_fingerprint_fnv64", proof["tuple_fingerprint_fnv64"])
+    assert int(metrics["events"]) == proof["events"] and metrics["hash"] == file_hash
     return path, proof, directory / "detection_configuration.json"
+
+def raw_events_in_camera_epoch(reference, proof):
+    indices, decoded = events(reference)
+    decoded[:, 0] += proof.get("file_to_camera_offset_us", 0)
+    return indices, decoded
 
 
 def write_validation_profile(base, profile_path):
@@ -108,7 +114,7 @@ def run(app, bench, parent):
         with h5py.File(selected) as handle:
             assert handle["events/data"].compression is None
         indices, selected_events = events(selected)
-        reference_indices, source_events = events(reference)
+        reference_indices, source_events = raw_events_in_camera_epoch(reference, proof)
         assert len(indices) and np.all(np.diff(indices) > 0)
         np.testing.assert_array_equal(reference_indices, np.arange(proof["events"]))
         file_indices = indices - proof["first_source_index"]

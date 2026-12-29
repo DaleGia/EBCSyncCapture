@@ -191,6 +191,9 @@ class RawTimingAudit:
     def raw_event_time(self, file_index, camera_us):
         """Use the replay-verified file-to-acquisition index mapping.
 
+        Pass the preserve-time decoder's file timestamp. The certificate
+        supplies any whole EVT3 epoch missing at the start of the RAW file.
+
         This certificate describes publication-time verification. Re-run
         ebc_validate_raw if the RAW file might have changed since publication.
         """
@@ -201,8 +204,13 @@ class RawTimingAudit:
             raise ValueError("RAW file alignment has not been verified")
         if type(file_index) is not int or not 0 <= file_index < proof["events"]:
             raise ValueError("RAW file index out of bounds")
+        offset = proof.get("file_to_camera_offset_us", 0)
+        if type(offset) is not int or offset < 0 or offset % (1 << 24):
+            raise ValueError("invalid RAW file-to-camera epoch")
+        if type(camera_us) is not int or camera_us < 0 or camera_us + offset >= 1 << 63:
+            raise ValueError("invalid RAW file timestamp")
         source = proof["first_source_index"] + file_index
         for sid, (_, _, first, end) in self.segments.items():
             if first <= source < end:
-                return self.event_time(sid, source, camera_us)
+                return self.event_time(sid, source, camera_us + offset)
         raise ValueError("RAW file index is not covered by the audit")

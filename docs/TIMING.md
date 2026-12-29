@@ -147,3 +147,11 @@ is synced before the observation is published.
 
 RAW GNSS reconstruction uses explicit matched PPS anchors with uncertainty.
 Unassociated edge estimates and ordinary GNSS reports are excluded.
+
+Opening an EVT3 RAW window after a prior timer wrap can decode at a smaller
+file-local epoch even with timestamp shifting disabled. The application
+preserves the RAW bytes and verifies a constant whole-period mapping against
+the acquisition event digest and receipt anchors. Pass the file timestamp
+from preserve-time decode to `RawTimingAudit.raw_event_time()`. It adds the
+certified `file_to_camera_offset_us` before reconstructing the event's clocks.
+This mapping is separate from any host UTC or PPS model.

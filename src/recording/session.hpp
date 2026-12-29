@@ -282,7 +282,8 @@ public:
 
     void write_raw_verification(std::uint64_t events, std::uint64_t hash,
                                 std::uint64_t first_source, std::int64_t first_camera,
-                                std::int64_t last_camera, std::uint64_t payload_bytes) {
+                                std::int64_t last_camera, std::uint64_t payload_bytes,
+                                std::uint64_t file_hash, std::int64_t timestamp_offset_us) {
         if (!active_) throw std::logic_error("session is inactive");
         sync_file(raw_path());
         const auto path = partial_path_ / "raw_verification.json";
@@ -294,6 +295,8 @@ public:
                << ",\"first_camera_us\":" << first_camera
                << ",\"last_camera_us\":" << last_camera
                << ",\"payload_bytes\":" << payload_bytes
+               << ",\"file_to_camera_offset_us\":" << timestamp_offset_us
+               << ",\"file_tuple_fingerprint_fnv64\":\"" << file_hash << "\""
                << ",\"tuple_fingerprint_fnv64\":\"" << hash << "\"}\n";
         output.close();
         sync_file(path);

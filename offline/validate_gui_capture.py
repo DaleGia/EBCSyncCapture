@@ -9,7 +9,7 @@ import numpy as np
 
 from scientific import ScientificRecording
 from raw_timing import RawTimingAudit
-from validate_recording_modes import bounded_run, check_raw, events
+from validate_recording_modes import bounded_run, check_raw, events, raw_events_in_camera_epoch
 
 
 def run(app, storage_bench, pid_replay, parent):
@@ -40,7 +40,7 @@ def run(app, storage_bench, pid_replay, parent):
             raw, proof, _ = check_raw(raw_root, storage_bench)
             reference = root / f"reference-{delay}.h5"
             bounded_run([storage_bench, "write", raw, reference, "none"])
-            _, original = events(reference)
+            _, original = raw_events_in_camera_epoch(reference, proof)
             indices, recorded = events(output)
             start = int(np.searchsorted(indices, proof["first_source_index"]))
             tail = start + len(original)
@@ -58,7 +58,8 @@ def run(app, storage_bench, pid_replay, parent):
             session = np.concatenate([block["session_us"] for block in blocks])
             session_offset = None
             for file_index in (0, len(original) // 2, len(original) - 1):
-                clocks = audit.raw_event_time(file_index, int(original[file_index, 0]))
+                file_timestamp = int(original[file_index, 0]) - proof.get("file_to_camera_offset_us", 0)
+                clocks = audit.raw_event_time(file_index, file_timestamp)
                 assert clocks["host_utc_ns"] == host[start + file_index], clocks
                 difference = session[start + file_index] - clocks["session_us"]
                 assert session_offset is None or session_offset == difference

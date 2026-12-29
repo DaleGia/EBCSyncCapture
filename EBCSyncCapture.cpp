@@ -2102,10 +2102,11 @@ bool EBCSyncCapture::stopRecording(const std::string &completionReason, bool cap
             [session = std::move(this->recordingSession), digest = this->recordingDigest,
              payloadBytes = this->rawPayloadBytes, endUtcNs, completionReason, completedPath]() {
                 try {
-                    ebc::recording::validate_raw(session->raw_path(),
-                                               session->log_path("system_clock"), digest, payloadBytes);
+                    const auto checked = ebc::recording::validate_raw(session->raw_path(),
+                        session->log_path("system_clock"), digest, payloadBytes);
                     session->write_raw_verification(digest.count, digest.hash, digest.first_source,
-                                                    digest.first_camera, digest.last_camera, payloadBytes);
+                        digest.first_camera, digest.last_camera, payloadBytes,
+                        checked.file_hash, checked.file_to_camera_offset_us);
                     session->finalize(endUtcNs, completionReason);
                     return std::make_pair(true, completedPath);
                 } catch (const std::exception &error) {
