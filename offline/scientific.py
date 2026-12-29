@@ -179,6 +179,33 @@ class ScientificRecording:
                     raise ValueError("invalid trigger window row")
             return rows
 
+    def trigger_window_audit(self):
+        """Return candidate links and missing coverage for each window row.
+
+        An absent table is returned as None for older recordings. An empty
+        table is a recorded empty result. Source indices of -1 mean unknown.
+        """
+        with self._open() as handle:
+            result = {}
+            window_count = len(handle["detections/windows"]) if "detections/windows" in handle else 0
+            for name, columns in (("window_candidates", 2), ("missing_coverage", 5)):
+                path = "detections/" + name
+                if path not in handle:
+                    result[name] = None
+                    continue
+                rows = handle[path][:].astype("i8")
+                if (rows.ndim != 2 or rows.shape[1] != columns
+                        or np.any(rows[:, 0] < 0) or np.any(rows[:, 0] >= window_count)):
+                    raise ValueError(f"invalid {name} table")
+                if name == "missing_coverage" and (
+                    np.any(rows[:, 1] < 0) or np.any(rows[:, 2] <= rows[:, 1])
+                    or np.any(~(((rows[:, 3] == -1) & (rows[:, 4] == -1))
+                               | ((rows[:, 3] >= 0) & (rows[:, 4] > rows[:, 3]))))
+                ):
+                    raise ValueError("invalid missing coverage bounds")
+                result[name] = rows
+            return result
+
     @staticmethod
     def _host_time(camera, anchors, host_step_threshold_ns=1_000_000):
         """Interpolate host-system time only between trustworthy receipt pairs."""

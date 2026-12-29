@@ -88,6 +88,7 @@ struct PinLease {
 
 struct PinnedWindow {
     std::vector<EventBlockRef> blocks;
+    std::vector<RingGap> gaps;
     bool software_coverage_complete{false};
     bool known_gap{false};
     bool pin_limit_exceeded{false};
@@ -160,8 +161,14 @@ public:
         }
         std::lock_guard<std::mutex> guard(mutex_);
         PinnedWindow result;
-        for (const auto &block : blocks_) {
+        const auto first = std::lower_bound(blocks_.begin(), blocks_.end(), begin_us,
+            [](const auto &block, auto time) {
+                return block->metadata().software_coverage_end_us < time;
+            });
+        for (auto iterator = first; iterator != blocks_.end(); ++iterator) {
+            const auto &block = *iterator;
             const auto &metadata = block->metadata();
+            if (metadata.software_coverage_begin_us >= end_exclusive_us) break;
             if (metadata.segment == segment &&
                 metadata.software_coverage_end_us >= begin_us &&
                 metadata.software_coverage_begin_us < end_exclusive_us) {
@@ -173,7 +180,7 @@ public:
             if (gap.segment == segment && gap.last_camera_us >= begin_us &&
                 gap.first_camera_us < end_exclusive_us) {
                 result.known_gap = true;
-                break;
+                result.gaps.push_back(gap);
             }
         }
         if (!result.blocks.empty()) {

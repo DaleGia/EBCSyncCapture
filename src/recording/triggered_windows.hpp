@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <tuple>
 #include <unordered_map>
@@ -47,6 +48,12 @@ struct EventSlice {
 };
 
 struct MaterializedTriggerWindow {
+    struct MissingCoverage {
+        std::int64_t begin_us;
+        std::int64_t end_us;
+        std::optional<std::uint64_t> first_source;
+        std::optional<std::uint64_t> end_source;
+    };
     std::uint64_t segment{0};
     std::int64_t begin_camera_us{0};
     std::int64_t end_camera_us_exclusive{0};
@@ -61,6 +68,8 @@ struct MaterializedTriggerWindow {
     bool prehistory_truncated{false};
     bool end_truncated{false};
     WindowTermination termination{WindowTermination::Complete};
+    std::vector<MissingCoverage> missing_coverage;
+    std::vector<PinnedWindow> pins;
 
     std::uint64_t event_count() const {
         std::uint64_t count = 0;
@@ -114,17 +123,28 @@ public:
             pending.begin_us = trigger_begin - available_pre;
         }
         pending.candidate_ids.push_back(candidate_id);
-        auto initial_pin =
-            ring_.select_half_open(segment, pending.begin_us, pending.end_us);
-        if (initial_pin.blocks.empty() ||
-            initial_pin.blocks.front()->metadata().software_coverage_begin_us >
-                pending.begin_us ||
-            initial_pin.known_gap) {
-            pending.prehistory_truncated = true;
-        }
-        pending.pins.push_back(std::move(initial_pin));
-
         merge_pending(std::move(pending));
+        // The detector can report after the triggering bin. Pin all currently
+        // available history, then extend the pin at each acquisition watermark.
+        for (auto &window : pending_) {
+            if (window.segment != segment ||
+                std::find(window.candidate_ids.begin(), window.candidate_ids.end(), candidate_id) == window.candidate_ids.end()) continue;
+            const auto from = std::max(window.begin_us, window.pinned_through > 0 ? window.pinned_through - 1 : 0);
+            if (from >= window.end_us) break;
+            auto history = ring_.select_half_open(segment, from, window.end_us);
+            if (!history.blocks.empty()) {
+                const auto last = history.blocks.back()->metadata().software_coverage_end_us;
+                window.pinned_through = std::max(window.pinned_through, std::min(window.end_us, checked_add(last, 1)));
+                if (!window.last_pinned_source || history.blocks.back()->end_event_index() > *window.last_pinned_source) {
+                    window.last_pinned_source = history.blocks.back()->end_event_index();
+                    window.pins.push_back(std::move(history));
+                } else if (!history.gaps.empty()) {
+                    history.blocks.clear();
+                    window.pins.push_back(std::move(history));
+                }
+            } else if (!history.gaps.empty()) window.pins.push_back(std::move(history));
+            break;
+        }
     }
 
     std::vector<MaterializedTriggerWindow>
@@ -134,6 +154,7 @@ public:
         }
         std::vector<MaterializedTriggerWindow> completed;
         for (auto iterator = pending_.begin(); iterator != pending_.end();) {
+            if (iterator->segment == segment) pin_through(*iterator, observed_end_exclusive_us);
             if (iterator->segment == segment &&
                 iterator->end_us <= observed_end_exclusive_us) {
                 completed.push_back(materialize(*iterator, iterator->end_us,
@@ -158,6 +179,7 @@ public:
                 const auto available_end = std::max(
                     iterator->begin_us,
                     std::min(iterator->end_us, observed_end_exclusive_us));
+                pin_through(*iterator, available_end);
                 completed.push_back(materialize(*iterator, available_end, reason));
                 iterator = pending_.erase(iterator);
             } else {
@@ -176,6 +198,8 @@ private:
         std::int64_t end_us{0};
         std::vector<std::uint64_t> candidate_ids;
         std::vector<PinnedWindow> pins;
+        std::int64_t pinned_through{0};
+        std::optional<std::uint64_t> last_pinned_source;
         bool prehistory_truncated{false};
     };
 
@@ -202,7 +226,13 @@ private:
             if (iterator->segment == pending.segment && iterator->begin_us <= pending.end_us &&
                 pending.begin_us <= iterator->end_us) {
                 pending.begin_us = std::min(pending.begin_us, iterator->begin_us);
+                if (pending.begin_us < iterator->begin_us) {
+                    auto prefix = ring_.select_half_open(pending.segment, pending.begin_us, iterator->begin_us);
+                    if (!prefix.blocks.empty()) pending.pins.push_back(std::move(prefix));
+                }
                 pending.end_us = std::max(pending.end_us, iterator->end_us);
+                pending.pinned_through = std::max(pending.pinned_through, iterator->pinned_through);
+                pending.last_pinned_source = std::max(pending.last_pinned_source, iterator->last_pinned_source);
                 pending.prehistory_truncated =
                     pending.prehistory_truncated || iterator->prehistory_truncated;
                 pending.candidate_ids.insert(pending.candidate_ids.end(),
@@ -227,7 +257,26 @@ private:
         });
     }
 
-    MaterializedTriggerWindow materialize(const PendingWindow &pending,
+    void pin_through(PendingWindow &pending, std::int64_t observed_end) {
+        const auto begin = std::max(pending.begin_us, pending.pinned_through);
+        const auto end = std::min(observed_end, pending.end_us);
+        if (end < begin || end <= pending.begin_us) return;
+        // Adjacent decoder blocks can share a timestamp. Revisit the prior
+        // boundary to retain later source indices at that same timestamp.
+        auto pin = ring_.select_half_open(pending.segment,
+            begin > pending.begin_us ? begin - 1 : begin, end);
+        if (!pin.blocks.empty() && (!pending.last_pinned_source ||
+            pin.blocks.back()->end_event_index() > *pending.last_pinned_source)) {
+            pending.last_pinned_source = pin.blocks.back()->end_event_index();
+            pending.pins.push_back(std::move(pin));
+        } else if (!pin.gaps.empty()) {
+            pin.blocks.clear();
+            pending.pins.push_back(std::move(pin));
+        }
+        pending.pinned_through = end;
+    }
+
+    MaterializedTriggerWindow materialize(PendingWindow &pending,
                                           std::int64_t available_end_us,
                                           WindowTermination termination) {
         MaterializedTriggerWindow result;
@@ -242,26 +291,72 @@ private:
 
         if (available_end_us <= pending.begin_us) {
             result.known_gap = true;
+            result.missing_coverage.push_back({pending.begin_us, pending.end_us, {}, {}});
             return result;
         }
-        auto selected = ring_.select_half_open(pending.segment, pending.begin_us,
-                                               available_end_us);
-        result.software_coverage_complete =
-            selected.software_coverage_complete && !result.prehistory_truncated &&
-            !result.end_truncated;
-        result.known_gap = selected.known_gap || !selected.software_coverage_complete;
+        std::vector<EventBlockRef> blocks;
+        for (const auto &pin : pending.pins) {
+            for (const auto &block : pin.blocks) {
+                const auto &meta = block->metadata();
+                if (meta.software_coverage_end_us >= pending.begin_us &&
+                    meta.software_coverage_begin_us < available_end_us) blocks.push_back(block);
+            }
+        }
+        std::sort(blocks.begin(), blocks.end(), [](const auto &a, const auto &b) {
+            return a->metadata().first_event_index < b->metadata().first_event_index;
+        });
+        blocks.erase(std::unique(blocks.begin(), blocks.end()), blocks.end());
+        auto covered = pending.begin_us;
+        EventBlockRef previous;
+        for (const auto &block : blocks) {
+            const auto &meta = block->metadata();
+            if (meta.software_coverage_begin_us > covered)
+                result.missing_coverage.push_back({covered, meta.software_coverage_begin_us, {}, {}});
+            if (previous && previous->end_event_index() < meta.first_event_index) {
+                result.missing_coverage.push_back({
+                    std::max(pending.begin_us, previous->metadata().software_coverage_end_us),
+                    std::min(available_end_us, checked_add(meta.software_coverage_begin_us, 1)),
+                    previous->end_event_index(), meta.first_event_index});
+            }
+            covered = std::max(covered, std::min(available_end_us,
+                checked_add(meta.software_coverage_end_us, 1)));
+            previous = block;
+        }
+        result.known_gap = !result.missing_coverage.empty() || covered < available_end_us;
+        if (covered < pending.end_us)
+            result.missing_coverage.push_back({covered, pending.end_us, {}, {}});
+        for (const auto &pin : pending.pins) {
+            for (const auto &gap : pin.gaps) {
+                const auto begin = std::max(pending.begin_us, gap.first_camera_us);
+                const auto end = std::min(available_end_us, checked_add(gap.last_camera_us, 1));
+                if (begin >= end) continue;
+                const auto source_end = gap.first_event_index + gap.event_count;
+                const auto recorded = std::find_if(result.missing_coverage.begin(), result.missing_coverage.end(),
+                    [&](const auto &row) {
+                        return row.first_source && *row.first_source <= gap.first_event_index &&
+                               *row.end_source >= source_end;
+                    });
+                if (recorded == result.missing_coverage.end())
+                    result.missing_coverage.push_back({begin, end, gap.first_event_index, source_end});
+                result.known_gap = true;
+            }
+        }
+        result.prehistory_truncated |= blocks.empty() ||
+            blocks.front()->metadata().software_coverage_begin_us > pending.begin_us;
+        result.software_coverage_complete = !result.known_gap && !result.prehistory_truncated && !result.end_truncated;
+        result.pins = std::move(pending.pins);
 
         // Preserve insertion-point source indices even when this covered time
         // interval contains no events. This lets the scientific writer record
         // an auditable zero-count window without inventing events.
-        if (!selected.blocks.empty()) {
-            const auto &first_block = selected.blocks.front();
+        if (!blocks.empty()) {
+            const auto &first_block = blocks.front();
             const auto first = std::lower_bound(
                 first_block->events().begin(), first_block->events().end(),
                 pending.begin_us, [](const auto &event, std::int64_t timestamp) {
                     return event.camera_us < timestamp;
                 });
-            const auto &last_block = selected.blocks.back();
+            const auto &last_block = blocks.back();
             const auto last = std::lower_bound(
                 last_block->events().begin(), last_block->events().end(),
                 available_end_us, [](const auto &event, std::int64_t timestamp) {
@@ -277,7 +372,7 @@ private:
                 result.last_source_index_exclusive >= result.first_source_index;
         }
 
-        for (const auto &block : selected.blocks) {
+        for (const auto &block : blocks) {
             const auto &events = block->events();
             const auto first = std::lower_bound(
                 events.begin(), events.end(), pending.begin_us,

@@ -56,6 +56,67 @@ MaterializedTriggerWindow empty_window() {
     return window;
 }
 
+// Commands come from the independent reference generator. No expected event
+// list or time selection is provided to the writer.
+void replay_windows(const char *output) {
+    std::int64_t history, pre, post;
+    if (!(std::cin >> history >> pre >> post)) throw std::runtime_error("missing replay configuration");
+    ebc::acquisition::UnfilteredRingBuffer ring(history, 16 << 20);
+    ebc::recording::TriggeredWindowRecorder recorder(ring, {10'000, 0, pre, post});
+    ScientificAsyncWriter writer(output, 1280, 720, 1024, 64 << 20, 1);
+    const auto require_write = [&](bool queued) {
+        if (!queued) throw std::runtime_error("replay writer failed: " + writer.error());
+    };
+    const auto write_windows = [&](auto windows) {
+        for (auto &window : windows) require_write(writer.try_window(std::move(window)));
+    };
+    char command;
+    std::uint64_t segment = 0;
+    while (std::cin >> command) {
+        if (command == 'S') {
+            std::uint64_t source;
+            std::cin >> segment >> source;
+            require_write(writer.try_begin_segment(segment, 0, segment * 2'000'000, source));
+        } else if (command == 'B') {
+            BlockMetadata meta;
+            std::size_t count;
+            std::cin >> meta.sequence >> meta.first_event_index >> meta.software_coverage_begin_us
+                     >> meta.software_coverage_end_us >> count;
+            meta.segment = segment;
+            meta.sensor_width = 1280;
+            meta.sensor_height = 720;
+            std::vector<Event> events(count);
+            for (auto &event : events) {
+                unsigned polarity;
+                std::cin >> event.camera_us >> event.x >> event.y >> polarity;
+                event.polarity = static_cast<std::uint8_t>(polarity);
+            }
+            if (!std::cin) throw std::runtime_error("invalid replay block");
+            if (!ring.append(std::make_shared<const EventBlock>(meta, std::move(events))))
+                throw std::runtime_error("replay ring rejected a block");
+        } else if (command == 'T') {
+            std::uint64_t id;
+            std::int64_t time;
+            std::cin >> id >> time;
+            recorder.trigger(id, segment, time);
+        } else if (command == 'W') {
+            std::int64_t end;
+            std::cin >> end;
+            write_windows(recorder.complete_through(segment, end));
+        } else if (command == 'E') {
+            std::int64_t end;
+            std::uint64_t source;
+            unsigned reason;
+            std::cin >> end >> source >> reason;
+            write_windows(recorder.terminate_segment(segment, end,
+                static_cast<ebc::recording::WindowTermination>(reason)));
+            require_write(writer.try_end_segment(segment, source));
+        } else throw std::runtime_error("invalid replay command");
+        if (!std::cin) throw std::runtime_error("truncated replay command");
+    }
+    require_write(writer.close());
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -63,9 +124,13 @@ int main(int argc, char **argv) {
         if (argc < 2 || argc > 3) {
             throw std::runtime_error(
                 "usage: scientific_async_writer_demo OUTPUT "
-                "[--overload|--abort|--continuous]");
+                "[--overload|--abort|--continuous|--replay-windows]");
         }
         const std::string mode = argc == 3 ? argv[2] : "";
+        if (mode == "--replay-windows") {
+            replay_windows(argv[1]);
+            return EXIT_SUCCESS;
+        }
         if (!mode.empty() && mode != "--overload" && mode != "--abort" &&
             mode != "--continuous") {
             throw std::runtime_error("unknown asynchronous writer demo mode");

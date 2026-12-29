@@ -133,10 +133,9 @@ public:
         Command command;
         command.type = CommandType::WindowMetadata;
         window.slices.clear();
+        window.pins.clear();
         command.window = std::move(window);
-        command.bytes = sizeof(Command) +
-                        command.window.candidate_ids.capacity() *
-                            sizeof(std::uint64_t);
+        command.bytes = referenced_bytes(command.window);
         return try_push(std::move(command));
     }
 
@@ -283,7 +282,19 @@ private:
         std::unordered_set<const acquisition::EventBlock *> unique;
         std::size_t bytes = sizeof(Command) +
                             window.candidate_ids.capacity() * sizeof(std::uint64_t) +
-                            window.slices.capacity() * sizeof(EventSlice);
+                            window.slices.capacity() * sizeof(EventSlice) +
+                            window.missing_coverage.capacity() * sizeof(MaterializedTriggerWindow::MissingCoverage) +
+                            window.pins.capacity() * sizeof(acquisition::PinnedWindow);
+        for (const auto &pin : window.pins) {
+            bytes += pin.blocks.capacity() * sizeof(acquisition::EventBlockRef) +
+                     pin.gaps.capacity() * sizeof(acquisition::RingGap);
+            for (const auto &block : pin.blocks) {
+                if (!unique.insert(block.get()).second) continue;
+                if (block->storage_bytes() > std::numeric_limits<std::size_t>::max() - bytes)
+                    return std::numeric_limits<std::size_t>::max();
+                bytes += block->storage_bytes();
+            }
+        }
         for (const auto &slice : window.slices) {
             if (slice.block && unique.insert(slice.block.get()).second) {
                 if (slice.block->storage_bytes() >
@@ -463,12 +474,22 @@ private:
             window.source_range_known
                 ? static_cast<std::int64_t>(window.last_source_index_exclusive)
                 : -1;
-        writer_->add_trigger_window(
+        const auto window_row = writer_->add_trigger_window(
             window.segment, window.begin_camera_us,
             window.end_camera_us_exclusive,
             window.available_end_camera_us_exclusive, first_source, last_source,
             integrity_flags, static_cast<std::int64_t>(window.termination),
             static_cast<std::int64_t>(window.candidate_ids.size()));
+        for (const auto id : window.candidate_ids) writer_->add_window_candidate(window_row, id);
+        const auto signed_source = [](const auto &index) -> std::int64_t {
+            if (!index) return -1;
+            if (*index > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+                throw std::overflow_error("missing source index exceeds HDF5 representation");
+            return static_cast<std::int64_t>(*index);
+        };
+        for (const auto &missing : window.missing_coverage)
+            writer_->add_missing_coverage(window_row, missing.begin_us, missing.end_us,
+                signed_source(missing.first_source), signed_source(missing.end_source));
 
         if (include_events) {
             for (const auto &slice : window.slices) {

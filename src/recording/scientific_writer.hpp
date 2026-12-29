@@ -102,6 +102,13 @@ public:
             *file_, "detections/event_ranges", H5T_NATIVE_LLONG, 256);
         windows_ = std::make_unique<Table<std::int64_t, 9>>(
             *file_, "detections/windows", H5T_NATIVE_LLONG, 256);
+        window_candidates_ = std::make_unique<Table<std::int64_t, 2>>(
+            *file_, "detections/window_candidates", H5T_NATIVE_LLONG, 256);
+        missing_coverage_ = std::make_unique<Table<std::int64_t, 5>>(
+            *file_, "detections/missing_coverage", H5T_NATIVE_LLONG, 256);
+        file_->attr("/detections", "window_candidate_columns", "window_row candidate_id");
+        file_->attr("/detections", "missing_coverage_columns",
+                    "window_row begin_camera_us end_camera_us_exclusive first_missing_source end_missing_source_exclusive");
         // Configuration strings remain attributes so an empty valid file still
         // exposes every required group without inventing numeric rows.
         file_->attr("/camera/configuration", "current_json", "{}");
@@ -314,7 +321,7 @@ public:
                       to_i64(first_source_index), to_i64(last_source_index_exclusive)});
     }
 
-    void add_trigger_window(std::uint64_t segment,
+    std::uint64_t add_trigger_window(std::uint64_t segment,
                             std::int64_t requested_begin_camera_us,
                             std::int64_t requested_end_camera_us_exclusive,
                             std::int64_t available_end_camera_us_exclusive,
@@ -341,6 +348,16 @@ public:
                        available_end_camera_us_exclusive, first_source_index,
                        last_source_index_exclusive, integrity_flags,
                        termination_code, candidate_count});
+        return window_count_++;
+    }
+
+    void add_window_candidate(std::uint64_t window, std::uint64_t candidate) {
+        window_candidates_->add({to_i64(window), to_i64(candidate)});
+    }
+
+    void add_missing_coverage(std::uint64_t window, std::int64_t begin, std::int64_t end,
+                              std::int64_t first_missing, std::int64_t end_missing) {
+        missing_coverage_->add({to_i64(window), begin, end, first_missing, end_missing});
     }
 
     void set_camera_configuration(const std::string &json) {
@@ -543,6 +560,8 @@ private:
     }
 
     void close_tables() {
+        missing_coverage_->close();
+        window_candidates_->close();
         windows_->close();
         ranges_->close();
         candidates_->close();
@@ -585,6 +604,9 @@ private:
     std::unique_ptr<Table<std::int64_t, 8>> candidates_;
     std::unique_ptr<Table<std::int64_t, 5>> ranges_;
     std::unique_ptr<Table<std::int64_t, 9>> windows_;
+    std::unique_ptr<Table<std::int64_t, 2>> window_candidates_;
+    std::unique_ptr<Table<std::int64_t, 5>> missing_coverage_;
+    std::uint64_t window_count_{0};
     std::vector<std::array<std::uint16_t, 3>> packed_;
     std::vector<SegmentState> segment_states_;
     std::vector<std::int64_t> camera_configuration_revisions_;
