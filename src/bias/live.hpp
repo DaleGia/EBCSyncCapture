@@ -124,7 +124,13 @@ public:
     }
 
     void start() {
-        worker_ = std::thread([this] { loop(); });
+        std::int64_t opened;
+        {
+            std::lock_guard<std::mutex> guard(count_mutex_);
+            on_ = off_ = 0;
+            opened = monotonic_now_ns();
+        }
+        worker_ = std::thread([this, opened] { loop(opened); });
     }
 
     void stop() noexcept {
@@ -147,9 +153,8 @@ public:
     }
 
 private:
-    void loop() noexcept {
+    void loop(std::int64_t last) noexcept {
         try {
-            auto last = monotonic_now_ns();
             while (true) {
                 {
                     std::unique_lock<std::mutex> guard(wait_mutex_);
