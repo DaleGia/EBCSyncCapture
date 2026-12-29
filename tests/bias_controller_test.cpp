@@ -1,4 +1,5 @@
 #include "bias/controller.hpp"
+#include "processing/live_science.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -114,6 +115,28 @@ Diagnostic feed(Controller &controller, MockHardware &hardware,
 } // namespace
 
 int main() {
+    {
+        MockHardware hardware;
+        Controller controller(hardware, fast_config());
+        controller.set_mode(Mode::AutoTrack);
+        ebc::detection::Profile profile;
+        profile.minimum_neighbours = 1;
+        profile.minimum_cluster_events = 2;
+        profile.minimum_unique_pixels = 2;
+        ebc::processing::LiveSciencePipeline pipeline(50'000, 1 << 20, profile, 0, 0);
+        auto sample = make_sample(100'000'000, 2'000'000);
+        require(!pipeline.take_transient_inhibition(), "no inhibition before detection");
+        pipeline.consume(std::make_shared<const ebc::acquisition::EventBlock>(
+            ebc::acquisition::BlockMetadata{0, 0, 0, 0, 10'000, 100'000'000, 8, 8},
+            std::vector<ebc::acquisition::Event>{{0, 0, 0, 1}, {1, 1, 0, 1},
+                                                 {2, 1, 1, 1}, {10'000, 7, 7, 0}}));
+        sample.astronomical_transient = pipeline.take_transient_inhibition();
+        const auto diagnostic = controller.update(sample);
+        require(sample.astronomical_transient && diagnostic.inhibited &&
+                    diagnostic.inhibition_reason == "scientific_or_pointing_transient" &&
+                    hardware.writes == 0 && !pipeline.take_transient_inhibition(),
+                "a confirmed detector candidate inhibits the next bias iteration exactly once");
+    }
     {
         MockHardware hardware;
         hardware.capabilities["bias_diff_on"].direction_verified = false;

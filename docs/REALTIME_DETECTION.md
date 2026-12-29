@@ -46,8 +46,10 @@ scientific recordings.
 The timestamp surface uses fixed memory proportional to sensor area. At
 1280x720 with radius 2, its padded `int64` timestamp array is about 7.45 MB.
 Supported events in the active bin have a configurable hard count limit. An
-overflow throws an explicit detection error; it never silently drops some
-supported events and continues with an apparently valid candidate set.
+overflow throws an explicit detection error, discards the incomplete bin, and
+clears timestamp support. Bins touched by the unprocessed callback remainder
+are suppressed before detection resumes with fresh support. A bin whose
+exclusive endpoint cannot be represented is also rejected.
 
 Profiles reject invalid radii, time windows, polarities, bin origins, and
 budgets. Geometry initialization also rejects impossible distinct-neighbour or
@@ -59,7 +61,9 @@ surface holds a stable reference to its internal hot-pixel mask.
 
 `tests/spatiotemporal_detector_test.cpp` compares the timestamp surface with a
 small brute-force reference over deterministic randomized events for ON, OFF,
-and both polarities. It separately checks sensor edges, repeated pixels,
+and both polarities. A separate quadratic event-graph reference checks complete
+candidate records and original block tuples for three callback partitions and
+all three polarity settings. It separately checks sensor edges, repeated pixels,
 inclusive timestamps, hot pixels, sparse clusters, callback splits, bin
 crossings, timing resets, queue gaps, source onset, multiplicity, and explicit
 budget failure. It also verifies that the original event tuples are unchanged.
@@ -122,10 +126,29 @@ cmake --build build-release --target ebc_detection_bench
 build-release/ebc_detection_bench 2000000
 ```
 
+A follow-up Release run used ten million events per rate in separate processes
+and measured peak process RSS with `/usr/bin/time`. Maximum detector-call time
+includes the final flush. The generator and immutable block allocation are
+included in the throughput measurement. This is uniform synthetic background.
+
+| Synthetic input | Processing | Maximum detector call | Peak RSS |
+|---:|---:|---:|---:|
+| 1 MEv/s | 30.914 MEv/s | 5.255 ms | 11,332 KiB |
+| 5 MEv/s | 33.454 MEv/s | 2.902 ms | 11,352 KiB |
+| 10 MEv/s | 29.582 MEv/s | 2.740 ms | 11,468 KiB |
+| 20 MEv/s | 22.332 MEv/s | 2.871 ms | 11,892 KiB |
+
+Repeat an isolated rate with `/usr/bin/time -f 'peak_rss_kib=%M'
+build-release/ebc_detection_bench 10000000 20`.
+
 ## Remaining integration
 
-The live application still needs profile selection/editing (#12), candidate
-inhibition wiring to the automatic bias controller (#13), lunar multi-window
+The pipeline coalesces confirmed candidates until the next bias sample on its
+worker. The integration test feeds this signal into the Auto Track controller
+and verifies that the iteration performs no bias writes. Live automatic writes
+and their hardware calibration are tracked in #13.
+
+The live application still needs profile selection/editing (#12), lunar multi-window
 confirmation (#16), meteor association (#17), GUI presentation, and optical
 plus RAW validation. The live worker now publishes ordered segment, candidate,
 and complete unfiltered-window commands through a bounded fail-closed HDF5

@@ -271,6 +271,16 @@ public:
                 throw std::invalid_argument("event precedes detection bin origin");
             }
             const auto bin = (event.camera_us - profile_.bin_origin_us) / profile_.bin_us;
+            if (bin >= (std::numeric_limits<std::int64_t>::max() - profile_.bin_origin_us) /
+                           profile_.bin_us) {
+                throw std::overflow_error("exclusive detection bin endpoint is unrepresentable");
+            }
+            if (rejected_bin_ && rejected_bin_->first == segment_) {
+                if (bin <= rejected_bin_->second) continue;
+                rejected_bin_.reset();
+            } else if (rejected_bin_) {
+                rejected_bin_.reset();
+            }
             if (!have_bin_ || bin != bin_number_) {
                 if (have_bin_ && bin < bin_number_) {
                     throw std::invalid_argument("detection bin moved backwards");
@@ -281,6 +291,13 @@ public:
             }
             if (surface_->accept(event)) {
                 if (supported_.size() >= profile_.maximum_supported_events_per_bin) {
+                    // The callback remainder will not be consumed. Keep the
+                    // failed bin suppressed and discard its incomplete support.
+                    const auto last_bin = (block->last_camera_us() - profile_.bin_origin_us) /
+                                          profile_.bin_us;
+                    rejected_bin_ = std::make_pair(segment_, last_bin);
+                    discard_partial_bin();
+                    surface_->reset();
                     throw std::overflow_error("supported-event detection budget exceeded");
                 }
                 supported_.push_back({event, metadata.first_event_index + index});
@@ -439,6 +456,7 @@ private:
     Sink sink_;
     std::optional<HotPixelMask> hot_pixels_;
     std::optional<TimestampSurface> surface_;
+    std::optional<std::pair<std::uint64_t, std::int64_t>> rejected_bin_;
     std::vector<Supported> supported_;
     Metrics metrics_;
     std::uint16_t width_{0};

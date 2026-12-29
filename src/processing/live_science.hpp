@@ -111,6 +111,12 @@ public:
     acquisition::RingMetrics ring_metrics() const { return ring_.metrics(); }
 
     std::uint64_t candidate_count() const noexcept { return candidate_count_; }
+    // The rate controller samples on the same worker after detector consume.
+    // Coalesce confirmed candidates until that sample so short flashes are
+    // not missed between controller ticks.
+    bool take_transient_inhibition() noexcept {
+        return std::exchange(transient_since_sample_, false);
+    }
     std::uint64_t completed_window_count() const noexcept {
         return completed_window_count_;
     }
@@ -141,6 +147,7 @@ private:
         }
         const auto id = next_candidate_id_++;
         ++candidate_count_;
+        transient_since_sample_ = true;
         // Arm scientific recovery before optional diagnostics. A logging/UI
         // sink failure must not prevent the unfiltered window from being pinned.
         recorder_.trigger(id, candidate.segment, candidate.last_us);
@@ -186,6 +193,7 @@ private:
     std::uint64_t ring_rejected_blocks_seen_{0};
     bool have_segment_{false};
     bool finished_{false};
+    bool transient_since_sample_{false};
 };
 
 } // namespace ebc::processing

@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 
@@ -66,7 +67,11 @@ Result run(std::uint64_t event_count, std::uint64_t input_rate) {
                 std::chrono::steady_clock::now() - consume_started).count());
         first_index += count;
     }
+    const auto flush_started = std::chrono::steady_clock::now();
     detector.flush();
+    maximum_consume_ms = std::max(maximum_consume_ms,
+        std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - flush_started).count());
     const auto elapsed = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - started).count();
     return {static_cast<double>(event_count) / elapsed / 1e6,
@@ -79,11 +84,15 @@ Result run(std::uint64_t event_count, std::uint64_t input_rate) {
 int main(int argc, char **argv) {
     try {
         std::uint64_t events = 2'000'000;
-        if (argc == 2) {
+        if (argc >= 2) {
             events = std::stoull(argv[1]);
-        } else if (argc != 1) {
-            throw std::invalid_argument("usage: ebc_detection_bench [events-per-rate]");
         }
+        if (argc > 3) throw std::invalid_argument("usage: ebc_detection_bench [events-per-rate [rate-mev-s]]");
+        const std::optional<std::uint64_t> selected_rate = argc == 3
+            ? std::optional<std::uint64_t>(std::stoull(argv[2])) : std::nullopt;
+        if (selected_rate && *selected_rate != 1 && *selected_rate != 5 &&
+            *selected_rate != 10 && *selected_rate != 20)
+            throw std::invalid_argument("rate-mev-s must be 1, 5, 10 or 20");
         if (events < 1 || events > 100'000'000) {
             throw std::invalid_argument("events-per-rate outside safe benchmark bounds");
         }
@@ -91,6 +100,7 @@ int main(int argc, char **argv) {
                      "\tmax_consume_ms\tsupported\tcandidates\n";
         for (const std::uint64_t input_rate : {1'000'000ULL, 5'000'000ULL,
                                                10'000'000ULL, 20'000'000ULL}) {
+            if (selected_rate && input_rate != *selected_rate * 1'000'000) continue;
             const auto result = run(events, input_rate);
             std::cout << input_rate / 1e6 << '\t' << events << '\t'
                       << std::fixed << std::setprecision(3)

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -77,9 +78,115 @@ std::vector<Candidate> detect(const std::vector<Event> &events,
     return candidates;
 }
 
+// Intentionally quadratic reference over the original events. Neighbour
+// support scans prior events, and components use pairwise event distances.
+std::vector<Candidate> brute_force(const std::vector<Event> &events,
+                                  const Profile &p, const HotPixelMask &mask) {
+    const auto distance_squared = [](const Event &a, const Event &b) {
+        const int dx = int(a.x) - b.x, dy = int(a.y) - b.y;
+        return dx * dx + dy * dy;
+    };
+    const auto eligible = [&](const Event &e) {
+        return !mask.contains(e.x, e.y) &&
+               (p.polarity == Polarity::Both || e.polarity == static_cast<int>(p.polarity));
+    };
+    std::map<std::int64_t, std::vector<std::size_t>> bins;
+    for (std::size_t i = 0; i < events.size(); ++i) {
+        const auto &event = events[i];
+        if (!eligible(event)) continue;
+        std::set<std::pair<int, int>> neighbours;
+        for (std::size_t j = 0; j < i; ++j) {
+            const auto &before = events[j];
+            const auto distance = distance_squared(event, before);
+            if (eligible(before) && distance > 0 && distance <= p.support_radius_px * p.support_radius_px &&
+                event.camera_us - before.camera_us <= p.support_lookback_us)
+                neighbours.emplace(before.x, before.y);
+        }
+        if (neighbours.size() >= p.minimum_neighbours)
+            bins[(event.camera_us - p.bin_origin_us) / p.bin_us].push_back(i);
+    }
+    std::vector<Candidate> result;
+    for (const auto &[bin, members] : bins) {
+        std::set<std::size_t> unseen(members.begin(), members.end());
+        while (!unseen.empty()) {
+            std::vector<std::size_t> component{*unseen.begin()};
+            unseen.erase(unseen.begin());
+            for (std::size_t i = 0; i < component.size(); ++i) {
+                for (auto next = unseen.begin(); next != unseen.end();) {
+                    if (distance_squared(events[component[i]], events[*next]) <= p.cluster_radius_px * p.cluster_radius_px) {
+                        component.push_back(*next);
+                        next = unseen.erase(next);
+                    } else ++next;
+                }
+            }
+            std::set<std::pair<int, int>> pixels;
+            std::size_t x = 0, y = 0, on = 0;
+            for (const auto index : component) {
+                const auto &e = events[index];
+                pixels.emplace(e.x, e.y);
+                x += e.x;
+                y += e.y;
+                on += e.polarity;
+            }
+            const auto count = component.size();
+            if (count < p.minimum_cluster_events || pixels.size() < p.minimum_unique_pixels) continue;
+            const auto [first, last] = std::minmax_element(component.begin(), component.end());
+            const auto begin_us = p.bin_origin_us + bin * p.bin_us;
+            result.push_back({0, bin, begin_us, begin_us + p.bin_us,
+                events[*first].camera_us, events[*last].camera_us, *first,
+                double(x) / count, double(y) / count, count, pixels.size(), on, count - on,
+                double(count), p.id, p.revision,
+                bin == (events.back().camera_us - p.bin_origin_us) / p.bin_us});
+        }
+    }
+    return result;
+}
+
 } // namespace
 
 int main() {
+    {
+        std::vector<Event> events;
+        std::uint64_t random = 42;
+        for (std::size_t i = 0; i < 420; ++i) {
+            random = random * 6364136223846793005ULL + 1;
+            const auto corner = i % 2 == 0 ? 0 : 5;
+            events.push_back({7 + static_cast<std::int64_t>(i / 4),
+                static_cast<std::uint16_t>(corner + (random >> 24) % 3),
+                static_cast<std::uint16_t>(corner + (random >> 32) % 3),
+                static_cast<std::uint8_t>((random >> 41) & 1)});
+        }
+        for (auto polarity : {Polarity::Both, Polarity::On, Polarity::Off}) {
+            auto p = profile();
+            p.polarity = polarity;
+            p.bin_origin_us = 7;
+            p.bin_us = 11;
+            HotPixelMask mask(8, 8);
+            mask.set(7, 7);
+            auto expected = brute_force(events, p, mask);
+            require(expected.size() > 5, "reference exercises multiple populated components");
+            for (std::size_t stride : {1, 13, 420}) {
+                std::vector<Candidate> actual;
+                SpatiotemporalDetector detector(p, [&](const Candidate &c) { actual.push_back(c); }, mask);
+                for (std::size_t i = 0, sequence = 0; i < events.size(); i += stride, ++sequence) {
+                    const auto input = block(0, sequence, i, events, i, std::min(i + stride, events.size()));
+                    detector.consume(input);
+                    for (std::size_t j = 0; j < input->events().size(); ++j) {
+                        const auto &a = input->events()[j], &b = events[i + j];
+                        require(a.camera_us == b.camera_us && a.x == b.x && a.y == b.y && a.polarity == b.polarity,
+                                "detector leaves original block tuples unchanged");
+                    }
+                }
+                detector.flush();
+                const auto order = [](const Candidate &a, const Candidate &b) {
+                    return a.first_source_index < b.first_source_index;
+                };
+                std::sort(expected.begin(), expected.end(), order);
+                std::sort(actual.begin(), actual.end(), order);
+                require(actual == expected, "complete candidate stream matches independent event-graph reference");
+            }
+        }
+    }
     {
         std::uint64_t random = 17;
         std::vector<Event> events;
@@ -228,7 +335,10 @@ int main() {
     {
         auto value = profile();
         value.maximum_supported_events_per_bin = 1;
-        SpatiotemporalDetector detector(value);
+        value.minimum_unique_pixels = 1;
+        value.minimum_cluster_events = 1;
+        std::vector<Candidate> candidates;
+        SpatiotemporalDetector detector(value, [&](const Candidate &c) { candidates.push_back(c); });
         bool overflow = false;
         try {
             detector.consume(block(0, 0, 0, clustered, 0, clustered.size()));
@@ -236,6 +346,15 @@ int main() {
             overflow = true;
         }
         require(overflow, "supported-event overload is explicit rather than silently lossy");
+        detector.flush();
+        require(candidates.empty() && detector.metrics().discarded_partial_bins == 1,
+                "budget overflow cannot publish a partial candidate on flush");
+        const std::vector<Event> recovery{{6, 0, 0, 1}, {7, 1, 0, 1}, {8, 0, 1, 1},
+                                          {100, 0, 0, 1}, {101, 1, 0, 1}, {102, 0, 1, 1}};
+        detector.consume(block(0, 1, clustered.size(), recovery, 0, recovery.size()));
+        detector.flush();
+        require(candidates.size() == 1 && candidates.front().bin_number == 1,
+                "detector skips the invalid bin and resumes with fresh support in the next bin");
     }
 
     return 0;
