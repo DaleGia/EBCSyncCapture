@@ -28,6 +28,8 @@
 #include <metavision/sdk/driver/camera.h>
 #include "recording/raw_async_writer.hpp"
 #include "performance/live_snapshot.hpp"
+#include "bias/live.hpp"
+#include "profiles/application_settings.hpp"
 
 /*****************************************************************************/
 /*MACROS                                                             */
@@ -58,7 +60,12 @@ public:
              ebc::recording::ObservationMetadata observingMetadata = {},
              std::optional<std::filesystem::path> detectionProfile = std::nullopt,
              int hdf5Compression = 1, ebc::performance::LiveConfig performanceConfig = {},
-             ebc::performance::ValidationStalls validationStalls = {});
+             ebc::performance::ValidationStalls validationStalls = {},
+             std::optional<std::filesystem::path> biasCalibration = std::nullopt,
+             ebc::bias::Mode biasMode = ebc::bias::Mode::Manual,
+             std::optional<std::filesystem::path> pidLogPath = std::nullopt,
+             ebc::profiles::ApplicationSettings settings = {},
+             int validationUiDelayMs = 0);
 
 private:
     // Metavision::Camera cam; // create the camera
@@ -86,6 +93,7 @@ private:
     mutable std::mutex recordingAuditMutex;
     std::chrono::steady_clock::time_point nextDiskSpaceCheck{};
     ebc::recording::EventDigest recordingDigest;
+    std::mutex cameraBiasMutex;
     std::mutex cameraFaultMutex;
     std::string cameraFault;
     std::string recordingFailure;
@@ -214,7 +222,7 @@ private:
     bool start_recording(const std::string &path) override;
     bool stop_recording(const std::string &path) override;
     bool setBiasWithHistory(Metavision::I_LL_Biases &biases,
-                            const std::string &name, int value);
+                            const std::string &name, int value, ebc::bias::LiveController *control);
     void auditBlock(const ebc::acquisition::EventBlockRef &block) noexcept;
     void auditGnss(const GNSSSnapshot &snapshot) noexcept;
     void auditPps(std::int64_t cameraUs, std::int64_t receiptMonotonicNs,

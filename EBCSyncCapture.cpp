@@ -46,6 +46,9 @@
 #include "acquisition/decoded_source.hpp"
 #include "acquisition/ring_buffer.hpp"
 #include "GUIPerformanceWindow.hpp"
+#include "bias/live_config.hpp"
+#include "bias/diagnostic_log.hpp"
+#include "GUIBiasDiagnostics.hpp"
 #include <ctime>
 #include <unistd.h>
 #include <metavision/hal/facilities/i_hw_identification.h>
@@ -70,6 +73,12 @@ struct ApplicationOptions {
     ebc::recording::ObservationMetadata observing_metadata;
     std::optional<std::filesystem::path> detection_profile;
     ebc::performance::LiveConfig performance;
+    bool performance_explicit{false};
+    int validation_ui_delay_ms{0};
+    bool use_recording_settings{false};
+    std::optional<std::filesystem::path> bias_calibration;
+    std::optional<std::filesystem::path> pid_log;
+    ebc::bias::Mode bias_mode{ebc::bias::Mode::Manual};
     ebc::performance::ValidationStalls validation_stalls;
 };
 
@@ -92,12 +101,38 @@ ApplicationOptions parse_options(int argc, char **argv) {
             stall = std::chrono::milliseconds(duration);
             continue;
         }
+        if (argument == "--bias-calibration" || argument == "--bias-mode" || argument == "--pid-log") {
+            if (index + 1 >= argc) throw std::invalid_argument("missing bias option value");
+            const std::string value = argv[++index];
+            if (argument == "--bias-calibration") options.bias_calibration = value;
+            else if (argument == "--pid-log") options.pid_log = value;
+            else if (value == "manual") options.bias_mode = ebc::bias::Mode::Manual;
+            else if (value == "auto-tune") options.bias_mode = ebc::bias::Mode::AutoTune;
+            else if (value == "auto-track") options.bias_mode = ebc::bias::Mode::AutoTrack;
+            else throw std::invalid_argument("bias mode must be manual, auto-tune or auto-track");
+            continue;
+        }
+        if (argument == "--record-from-settings") {
+            options.use_recording_settings = true;
+            continue;
+        }
+        if (argument == "--validation-ui-delay-ms") {
+            if (index + 1 >= argc) throw std::invalid_argument("missing GUI validation delay");
+            const std::string value = argv[++index];
+            if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos)
+                throw std::invalid_argument("GUI validation delay must be an integer");
+            const auto number = std::stoll(value);
+            if (number < 1 || number > 300) throw std::invalid_argument("GUI validation delay is 1..300 ms");
+            options.validation_ui_delay_ms = static_cast<int>(number);
+            continue;
+        }
         if (argument == "--performance-config") {
             if (index + 1 >= argc)
                 throw std::invalid_argument("--performance-config requires a JSON file");
             const std::filesystem::path path = argv[++index];
             std::ifstream input(path);
             if (!input) throw std::runtime_error("cannot open performance configuration " + path.string());
+            options.performance_explicit = true;
             const auto config = nlohmann::json::parse(input);
             if (!config.is_object()) throw std::invalid_argument("performance configuration must be a JSON object");
             for (const auto &entry : config.items()) {
@@ -245,14 +280,52 @@ ApplicationOptions parse_options(int argc, char **argv) {
     }
     if (options.raw_cycle.count() && (!options.raw_recording_root || options.auto_exit.count() == 0))
         throw std::invalid_argument("RAW cycling requires --raw-recording-root and --auto-exit-ms");
-    if (options.hdf5_compression && !options.scientific_hdf5)
+    if (options.hdf5_compression && !options.scientific_hdf5 && !options.use_recording_settings)
         throw std::invalid_argument("--hdf5-compression requires an HDF5 recording mode");
-    if ((options.validation_stalls.science.count() || options.validation_stalls.writer.count()) &&
+    if ((options.validation_stalls.science.count() || options.validation_stalls.writer.count() ||
+         options.validation_ui_delay_ms) &&
         (options.auto_exit.count() == 0 || options.auto_exit.count() > 30'000))
         throw std::invalid_argument("validation stalls require --auto-exit-ms up to 30000");
     if (options.validation_stalls.writer.count() && !options.scientific_hdf5)
         throw std::invalid_argument("writer stall requires a scientific HDF5 recording mode");
+    if (options.bias_mode != ebc::bias::Mode::Manual && !options.bias_calibration)
+        throw std::invalid_argument("automatic bias mode requires a verified camera calibration");
+    if (options.use_recording_settings && (options.scientific_hdf5 || options.raw_recording_root))
+        throw std::invalid_argument("--record-from-settings cannot be combined with explicit recording destinations");
     return options;
+}
+
+void apply_recording_settings(ApplicationOptions &options,
+                              const ebc::profiles::ApplicationSettings &settings) {
+    if (!options.use_recording_settings) return;
+    if (!settings.error.empty()) throw std::invalid_argument(settings.error);
+    if (settings.launch_recording_mode == 0) {
+        options.start_preview = true;
+        return;
+    }
+    const std::filesystem::path root = settings.raw_directory;
+    if (root.empty() || !std::filesystem::is_directory(root))
+        throw std::invalid_argument("select an output directory before arming the saved recording mode");
+    if (settings.launch_recording_mode == 1 || settings.launch_recording_mode == 4)
+        options.raw_recording_root = root;
+    if (settings.launch_recording_mode >= 2) {
+        const auto started = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        options.scientific_hdf5 = root / ("EBC-" + std::to_string(started) + ".h5");
+        options.continuous_hdf5 = settings.launch_recording_mode == 2;
+        if (!options.hdf5_compression) options.hdf5_compression = settings.compression;
+    }
+}
+
+std::filesystem::path default_pid_log(std::int64_t started_ns) {
+    std::filesystem::path state;
+    if (const auto *xdg = std::getenv("XDG_STATE_HOME"); xdg && *xdg) state = xdg;
+    else if (const auto *home = std::getenv("HOME"); home && *home)
+        state = std::filesystem::path(home) / ".local" / "state";
+    else state = std::filesystem::current_path();
+    const auto directory = state / "EBCSyncCapture";
+    std::filesystem::create_directories(directory);
+    return directory / ("pid-" + std::to_string(started_ns) + "-" + std::to_string(::getpid()) + ".jsonl");
 }
 
 class LiveProcessing final {
@@ -276,6 +349,7 @@ public:
                    bool scientific_continuous, int hdf5_compression,
                    ebc::performance::LiveConfig performance,
                    ebc::performance::ValidationStalls validation_stalls,
+                   ebc::bias::LiveController *bias,
                    ebc::recording::ScientificWriterInitialMetadata
                        scientific_metadata,
                    std::function<void(std::uint64_t)> timing_segment_sink,
@@ -291,6 +365,8 @@ public:
           ring_(required_history_us, ring_bytes),
           scientific_continuous_(scientific_continuous),
           performance_config_(performance),
+          overload_policy_(performance.policy),
+          bias_(bias),
           science_test_stall_(validation_stalls.science),
           scientific_path_(scientific_output),
           timing_segment_sink_(std::move(timing_segment_sink)),
@@ -315,7 +391,9 @@ public:
               }
               segment_span_us_.store(block->last_camera_us() - trigger_segment_origin_us_,
                                      std::memory_order_relaxed);
-              science_queue_.try_push(block);
+              if (bias_) bias_->observe(block);
+              if (science_queue_.try_push(block) != ebc::acquisition::PushResult::Accepted && bias_)
+                  bias_->transient();
               if (preview_enabled_.load(std::memory_order_relaxed) &&
                   !preview_shed_.load(std::memory_order_relaxed)) {
                   preview_queue_.try_push(block);
@@ -330,6 +408,7 @@ public:
               pool_losses_.record(gap.metadata, gap.event_count, gap.first_camera_us,
                                   gap.last_camera_us, ebc::acquisition::RejectionReason::PoolExhausted);
               if (raw_gap_sink_) raw_gap_sink_();
+              if (bias_) bias_->transient();
               segment_span_us_.store(gap.last_camera_us - trigger_segment_origin_us_,
                                      std::memory_order_relaxed);
               monitor_.observe(ebc::performance::Stage::Received,
@@ -382,6 +461,7 @@ public:
 
     void stream_heartbeat() noexcept {
         heartbeat_ns_.store(monotonic_now_ns(), std::memory_order_relaxed);
+        if (bias_) bias_->heartbeat();
     }
 
     struct RawStatus {
@@ -478,6 +558,17 @@ public:
         std::lock_guard<std::mutex> guard(frame_mutex_);
         frame_generator_.set_accumulation_time_us(accumulation_us);
     }
+
+    void set_preview_fps(std::uint32_t fps) {
+        std::lock_guard<std::mutex> guard(frame_mutex_);
+        frame_generator_.set_fps(fps);
+    }
+
+    void set_policy(ebc::performance::OverloadPolicy policy) noexcept {
+        overload_policy_.store(policy);
+    }
+
+    auto policy() const noexcept { return overload_policy_.load(); }
 
     void stop() noexcept {
         bool expected = false;
@@ -688,6 +779,13 @@ private:
             scientific_path_->string() + ".partial", filesystem_error) : 0;
         if (filesystem_error) hdf5_bytes = 0;
         const auto bytes = raw.written_bytes + hdf5_bytes;
+        snapshot.output_bytes = bytes;
+        if (active && (recording_started_ns_ == 0 || (raw_active && !scientific_writer_ &&
+                                                     raw_status.session != previous_disk_raw_session_)))
+            recording_started_ns_ = now;
+        if (!active) recording_started_ns_ = 0;
+        if (recording_started_ns_ != 0) snapshot.recorded_seconds = (now - recording_started_ns_) / 1e9;
+        snapshot.candidates = live_candidates_.load();
         const auto cpu = std::clock();
         if (previous_performance_ns_ > 0 && now > previous_performance_ns_) {
             const auto seconds = (now - previous_performance_ns_) / 1e9;
@@ -736,7 +834,8 @@ private:
             fill(snapshot.hdf5) < config.queue_threshold[0] &&
             (!writer.oldest_monotonic_ns ||
              now - *writer.oldest_monotonic_ns < config.lag_threshold_us[1] * 1000);
-        const auto actions = choose_actions(performance_config_.policy, snapshot.metrics,
+        if (bias_) bias_->overload(science_critical_ && !failed && !snapshot.metrics.stream_stalled);
+        const auto actions = choose_actions(policy(), snapshot.metrics,
                                             science_critical_, fallback_feasible);
         const bool old_preview = preview_shed_.exchange(actions.shed_preview);
         skip_detection_.store(actions.skip_detection && old_preview);
@@ -849,7 +948,9 @@ private:
                         log_overload_change(block, skip ? 1 : 0);
                     }
                     science_pipeline_->consume(block, skip);
+                    if (bias_ && science_pipeline_->take_transient_inhibition()) bias_->transient();
                     skipped_detection_bins_.store(science_pipeline_->skipped_detection_bins());
+                    live_candidates_.store(science_pipeline_->candidate_count(), std::memory_order_relaxed);
                 } else {
                     update_writer_segment(block);
                     ring_.append(block);
@@ -899,7 +1000,8 @@ private:
         if (has_scientific_writer() && !scientific_writer_->try_overload_change({
                 static_cast<std::int64_t>(meta.segment), block->first_camera_us(),
                 static_cast<std::int64_t>(meta.first_event_index), meta.receipt_monotonic_ns,
-                static_cast<std::int64_t>(performance_config_.policy), action, 1}))
+                static_cast<std::int64_t>(action == 2 ? ebc::performance::OverloadPolicy::Preserve :
+                    ebc::performance::OverloadPolicy::Realtime), action, 1}))
             throw std::runtime_error("scientific writer rejected an overload transition");
     }
 
@@ -1048,6 +1150,8 @@ private:
     ebc::acquisition::UnfilteredRingBuffer ring_;
     const bool scientific_continuous_;
     const ebc::performance::LiveConfig performance_config_;
+    std::atomic<ebc::performance::OverloadPolicy> overload_policy_;
+    ebc::bias::LiveController *const bias_;
     std::chrono::milliseconds science_test_stall_;
     std::int64_t science_start_ns_{0};
     const std::optional<std::filesystem::path> scientific_path_;
@@ -1076,12 +1180,14 @@ private:
     std::atomic<std::int64_t> heartbeat_ns_{-1};
     std::atomic<std::int64_t> segment_span_us_{0};
     std::atomic<std::uint64_t> skipped_detection_bins_{0};
+    std::atomic<std::uint64_t> live_candidates_{0};
     std::uint64_t processed_events_{0};
     std::uint64_t observed_written_{0};
     std::uint64_t last_raw_session_{0};
     std::uint64_t previous_disk_raw_session_{0};
     std::uint64_t previous_disk_bytes_{0};
     std::int64_t previous_performance_ns_{0};
+    std::int64_t recording_started_ns_{0};
     std::int64_t peak_sampled_lag_us_{0};
     std::clock_t previous_cpu_{0};
     bool science_critical_{false};
@@ -1146,11 +1252,21 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
                          ebc::recording::ObservationMetadata observingMetadata,
                          std::optional<std::filesystem::path> detectionProfile,
                          int hdf5Compression, ebc::performance::LiveConfig performanceConfig,
-                         ebc::performance::ValidationStalls validationStalls)
+                         ebc::performance::ValidationStalls validationStalls,
+                         std::optional<std::filesystem::path> biasCalibration,
+                         ebc::bias::Mode biasMode,
+                         std::optional<std::filesystem::path> pidLogPath,
+                         ebc::profiles::ApplicationSettings settings,
+                         int validationUiDelayMs)
 {
     this->observingMetadata = std::move(observingMetadata);
     this->rawReserveBytes = rawReserveBytes;
     this->rawCycle = rawCycle;
+    this->accumulationTimeUs = settings.preview_window_us;
+    this->fps = settings.preview_fps;
+    this->controlScreen.tabs->setActiveTab(settings.selected_tab);
+    if (!settings.raw_directory.empty() && std::filesystem::is_directory(settings.raw_directory))
+        this->controlScreen.capture->saveLocation->setValue(settings.raw_directory);
     // GPSD updates only the thread-safe model. NanoGUI widgets are refreshed by
     // EBCControlScreen on the UI thread. A generic GPSD TPV timestamp is not
     // assumed to identify a PPS epoch.
@@ -1166,9 +1282,37 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
         if (this->cameraFault.empty()) this->cameraFault = error.what();
     });
     auto *biases = this->camera.get_device().get_facility<Metavision::I_LL_Biases>();
-    if (biases == nullptr)
-    {
-        throw std::runtime_error("camera does not expose the low-level bias facility");
+    if (!biases && biasCalibration)
+        throw std::runtime_error("this camera does not expose the contrast bias facility");
+    const auto calibration = biasCalibration ? ebc::bias::LiveCalibration::load(*biasCalibration,
+        camera.get_camera_configuration().serial_number) : ebc::bias::LiveCalibration{};
+    std::unique_ptr<ebc::bias::MetavisionHardware> bias_hardware;
+    std::unique_ptr<ebc::bias::DiagnosticLog> pid_log;
+    std::unique_ptr<ebc::bias::LiveController> live_bias;
+    if (biases) {
+        bias_hardware = std::make_unique<ebc::bias::MetavisionHardware>(*biases, calibration.directions);
+        const auto header = ebc::bias::log_header(calibration.controller, *bias_hardware,
+                                                  camera.get_camera_configuration().serial_number);
+        const auto log_path = pidLogPath ? *pidLogPath :
+            default_pid_log(header.at("started_utc_ns").get<std::int64_t>());
+        pid_log = std::make_unique<ebc::bias::DiagnosticLog>(log_path, header);
+        this->observingMetadata.pid_diagnostic_log = pid_log->path().string();
+        std::cout << "PID diagnostic log " << pid_log->path() << '\n';
+        live_bias = std::make_unique<ebc::bias::LiveController>(*bias_hardware,
+            this->cameraBiasMutex, calibration.controller, calibration.overload_target_eps,
+            [this] { return this->camera.is_running(); },
+            [log = pid_log.get()](const auto &iteration) { log->append(ebc::bias::iteration_row(iteration)); },
+            [log = pid_log.get()](const auto &result) {
+                nlohmann::json readback = nlohmann::json::object();
+                for (const auto &[name, value] : result.readback)
+                    readback[name] = ebc::bias::optional_value(value);
+                log->append({{"type", "restore"}, {"requested", result.requested}, {"readback", readback},
+                             {"success", result.succeeded}, {"monotonic_ns", ebc::bias::monotonic_now_ns()}});
+                std::cerr << (result.succeeded ? "Original contrast bias readback verified"
+                                              : "Original contrast bias restore failed") << '\n';
+            });
+        if (!live_bias->request_mode(biasMode))
+            throw std::invalid_argument("automatic bias mode requires calibrated limits covering the current settings");
     }
 
     /* Setup the way to generate the display of the frames */
@@ -1186,13 +1330,24 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
     const auto width = static_cast<std::uint16_t>(camera.geometry().width());
     const auto height = static_cast<std::uint16_t>(camera.geometry().height());
     const auto history = LiveProcessing::required_history_us;
-    const auto initial = detectionProfile ? ebc::profiles::load(*detectionProfile, width, height, history)
-                                          : ebc::profiles::defaults().front();
+    auto initial = ebc::profiles::defaults().front();
+    if (detectionProfile) initial = ebc::profiles::load(*detectionProfile, width, height, history);
+    else if (!settings.detection_profile.is_null()) {
+        try {
+            auto saved = ebc::profiles::from_json(settings.detection_profile);
+            ebc::profiles::validate(saved, width, height, history);
+            initial = std::move(saved);
+        } catch (const std::exception &error) {
+            settings.error = std::string("Saved profile: ") + error.what();
+        }
+    }
     const bool detectionEnabled = startDetection || (scientificOutput && !continuousHdf5);
     ebc::profiles::LiveProfiles profiles(initial, width, height, history);
     auto *profile_window = new GUIProfilesWindow(this->controlScreen, profiles, width, height,
                                                  history, detectionEnabled);
-    auto *profile_button = new nanogui::Button(this->controlScreen.capture, "Detection profiles");
+    auto *profile_status = new nanogui::Label(this->controlScreen.detection,
+        detectionEnabled ? initial.name : "Detection disabled for this launch");
+    auto *profile_button = new nanogui::Button(this->controlScreen.detection, "Detection profiles");
     profile_button->setCallback([profile_window] { profile_window->open(); });
     this->controlScreen.controlScreen->performLayout();
     this->detectionConfiguration = nlohmann::json{{"enabled", detectionEnabled},
@@ -1201,7 +1356,7 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
         static_cast<std::uint16_t>(camera.geometry().width()),
         static_cast<std::uint16_t>(camera.geometry().height()), frame_gen,
         this->isTransmissionEnabled, startDetection, scientificOutput,
-        continuousHdf5, hdf5Compression, performanceConfig, validationStalls,
+        continuousHdf5, hdf5Compression, performanceConfig, validationStalls, live_bias.get(),
         [&] {
             ebc::recording::ScientificWriterInitialMetadata metadata;
             const auto &configuration = camera.get_camera_configuration();
@@ -1238,34 +1393,176 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
             if (this->rawWriter && this->recordingAudit)
                 this->recordingAudit->try_profile_revision(revision);
         });
-    auto *performance_status = new nanogui::Label(this->controlScreen.capture, "Performance initialising");
-    auto *performance_button = new nanogui::Button(this->controlScreen.capture, "Performance");
-    auto *performance_window = new nanogui::Window(this->controlScreen.controlScreen, "Performance");
-    performance_window->setPosition({12, 100});
-    performance_window->setLayout(new nanogui::GroupLayout());
+    auto *capture_summary = new nanogui::Label(this->controlScreen.capture,
+        scientificOutput ? (continuousHdf5 ? "Continuous HDF5" : "Triggered HDF5") : "Native RAW available");
+    auto *capture_stats = new nanogui::Label(this->controlScreen.capture, "0 s  |  0 MB  |  0 candidates");
+    auto *performance_status = this->controlScreen.performanceStatus;
+    auto *performance_window = this->controlScreen.performance;
     std::array<nanogui::Label *, 8> performance_rows{};
     for (auto &row : performance_rows) {
         row = new nanogui::Label(performance_window, "Waiting for acquisition telemetry");
-        row->setFixedWidth(540);
+        row->setFixedWidth(570);
     }
-    auto *close_performance = new nanogui::Button(performance_window, "Close");
-    close_performance->setCallback([performance_window] { performance_window->setVisible(false); });
-    performance_button->setCallback([performance_window] { performance_window->setVisible(true); });
-    performance_window->setVisible(false);
+    auto *set = this->controlScreen.settings;
+    new nanogui::Label(set, "Preview refresh rate (frames/s)");
+    auto *preview_rate = new nanogui::IntBox<int>(set, settings.preview_fps);
+    preview_rate->setMinValue(1);
+    preview_rate->setMaxValue(120);
+    preview_rate->setEditable(true);
+    preview_rate->setCallback([this, &live_processing](int value) {
+        live_processing.set_preview_fps(value);
+        this->fps = value;
+    });
+    new nanogui::Label(set, "Overload policy");
+    auto *overload_policy = new nanogui::ComboBox(set, {"Preserve science", "Real-time detection"});
+    overload_policy->setSelectedIndex(static_cast<int>(live_processing.policy()));
+    overload_policy->setCallback([&live_processing](int selected) {
+        live_processing.set_policy(static_cast<ebc::performance::OverloadPolicy>(selected));
+    });
+    new nanogui::Label(set, "Recording mode for the next armed launch");
+    auto *launch_mode = new nanogui::ComboBox(set, {"Preview only", "Native RAW", "Continuous HDF5",
+        "Triggered HDF5", "RAW and triggered HDF5"});
+    launch_mode->setSelectedIndex(settings.launch_recording_mode);
+    launch_mode->setCallback([&settings](int value) { settings.launch_recording_mode = value; });
+    new nanogui::Label(set, "HDF5 compression for the next armed launch");
+    auto *compression = new nanogui::IntBox<int>(set, settings.compression);
+    compression->setMinValue(-1);
+    compression->setMaxValue(9);
+    compression->setEditable(true);
+    compression->setTooltip("-1 stores uncompressed events. 0–9 select the lossless deflate level.");
+    compression->setCallback([&settings](int value) { settings.compression = value; });
+    new nanogui::Label(set, "Launch with --record-from-settings to arm the saved mode.");
+    auto *settings_status = new nanogui::Label(set, settings.error.empty() ?
+        "Settings are saved when you close the application" : settings.error);
+    settings_status->setFixedWidth(570);
+    const auto save_settings = [this, &settings, &live_processing, validationUiDelayMs] {
+        settings.preview_window_us = this->accumulationTimeUs;
+        settings.preview_fps = this->fps;
+        if (!validationUiDelayMs) settings.selected_tab = this->controlScreen.tabs->activeTab();
+        settings.raw_directory = this->controlScreen.capture->saveLocation->value();
+        settings.overload_policy = live_processing.policy() == ebc::performance::OverloadPolicy::Preserve ?
+            "preserve" : "realtime";
+        std::string configuration_json;
+        {
+            std::lock_guard<std::mutex> guard(this->recordingAuditMutex);
+            configuration_json = this->detectionConfiguration;
+        }
+        const auto configuration = nlohmann::json::parse(configuration_json);
+        settings.detection_profile = configuration.contains("profile") ? configuration.at("profile") : configuration;
+        settings.save();
+    };
+    auto *save = new nanogui::Button(set, "Save settings");
+    save->setCallback([save_settings, settings_status, &settings] {
+        try {
+            save_settings();
+            settings.error.clear();
+            settings_status->setCaption("Settings saved");
+        } catch (const std::exception &error) {
+            settings_status->setCaption(error.what());
+        }
+    });
+
+    auto *bias_panel = this->controlScreen.cameraWindow;
+    new nanogui::Label(bias_panel, "Bias mode");
+    auto *mode_control = new nanogui::ComboBox(bias_panel,
+        std::vector<std::string>{"Manual", "Auto Tune", "Locked", "Auto Track"});
+    mode_control->setSelectedIndex(static_cast<int>(biasMode));
+    mode_control->setEnabled(live_bias && live_bias->eligible());
+    mode_control->setCallback([controller = live_bias.get()](int mode) {
+        if (controller) controller->request_mode(static_cast<ebc::bias::Mode>(mode));
+    });
+    new nanogui::Label(bias_panel, "Pointing");
+    auto *pointing = new nanogui::CheckBox(bias_panel, "Moving telescope");
+    pointing->setEnabled(static_cast<bool>(live_bias));
+    pointing->setCallback([controller = live_bias.get()](bool moving) {
+        if (controller) controller->pointing(moving);
+    });
+    auto *restore = new nanogui::Button(bias_panel, "Restore original contrast biases");
+    restore->setEnabled(live_bias && live_bias->eligible());
+    restore->setCallback([controller = live_bias.get()] { if (controller) controller->request_restore(); });
+    auto *bias_state = new nanogui::Label(bias_panel,
+        live_bias && live_bias->eligible() ? "Manual" : "Calibration required for automatic modes");
+    const std::array<nanogui::IntBox<int> *, 5> bias_fields{bias_panel->diffOn, bias_panel->diffOff,
+        bias_panel->bandwidth, bias_panel->hpf, bias_panel->refr};
+    const std::array<const char *, 5> bias_names{"bias_diff_on", "bias_diff_off", "bias_fo", "bias_hpf", "bias_refr"};
+    std::array<bool, 5> bias_editable{};
+    for (std::size_t i = 0; i < bias_fields.size(); ++i) {
+        Metavision::LL_Bias_Info info;
+        bias_editable[i] = biases && biases->get_bias_info(bias_names[i], info) && info.is_modifiable();
+        bias_fields[i]->setEditable(bias_editable[i]);
+        if (!bias_editable[i]) bias_fields[i]->setTooltip("This bias is unavailable or read-only on the connected camera");
+    }
     this->controlScreen.controlScreen->performLayout();
-    performance_window->performLayout(this->controlScreen.controlScreen->nvgContext());
-    performance_window->setSize(performance_window->preferredSize(this->controlScreen.controlScreen->nvgContext()));
+
+    auto *pid_window = new GUIBiasDiagnostics(this->controlScreen.controlScreen, live_bias.get(),
+        {calibration.controller.kp, calibration.controller.ki, calibration.controller.kd});
+    auto *pid_button = new nanogui::Button(bias_panel, "PID diagnostics");
+    pid_button->setEnabled(static_cast<bool>(live_bias));
+    pid_button->setCallback([pid_window] { pid_window->setVisible(true); });
+    this->controlScreen.controlScreen->performLayout();
+    const auto graphics = this->controlScreen.controlScreen->nvgContext();
+    pid_window->performLayout(graphics);
+    pid_window->setSize(pid_window->preferredSize(graphics));
+
     this->controlScreen.setRefreshCallback(
-        [this, profile_window, performance_window, performance_status, performance_rows, &live_processing,
+        [this, profile_window, performance_status, performance_rows, &live_processing,
+         controller = live_bias.get(), bias_panel, bias_fields, bias_editable, mode_control, bias_state, pid_window, capture_summary, capture_stats,
+         scientificOutput, continuousHdf5,
+         &profiles, profile_status, detectionEnabled, validationUiDelayMs,
          next_update = std::chrono::steady_clock::time_point{},
+         validation_tab = 0,
          next_detail_update = std::chrono::steady_clock::time_point{}]() mutable {
             this->updateTimingGUI();
             if (profile_window->visible()) profile_window->refresh();
             const auto now = std::chrono::steady_clock::now();
             if (now < next_update) return;
             next_update = now + std::chrono::milliseconds(200);
+            if (validationUiDelayMs) {
+                this->controlScreen.tabs->setActiveTab(validation_tab);
+                pid_window->setVisible(validation_tab == 2);
+                validation_tab = (validation_tab + 1) % this->controlScreen.tabs->tabCount();
+                std::this_thread::sleep_for(std::chrono::milliseconds(validationUiDelayMs));
+            }
+            if (detectionEnabled) profile_status->setCaption(profiles.status());
+            const auto timing = this->ppsSync.statusAtMonotonic(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count());
+            const auto timing_label = timing.time.utc_ns ?
+                std::string(ebc::timing::to_string(timing.time.quality)) : "GNSS UTC unavailable | host receipt";
+            this->controlScreen.connectionStatus->setCaption(
+                (this->camera.is_running() ? "Camera " + this->cameraName : "Camera disconnected") +
+                "  |  " + timing_label);
+            if (controller) {
+                const auto state = controller->latest();
+                if (state.sample.monotonic_ns > 0) {
+                    mode_control->setSelectedIndex(static_cast<int>(state.decision.mode));
+                    const bool editable = controller->manual_edits_permitted();
+                    for (std::size_t i = 0; i < bias_fields.size(); ++i)
+                        bias_fields[i]->setEditable(editable && bias_editable[i]);
+                    if (state.actual_on && !bias_panel->diffOn->focused())
+                        bias_panel->diffOn->setValue(*state.actual_on);
+                    if (state.actual_off && !bias_panel->diffOff->focused())
+                        bias_panel->diffOff->setValue(*state.actual_off);
+                    const auto error = controller->error();
+                    if (!error.empty()) bias_state->setCaption(error);
+                    else if (controller->eligible()) bias_state->setCaption(
+                        state.decision.inhibited ? state.decision.inhibition_reason : "Control active");
+                }
+            }
+            pid_window->refresh();
             const auto perf = live_processing.performance();
-            const bool show_details = performance_window->visible() && now >= next_detail_update;
+            {
+                std::ostringstream stats;
+                stats << std::fixed << std::setprecision(1) << perf.recorded_seconds << " s  |  "
+                      << perf.output_bytes / 1e6 << " MB  |  " << perf.candidates << " candidates";
+                capture_stats->setCaption(stats.str());
+            }
+            if (scientificOutput) {
+                std::ostringstream capture;
+                capture << (continuousHdf5 || perf.continuous_fallback ? "Continuous HDF5: " : "Triggered HDF5: ")
+                        << scientificOutput->filename().string();
+                capture_summary->setCaption(capture.str());
+            }
+            const bool show_details = this->controlScreen.tabs->activeTab() == 4 && now >= next_detail_update;
             update_performance_widgets(perf, performance_status, performance_rows, show_details);
             if (show_details) next_detail_update = now + (perf.preview_shed ?
                 std::chrono::milliseconds(1000) : std::chrono::milliseconds(200));
@@ -1438,45 +1735,45 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
 
     /* Diff On Callback*/
     this->controlScreen.cameraWindow->diffOn->setCallback(
-        [this, biases](int value)
+        [this, biases, controller = live_bias.get()](int value)
         {
-            const bool ret = this->setBiasWithHistory(*biases, "bias_diff_on", value);
+            const bool ret = biases && this->setBiasWithHistory(*biases, "bias_diff_on", value, controller);
             this->updateGUI();
             return ret;
         });
 
     /* Diff Off Callback*/
     this->controlScreen.cameraWindow->diffOff->setCallback(
-        [this, biases](int value)
+        [this, biases, controller = live_bias.get()](int value)
         {
-            const bool ret = this->setBiasWithHistory(*biases, "bias_diff_off", value);
+            const bool ret = biases && this->setBiasWithHistory(*biases, "bias_diff_off", value, controller);
             this->updateGUI();
             return ret;
         });
 
     /* bandwidth Callback*/
     this->controlScreen.cameraWindow->bandwidth->setCallback(
-        [this, biases](int value)
+        [this, biases, controller = live_bias.get()](int value)
         {
-            const bool ret = this->setBiasWithHistory(*biases, "bias_fo", value);
+            const bool ret = biases && this->setBiasWithHistory(*biases, "bias_fo", value, controller);
             this->updateGUI();
             return ret;
         });
 
     /* hdf Callback*/
     this->controlScreen.cameraWindow->hpf->setCallback(
-        [this, biases](int value)
+        [this, biases, controller = live_bias.get()](int value)
         {    
-            const bool ret = this->setBiasWithHistory(*biases, "bias_hpf", value);
+            const bool ret = biases && this->setBiasWithHistory(*biases, "bias_hpf", value, controller);
             this->updateGUI();
             return ret;
         });
 
     /* refr Callback*/
     this->controlScreen.cameraWindow->refr->setCallback(
-        [this, biases](int value)
+        [this, biases, controller = live_bias.get()](int value)
         {
-            const bool ret = this->setBiasWithHistory(*biases, "bias_refr", value);
+            const bool ret = biases && this->setBiasWithHistory(*biases, "bias_refr", value, controller);
             this->updateGUI();
             return ret;
         });
@@ -1509,7 +1806,12 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
         return LiveProcessing::RawStatus{this->rawWriter, this->rawWriterGeneration,
                                          this->rawRecordingFailed.load()};
     }, [this] { return this->ppsSync.latest().missedPulses; });
+    if (live_bias) live_bias->start();
     this->controlScreen.start(autoExit);
+    if (live_bias) {
+        live_bias->stop();
+        if (!live_bias->error().empty()) std::cerr << "Bias controller " << live_bias->error() << '\n';
+    }
 
     this->exitFlag.store(true);
     this->controlScreen.setRefreshCallback({});
@@ -1542,6 +1844,13 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
     this->gnss.stop();
     live_processing.stop();
     this->pollRecordingCompletion(true);
+    if (settings.error.empty()) {
+        try { save_settings(); }
+        catch (const std::exception &error) {
+            std::cerr << "Could not save settings " << error.what() << '\n';
+        }
+    }
+    if (pid_log) pid_log->sync();
     if (!live_processing.scientific_finalized())
         throw std::runtime_error("scientific HDF5 failed to finalize; see processing diagnostics");
 }
@@ -1905,6 +2214,7 @@ bool EBCSyncCapture::start_recording(const std::string &path)
         if (this->camera.get_device().get_facility<Metavision::I_LL_Biases>()) {
             auto biasPath = std::filesystem::path(path);
             biasPath.replace_extension(".bias");
+            std::lock_guard<std::mutex> guard(this->cameraBiasMutex);
             this->camera.biases().save_to_file(biasPath.string());
         }
         auto *identification = this->camera.get_device().get_facility<Metavision::I_HW_Identification>();
@@ -1961,8 +2271,10 @@ bool EBCSyncCapture::stop_recording(const std::string &path)
 }
 
 bool EBCSyncCapture::setBiasWithHistory(Metavision::I_LL_Biases &biases,
-                                        const std::string &name, int value)
+                                        const std::string &name, int value, ebc::bias::LiveController *control)
 {
+    std::lock_guard<std::mutex> guard(this->cameraBiasMutex);
+    if (control && !control->manual_edits_permitted()) return false;
     const int previous = biases.get(name);
     if (!biases.set(name, value))
     {
@@ -2035,11 +2347,17 @@ void EBCSyncCapture::updateGUI()
     auto *biases = this->camera.get_device().get_facility<Metavision::I_LL_Biases>();
     if (biases != nullptr)
     {
-        this->controlScreen.cameraWindow->diffOn->setValue(biases->get("bias_diff_on"));
-        this->controlScreen.cameraWindow->diffOff->setValue(biases->get("bias_diff_off"));
-        this->controlScreen.cameraWindow->bandwidth->setValue(biases->get("bias_fo"));
-        this->controlScreen.cameraWindow->hpf->setValue(biases->get("bias_hpf"));
-        this->controlScreen.cameraWindow->refr->setValue(biases->get("bias_refr"));
+        std::lock_guard<std::mutex> guard(this->cameraBiasMutex);
+        const auto available = biases->get_all_biases();
+        const auto update = [&](auto *field, const char *name) {
+            const auto found = available.find(name);
+            if (found != available.end()) field->setValue(found->second);
+        };
+        update(this->controlScreen.cameraWindow->diffOn, "bias_diff_on");
+        update(this->controlScreen.cameraWindow->diffOff, "bias_diff_off");
+        update(this->controlScreen.cameraWindow->bandwidth, "bias_fo");
+        update(this->controlScreen.cameraWindow->hpf, "bias_hpf");
+        update(this->controlScreen.cameraWindow->refr, "bias_refr");
     }
 }
 
@@ -2175,6 +2493,7 @@ bool EBCSyncCapture::createRecordingDirectory()
         metadata.target = this->observingMetadata.target;
         metadata.telescope = this->observingMetadata.telescope;
         metadata.filter = this->observingMetadata.filter;
+        metadata.pid_diagnostic_log = this->observingMetadata.pid_diagnostic_log;
         {
             std::lock_guard<std::mutex> guard(this->recordingAuditMutex);
             this->rawInitialDetectionConfiguration = this->detectionConfiguration;
@@ -2269,7 +2588,11 @@ int main(int argc, char **argv)
 {
     try
     {
-        const auto options = parse_options(argc, argv);
+        auto options = parse_options(argc, argv);
+        auto settings = ebc::profiles::ApplicationSettings::load();
+        apply_recording_settings(options, settings);
+        if (!options.performance_explicit && settings.overload_policy == "realtime")
+            options.performance.policy = ebc::performance::OverloadPolicy::Realtime;
         EBCSyncCapture application;
         application.run(options.auto_exit, options.start_preview,
                         options.start_detection, options.scientific_hdf5,
@@ -2277,7 +2600,8 @@ int main(int argc, char **argv)
                         options.raw_recording_root, options.raw_reserve_bytes, options.raw_cycle,
                         options.observing_metadata, options.detection_profile,
                         options.hdf5_compression.value_or(1), options.performance,
-                        options.validation_stalls);
+                        options.validation_stalls, options.bias_calibration, options.bias_mode, options.pid_log,
+                        std::move(settings), options.validation_ui_delay_ms);
         return EXIT_SUCCESS;
     }
     catch (const std::exception &error)

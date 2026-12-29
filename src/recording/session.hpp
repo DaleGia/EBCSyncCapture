@@ -41,6 +41,7 @@ struct ObservationMetadata {
     std::string telescope;
     std::string filter;
     std::string detection_configuration_json;
+    std::string pid_diagnostic_log;
     std::uint16_t roi_x{0};
     std::uint16_t roi_y{0};
     std::uint16_t roi_width{0};
@@ -549,6 +550,7 @@ private:
                << ", \"width\": " << metadata_.roi_width
                << ", \"height\": " << metadata_.roi_height << "},\n"
                << "  \"roi_configuration\": " << metadata_.roi_configuration_json << ",\n"
+               << "  \"pid_diagnostic_log\": \"" << escape_json(metadata_.pid_diagnostic_log) << "\",\n"
                << "  \"software_version\": \"" << escape_json(metadata_.software_version) << "\",\n"
                << "  \"git_commit\": \"" << escape_json(metadata_.git_commit) << "\",\n"
                << "  \"target\": \"" << escape_json(metadata_.target) << "\",\n"

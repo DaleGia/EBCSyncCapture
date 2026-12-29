@@ -61,6 +61,12 @@ public:
     GUICaptureWindow *capture;
     GUICameraWindow *cameraWindow;
     GUIGNSSWindow *gnssWindow;
+    nanogui::TabWidget *tabs;
+    nanogui::Widget *detection;
+    nanogui::Widget *performance;
+    nanogui::Widget *settings;
+    nanogui::Label *connectionStatus;
+    nanogui::Label *performanceStatus;
     void start(std::chrono::milliseconds autoExit = std::chrono::milliseconds{0});
     void setRefreshCallback(std::function<void()> callback);
 

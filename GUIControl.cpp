@@ -23,39 +23,39 @@
 /*****************************************************************************/
 GUIControl::GUIControl()
 {
-    /*
-    So what do we want to do? We want to have a welcome screen saying please
-    connect camera. Once a camera is connected, that screen closes and a new
-    screen pops up with what is the UI for the camera recording. When the
-    camera disconnects this screen disapears and the orginal screen appears
-    */
     nanogui::init();
+    controlScreen = new EBCControlScreen({660, 640}, "EBCSyncCapture");
+    auto *root = new nanogui::Window(controlScreen, "Acquisition");
+    root->setPosition({0, 0});
+    root->setFixedSize({660, 640});
+    root->setLayout(new nanogui::GroupLayout(12, 7));
+    tabs = new nanogui::TabWidget(root);
+    tabs->setFixedSize({632, 500});
+    auto *capture_tab = tabs->createTab("Capture");
+    auto *timing_tab = tabs->createTab("Timing");
+    auto *bias_tab = tabs->createTab("Bias");
+    detection = tabs->createTab("Detection");
+    performance = tabs->createTab("Performance");
+    settings = tabs->createTab("Settings");
+    for (auto *tab : {detection, performance, settings})
+        tab->setLayout(new nanogui::GroupLayout());
 
-    controlScreen =
-        new EBCControlScreen(
-            Eigen::Vector2i(
-                600,
-                1005),
-            "EBCSyncCapture");
-
-    capture =
-        new GUICaptureWindow(
-            controlScreen,
-            330,
-            600,
-            0,
-            0);
-
-    cameraWindow =
-        new GUICameraWindow(controlScreen, 350, 600, 0, 330);
-
-    gnssWindow =
-        new GUIGNSSWindow(controlScreen, 325, 600, 0, 680);
-    this->capture->setVisible(true);
-    this->cameraWindow->setVisible(true);
-    this->gnssWindow->setVisible(true);
+    capture = new GUICaptureWindow(capture_tab, 410, 606, 4, 5);
+    gnssWindow = new GUIGNSSWindow(timing_tab, 410, 606, 4, 5);
+    cameraWindow = new GUICameraWindow(bias_tab, 440, 606, 4, 5);
+    gnssWindow->setTitle("");
+    cameraWindow->setTitle("");
+    new nanogui::Label(settings, "Preview accumulation (µs)");
+    cameraWindow->tau = new nanogui::IntBox<int>(settings, 100000);
+    cameraWindow->tau->setMinValue(1000);
+    cameraWindow->tau->setMaxValue(1000000000);
+    cameraWindow->tau->setEditable(true);
+    connectionStatus = new nanogui::Label(root, "Waiting for camera");
+    performanceStatus = new nanogui::Label(root, "Waiting for acquisition");
+    tabs->setActiveTab(0);
     controlScreen->setVisible(true);
     controlScreen->performLayout();
+
 }
 
 GUIControl::~GUIControl()

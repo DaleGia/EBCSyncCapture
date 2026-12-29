@@ -50,19 +50,13 @@ public:
         this->hpf = new nanogui::IntBox<int>(this, 1);
         this->hpf->setEditable(true);
         
-        new nanogui::Label(this, "Refactory Period [uS] (refr):", "sans-bold");
+        new nanogui::Label(this, "Refractory period (refr):", "sans-bold");
         this->refr = new nanogui::IntBox<int>(this, 0);
             this->refr->setEditable(true);
 
         new nanogui::Label(this, "Event Rate (hz):", "sans-bold");
         this->eventRate = new nanogui::IntBox<int>(this, 0);
         this->eventRate->setEditable(false);
-
-        new nanogui::Label(this, "Tau (ms):", "sans-bold");
-        this->tau = new nanogui::IntBox<int>(this, 100000);
-        this->tau->setMinValue(1000);
-        this->tau->setMaxValue(1000000000);
-        this->tau->setEditable(true);
 
     };
 

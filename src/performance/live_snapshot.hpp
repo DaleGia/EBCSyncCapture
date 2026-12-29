@@ -30,6 +30,9 @@ struct LiveSnapshot {
     double process_cpu_percent{0};
     std::uint64_t rss_bytes{0};
     double disk_bytes_per_second{0};
+    std::uintmax_t output_bytes{0};
+    double recorded_seconds{0};
+    std::uint64_t candidates{0};
     std::optional<std::uintmax_t> disk_available;
     std::optional<double> seconds_remaining;
     bool preview_shed{false};
