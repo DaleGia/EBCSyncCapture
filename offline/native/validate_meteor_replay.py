@@ -147,12 +147,16 @@ def verify_evt3(directory, original, expected, raw_replay, header_input, base_pr
     first_source = scene[0][1]
     payload = bytearray()
     high = -1
-    for _, _, time, x, y, polarity in scene:
+    trigger_reference = [(65535, 0, 1), (65536, 1, 0), (65536, 1, 0), (66536, 0, 0)]
+    words = [(time, (y, 0x2000 | (polarity << 11) | x)) for _, _, time, x, y, polarity in scene]
+    words.extend((time, (0xA000 | (channel << 8) | polarity,))
+                 for time, channel, polarity in trigger_reference)
+    for time, encoding in sorted(words, key=lambda item: item[0]):
         if time >> 12 != high:
             high = time >> 12
             payload.extend(struct.pack("<H", 0x8000 | high))
-        payload.extend(struct.pack("<HHH", 0x6000 | (time & 4095), y,
-                                   0x2000 | (polarity << 11) | x))
+        payload.extend(struct.pack("<H", 0x6000 | (time & 4095)))
+        payload.extend(struct.pack("<" + "H" * len(encoding), *encoding))
     raw = directory / "synthetic-crossing.raw"
     raw.write_bytes(header + payload)
     profile = json.loads(base_profile.read_text())
@@ -168,6 +172,7 @@ def verify_evt3(directory, original, expected, raw_replay, header_input, base_pr
     if result.returncode:
         raise RuntimeError(result.stderr or result.stdout)
     recording = ScientificRecording(output)
+    np.testing.assert_array_equal(recording.external_triggers()[:, 1:4], trigger_reference)
     rows, fits = recording.meteor_tracks()
     final = fits[rows[:, 6] != 0]
     assert len(final) == 2 and np.allclose(sorted(final[:, 2]), [-300, 300], atol=1)
@@ -177,7 +182,7 @@ def verify_evt3(directory, original, expected, raw_replay, header_input, base_pr
                       for i, event in enumerate(block["events"].tolist()))
     np.testing.assert_array_equal(actual, [(source - first_source, *event)
                                  for segment, source, *event in expected if segment == 1])
-    print(f"EVT3 RAW crossing replay: two tracks and {len(actual)} exact selected events")
+    print(f"EVT3 RAW crossing replay: two tracks, {len(actual)} exact selected events and four exact trigger edges")
 
 
 if __name__ == "__main__":

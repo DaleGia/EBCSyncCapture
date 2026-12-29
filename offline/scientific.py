@@ -16,7 +16,8 @@ class ScientificRecording:
         self.path = Path(path)
 
     def _open(self):
-        if not self.path.exists() and Path(str(self.path) + ".partial").exists():
+        if self.path.name.endswith(".partial") or (
+                not self.path.exists() and Path(str(self.path) + ".partial").exists()):
             raise ValueError("recording is incomplete")
         handle = h5py.File(self.path, "r")
         try:
@@ -89,6 +90,8 @@ class ScientificRecording:
             if width <= 0 or height <= 0 or height > 32768:
                 raise ValueError("invalid camera geometry")
             expected_offset = 0
+            last_source_end = 0
+            last_camera = {}
             for row in handle["events/blocks"][:].astype("i8"):
                 segment, offset, source, count, base, coverage_begin, coverage_end = map(int, row)
                 if (
@@ -109,6 +112,8 @@ class ScientificRecording:
                     raise ValueError("truncated event data")
                 if count:
                     x, yp, delta = packed.T
+                    if int(delta.max()) > np.iinfo("i8").max - base:
+                        raise ValueError("packed camera timestamp overflows int64")
                     camera = base + delta
                     if (
                         np.any(x >= width)
@@ -116,9 +121,13 @@ class ScientificRecording:
                         or np.any(camera < coverage_begin)
                         or np.any(camera > coverage_end)
                         or np.any(camera[1:] < camera[:-1])
+                        or (segment in last_camera and camera[0] < last_camera[segment])
+                        or source < last_source_end
                     ):
                         raise ValueError("invalid packed event")
                     events = np.column_stack((camera, x, yp & 32767, yp >> 15))
+                    last_source_end = source + count
+                    last_camera[segment] = camera[-1]
                 else:
                     camera = np.empty(0, dtype="i8")
                     events = np.empty((0, 4), dtype="i8")
@@ -134,6 +143,7 @@ class ScientificRecording:
                         receipt_utc >= 0
                         and source >= receipt_source
                         and source + count <= receipt_source + receipt_count
+                        and (count == 0 or camera[-1] <= receipt_last)
                     ):
                         host = receipt_utc + (camera - receipt_last) * 1000
                         break
@@ -242,6 +252,24 @@ class ScientificRecording:
                 raise ValueError("invalid meteor track or fit table")
             return tracks, fits
 
+    def external_triggers(self):
+        """Return original trigger edges in callback order, with segment hints.
+
+        Columns are segment hint (-1 if unknown), camera µs, channel, polarity,
+        monotonic receipt ns (-1 when unavailable). None indicates an older
+        file without this table.
+        The rows do not supply a pulse-to-UTC association.
+        """
+        with self._open() as handle:
+            if "events/external_triggers" not in handle:
+                return None
+            rows = handle["events/external_triggers"][:].astype("i8")
+            if (rows.ndim != 2 or rows.shape[1] != 5 or np.any(rows[:, 0] < -1)
+                    or np.any(rows[:, 1:4] < 0) or np.any(rows[:, 2] > 32767)
+                    or np.any(rows[:, 3] > 1) or np.any(rows[:, 4] < -1)):
+                raise ValueError("invalid external trigger table")
+            return rows
+
     @staticmethod
     def _host_time(camera, anchors, host_step_threshold_ns=1_000_000):
         """Interpolate host-system time only between trustworthy receipt pairs."""
@@ -297,7 +325,7 @@ class ScientificRecording:
         utc = np.full(len(camera), -1, dtype="i8")
         uncertainty = np.full(len(camera), -1, dtype="i8")
         valid = np.zeros(len(camera), dtype=bool)
-        if len(camera) == 0 or len(anchors) < 2:
+        if len(camera) == 0 or len(anchors) == 0:
             return utc, uncertainty, valid
         anchors = anchors[
             (anchors[:, 1] >= 0)
@@ -305,7 +333,7 @@ class ScientificRecording:
             & (anchors[:, 3] >= 0)
             & (anchors[:, 6] > 0)
         ]
-        if len(anchors) < 2:
+        if len(anchors) == 0:
             return utc, uncertainty, valid
         anchors = anchors[np.argsort(anchors[:, 1], kind="stable")]
         edge, epoch, error = anchors[:, 1], anchors[:, 2], anchors[:, 3]
@@ -314,10 +342,13 @@ class ScientificRecording:
         selected = np.flatnonzero(candidate)
         left = index[selected]
         delta_camera = edge[left + 1] - edge[left]
+        utc_span = epoch[left + 1] - epoch[left]
+        seconds = utc_span // 1_000_000_000
         good = (
             (delta_camera > 0)
-            & (epoch[left] >= 0)
-            & (epoch[left + 1] > epoch[left])
+            & (seconds > 0)
+            & (utc_span % 1_000_000_000 == 0)
+            & (np.abs(delta_camera - seconds * 1_000_000) <= seconds * 1_000)
             & (camera[selected] <= edge[left + 1])
         )
         selected = selected[good]
@@ -327,7 +358,8 @@ class ScientificRecording:
         relative = camera[selected] - edge[left]
         quotient, remainder = np.divmod(delta_utc, delta_camera)
         largest_product = max(
-            (int(value) * int(rem) for value, rem in zip(relative, remainder)),
+            (int(value) * int(rem) + int(span) // 2
+             for value, rem, span in zip(relative, remainder, delta_camera)),
             default=0,
         )
         if largest_product <= np.iinfo("i8").max:

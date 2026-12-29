@@ -75,6 +75,12 @@ int main(int argc, char **argv) {
                 return ebc::acquisition::Event{event.t, event.x, event.y, static_cast<std::uint8_t>(event.p)};
             });
         });
+        if (auto *triggers = device->get_facility<Metavision::I_EventDecoder<Metavision::EventExtTrigger>>()) {
+            triggers->add_event_buffer_callback([&](const auto *first, const auto *last) {
+                for (auto event = first; event != last; ++event)
+                    check(writer.try_external_trigger(-1, event->t, event->id, event->p, -1));
+            });
+        }
         stream->start();
         try {
             while (true) {

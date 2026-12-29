@@ -114,6 +114,19 @@ public:
 
     Result shutdown() { return shutdown_to(State::Disconnected); }
 
+    // Final shutdown can quiesce acquisition while all recording consumers
+    // are still attached, so they see the same final decoded buffer.
+    Result quiesce_for_shutdown() {
+        if (stream_running_ && !backend_.stop_stream()) {
+            state_ = State::Error;
+            return {false, "stream quiesce failed"};
+        }
+        stream_running_ = false;
+        preview_enabled_ = false;
+        state_ = State::ShuttingDown;
+        return {true, {}};
+    }
+
     // A physical transport loss is different from an orderly disconnect: SDK
     // stop calls may fail because the device has already disappeared. Make the
     // logical state conservative and reusable for a later connect while

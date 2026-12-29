@@ -38,6 +38,8 @@ class ScientificWriterTests(unittest.TestCase):
             self.assertEqual(set(handle), expected_groups)
             blocks = handle["events/blocks"][:].astype("i8")
             packed = handle["events/data"][:].astype("i8")
+            self.assertEqual(packed[:4, 2].tolist(), [0, 0, 65535, 0])
+            self.assertEqual(blocks[:2, 3:5].tolist(), [[3, 0], [1, 65536]])
             reconstructed = []
             sources = []
             for segment, offset, source, count, base, coverage_begin, coverage_end in blocks:
@@ -102,7 +104,12 @@ class ScientificWriterTests(unittest.TestCase):
                 handle["detections/event_ranges"][:], [[0, 0, 90000, 0, 12]]
             )
 
-        decoded = list(ScientificRecording(self.path).blocks())
+        recording = ScientificRecording(self.path)
+        np.testing.assert_array_equal(recording.external_triggers(), [
+            [-1, 0, 0, 1, 100], [0, 65535, 2, 1, 101], [0, 65536, 2, 0, 102],
+            [0, 65536, 2, 0, 102], [1, 5, 1, 1, 103],
+        ])
+        decoded = list(recording.blocks())
         nonempty = [block for block in decoded if len(block["events"])]
         first_segment = np.vstack(
             [block["events"] for block in nonempty if block["segment"] == 0]
@@ -180,6 +187,23 @@ class ScientificWriterTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "incomplete"):
             list(ScientificRecording(self.path).blocks())
 
+    def test_clock_model_simulated_pps_match(self):
+        run = subprocess.run([exe, self.path, "--timing-model"], check=True,
+                             capture_output=True, text=True)
+        model = [list(map(int, line.split(","))) for line in run.stdout.splitlines()]
+        reader = ScientificRecording(self.path)
+        rows = []
+        for block in reader.blocks():
+            for i, event in enumerate(block["events"]):
+                self.assertTrue(block["host_valid"][i])
+                self.assertEqual(block["utc_valid"][i], block["utc_ns"][i] >= 0)
+                self.assertEqual(block["utc_uncertainty_ns"][i],
+                                 5000 if block["utc_valid"][i] else -1)
+                rows.append([block["segment"], event[0], block["session_us"][i],
+                             block["host_ns"][i], block["utc_ns"][i]])
+        np.testing.assert_array_equal(rows, model)
+        self.assertEqual(len(reader.external_triggers()), 5)
+
     def test_open_live_segment_prevents_publication(self):
         result = subprocess.run(
             [exe, self.path, "--leave-open-segment"], capture_output=True
@@ -190,6 +214,16 @@ class ScientificWriterTests(unittest.TestCase):
         self.assertTrue(partial.exists())
         with h5py.File(partial) as handle:
             self.assertEqual(handle.attrs["complete"], b"no")
+
+    def test_publication_collision_keeps_closed_file_private(self):
+        result = subprocess.run([exe, self.path, "--publication-collision"], capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(self.path.is_dir())
+        self.assertEqual(list(self.path.iterdir()), [])
+        partial = Path(str(self.path) + ".partial")
+        self.assertTrue(partial.is_file())
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            list(ScientificRecording(partial).blocks())
 
     def test_reader_rejects_missing_required_dataset(self):
         subprocess.run([exe, self.path], check=True)

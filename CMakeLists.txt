@@ -227,11 +227,16 @@ if(EBC_BUILD_APP)
         Threads::Threads MetavisionSDK::driver ${HDF5_HL_LIBRARIES} ${HDF5_LIBRARIES})
     target_include_directories(ebc_profile_replay PRIVATE ${HDF5_INCLUDE_DIRS})
     target_compile_options(ebc_profile_replay PRIVATE -Wall -Wextra -Wpedantic)
+    add_executable(ebc_storage_bench tools/storage_bench.cpp)
+    target_link_libraries(ebc_storage_bench PRIVATE ebc_acquisition Threads::Threads
+        MetavisionSDK::driver ${HDF5_HL_LIBRARIES} ${HDF5_LIBRARIES})
+    target_include_directories(ebc_storage_bench PRIVATE ${HDF5_INCLUDE_DIRS})
+    target_compile_options(ebc_storage_bench PRIVATE -Wall -Wextra -Wpedantic)
 
 endif()
 
 if(EBC_BUILD_APP)
-    install(TARGETS EBCSyncCapture ebc_profile_replay RUNTIME DESTINATION bin)
+    install(TARGETS EBCSyncCapture ebc_profile_replay ebc_storage_bench RUNTIME DESTINATION bin)
 endif()
 if(EBC_BUILD_CAMERA_TOOLS)
     install(TARGETS ebc_camera_info ebc_camera_recording_test ebc_camera_bias_sweep ebc_raw_replay ebc_validate_raw

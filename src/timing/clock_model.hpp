@@ -377,8 +377,9 @@ struct BlockTiming {
 
 class SessionTimeline {
 public:
-    explicit SessionTimeline(std::int64_t host_step_threshold_ns = 1'000'000)
-        : host_step_threshold_ns_(host_step_threshold_ns) {
+    explicit SessionTimeline(std::int64_t host_step_threshold_ns = 1'000'000,
+                             bool retain_observations = true)
+        : host_step_threshold_ns_(host_step_threshold_ns), retain_observations_(retain_observations) {
         if (host_step_threshold_ns_ < 0) {
             throw std::invalid_argument("negative host step threshold");
         }
@@ -399,7 +400,7 @@ public:
             host_step = std::abs((receipt_system_utc_ns - *previous_receipt_system_utc_ns_) -
                                  (receipt_monotonic_ns - *previous_receipt_monotonic_ns_)) >
                         host_step_threshold_ns_;
-            if (host_step) {
+            if (host_step && retain_observations_) {
                 host_steps_.push_back(receipt_monotonic_ns);
             }
         }
@@ -424,8 +425,10 @@ public:
             throw std::logic_error("session timeline reversal");
         }
 
-        receipts_.push_back({segment.id, first_event_index, count, last_camera_us,
-                             receipt_monotonic_ns, receipt_system_utc_ns});
+        if (retain_observations_) {
+            receipts_.push_back({segment.id, first_event_index, count, last_camera_us,
+                                 receipt_monotonic_ns, receipt_system_utc_ns});
+        }
         previous_last_camera_us_ = last_camera_us;
         previous_last_session_us_ = last_session;
         previous_receipt_monotonic_ns_ = receipt_monotonic_ns;
@@ -463,6 +466,7 @@ public:
 
 private:
     std::int64_t host_step_threshold_ns_;
+    bool retain_observations_;
     std::vector<TimingSegment> segments_;
     std::vector<ReceiptAnchor> receipts_;
     std::vector<std::int64_t> host_steps_;

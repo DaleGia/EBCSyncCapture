@@ -117,6 +117,16 @@ public:
         return try_push(std::move(command));
     }
 
+    bool try_external_trigger(std::int64_t segment_hint, std::int64_t camera_us,
+                               std::int64_t channel, std::int64_t polarity,
+                               std::int64_t receipt_monotonic_ns) {
+        Command command;
+        command.type = CommandType::ExternalTrigger;
+        command.trigger = {segment_hint, camera_us, channel, polarity, receipt_monotonic_ns};
+        command.bytes = sizeof(Command);
+        return try_push(std::move(command));
+    }
+
     bool try_profile_revision(ProfileRevision revision) {
         Command command;
         command.type = CommandType::ProfileRevision;
@@ -260,6 +270,7 @@ private:
         Pps,
         ProfileRevision,
         MeteorTrack,
+        ExternalTrigger,
     };
 
     struct Command {
@@ -274,6 +285,7 @@ private:
         std::int64_t receipt_utc_ns{-1};
         ScientificGnssSample gnss;
         ScientificPpsAnchor pps;
+        std::array<std::int64_t, 5> trigger{};
         std::size_t bytes{0};
         std::optional<detection::Candidate> candidate;
         ProfileRevision profile_revision;
@@ -411,6 +423,10 @@ private:
 
     void process(const Command &command) {
         switch (command.type) {
+        case CommandType::ExternalTrigger:
+            writer_->add_external_trigger(command.trigger[0], command.trigger[1], command.trigger[2],
+                                          command.trigger[3], command.trigger[4]);
+            break;
         case CommandType::MeteorTrack:
             writer_->add_meteor_track(*command.meteor_track);
             break;

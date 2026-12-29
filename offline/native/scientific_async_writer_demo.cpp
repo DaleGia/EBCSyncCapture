@@ -9,6 +9,8 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <linux/magic.h>
+#include <sys/vfs.h>
 
 using ebc::acquisition::BlockMetadata;
 using ebc::acquisition::Event;
@@ -190,6 +192,51 @@ void replay_meteors(const char *output) {
               << max_decision_lag_us << ",\"max_confirmation_lag_us\":" << max_confirmation_lag_us << "}\n";
 }
 
+void disk_full(const std::filesystem::path &root) {
+    struct statfs fs{};
+    if (::statfs(root.c_str(), &fs) != 0 || fs.f_type != TMPFS_MAGIC ||
+        static_cast<std::uint64_t>(fs.f_blocks) * fs.f_bsize > 8 * 1024 * 1024 ||
+        !std::filesystem::is_empty(root))
+        throw std::invalid_argument("disk-full test requires an empty private tmpfs of at most 8 MiB");
+    const auto output = root / "enospc.h5";
+    ScientificAsyncWriter writer(output, 1280, 720, 4096, 96 << 20, -1);
+    if (!writer.try_begin_segment(0, 0, 0, 0)) throw std::runtime_error(writer.error());
+    // Model a concurrent process filling the recording filesystem. The normal
+    // writer's free-space check must fail closed before sending more data to
+    // HDF5, whose chunk cache cannot reliably recover from an ENOSPC write.
+    const auto filler = root / "filler";
+    const int fd = ::open(filler.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) throw std::runtime_error("cannot open bounded disk filler");
+    const std::array<char, 4096> zeros{};
+    int failure = 0;
+    for (std::size_t bytes = 0; bytes < 8 * 1024 * 1024; bytes += zeros.size()) {
+        if (::write(fd, zeros.data(), zeros.size()) < 0) { failure = errno; break; }
+    }
+    ::close(fd);
+    if (failure != ENOSPC) throw std::runtime_error("disk filler did not encounter ENOSPC");
+    std::uint64_t source = 0;
+    constexpr std::uint64_t block_count = 400;
+    constexpr std::uint64_t block_size = 4096;
+    for (std::uint64_t sequence = 0; sequence < block_count; ++sequence) {
+        const auto begin = static_cast<std::int64_t>(source);
+        const auto end = begin + block_size - 1;
+        std::vector<Event> events;
+        events.reserve(block_size);
+        for (std::uint64_t i = 0; i < block_size; ++i)
+            events.push_back({begin + static_cast<std::int64_t>(i), static_cast<std::uint16_t>(i % 1280),
+                              static_cast<std::uint16_t>(i % 720), static_cast<std::uint8_t>(i % 2)});
+        if (!writer.try_block(std::make_shared<const EventBlock>(BlockMetadata{0, sequence, source,
+            begin, static_cast<std::int64_t>(end), 0, 1280, 720}, std::move(events)))) break;
+        source += block_size;
+    }
+    if (source == block_count * block_size) writer.try_end_segment(0, source);
+    const auto closed = writer.close();
+    if (::statfs(root.c_str(), &fs) != 0 || fs.f_bavail * fs.f_bsize > 256 * 1024 ||
+        closed || writer.error().find("insufficient free space") == std::string::npos ||
+        std::filesystem::exists(output) || !std::filesystem::exists(output.string() + ".partial"))
+        throw std::runtime_error("expected real HDF5 ENOSPC and an unpublished partial file: " + writer.error());
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -200,6 +247,10 @@ int main(int argc, char **argv) {
                 "[--overload|--abort|--continuous|--replay-windows|--replay-meteors]");
         }
         const std::string mode = argc == 3 ? argv[2] : "";
+        if (mode == "--disk-full") {
+            disk_full(argv[1]);
+            return EXIT_SUCCESS;
+        }
         if (mode == "--replay-windows") {
             replay_windows(argv[1]);
             return EXIT_SUCCESS;

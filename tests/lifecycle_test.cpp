@@ -95,6 +95,14 @@ int main() {
                 shutdown.state() == State::Disconnected,
             "shutdown drains writers before stream");
 
+    MockBackend synchronized_backend;
+    Lifecycle synchronized(synchronized_backend);
+    require(synchronized.connect().ok && synchronized.start_recording("paired.raw").ok &&
+                synchronized.quiesce_for_shutdown().ok && !synchronized.stream_running() &&
+                synchronized_backend.active.count("paired.raw") == 1 &&
+                synchronized.stop_recording("paired.raw").ok && synchronized.shutdown().ok,
+            "quiescing the stream retains attached writers through the last capture buffer");
+
     MockBackend stop_failure;
     Lifecycle failed_shutdown(stop_failure);
     require(failed_shutdown.connect().ok && failed_shutdown.start_recording("x.raw").ok,

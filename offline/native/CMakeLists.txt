@@ -52,6 +52,12 @@ add_test(NAME scientific_hdf5_roundtrip COMMAND "${Python_EXECUTABLE}" -B "${CMA
 add_test(NAME scientific_async_hdf5_roundtrip COMMAND "${Python_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/validate_scientific_async.py" $<TARGET_FILE:ebc_scientific_async_writer_demo>)
 add_test(NAME meteor_scientific_replay COMMAND "${Python_EXECUTABLE}" -B
     "${CMAKE_CURRENT_SOURCE_DIR}/validate_meteor_replay.py" $<TARGET_FILE:ebc_scientific_async_writer_demo>)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+ add_test(NAME scientific_hdf5_enospc COMMAND bash
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../scripts/test_recording_enospc.sh"
+    $<TARGET_FILE:ebc_scientific_async_writer_demo> --disk-full)
+ set_tests_properties(scientific_hdf5_enospc PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 15)
+endif()
 set_tests_properties(validation PROPERTIES ENVIRONMENT "MPLBACKEND=Agg")
 set_tests_properties(scientific_hdf5_roundtrip PROPERTIES ENVIRONMENT "MPLBACKEND=Agg")
 set_tests_properties(scientific_async_hdf5_roundtrip PROPERTIES ENVIRONMENT "MPLBACKEND=Agg")

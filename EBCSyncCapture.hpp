@@ -55,7 +55,8 @@ public:
              std::nullopt, std::uintmax_t rawReserveBytes = 1ULL << 30,
              std::chrono::milliseconds rawCycle = std::chrono::milliseconds{0},
              ebc::recording::ObservationMetadata observingMetadata = {},
-             std::optional<std::filesystem::path> detectionProfile = std::nullopt);
+             std::optional<std::filesystem::path> detectionProfile = std::nullopt,
+             int hdf5Compression = 1);
 
 private:
     // Metavision::Camera cam; // create the camera
@@ -134,7 +135,7 @@ private:
      * @brief
      *
      */
-    bool stopRecording(const std::string &completionReason = {});
+    bool stopRecording(const std::string &completionReason = {}, bool captureQuiesced = false);
 
     /**
      * @brief Create a New F I T S object

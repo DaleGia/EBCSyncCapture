@@ -20,6 +20,7 @@
 
 #include <fcntl.h>
 #include <unistd.h>
+#include <chrono>
 
 namespace ebc::recording::scientific {
 
@@ -29,6 +30,41 @@ using hdf5::Group;
 using hdf5::Table;
 using hdf5::checked;
 
+class CleanupReserve final {
+public:
+    CleanupReserve() = default;
+    CleanupReserve(const CleanupReserve &) = delete;
+    CleanupReserve &operator=(const CleanupReserve &) = delete;
+    ~CleanupReserve() { release(); }
+
+    void allocate(const std::filesystem::path &directory) {
+        auto pattern = (directory / ".ebc-hdf5-reserve-XXXXXX").string();
+        descriptor_ = ::mkostemp(pattern.data(), O_CLOEXEC);
+        if (descriptor_ < 0) throw std::runtime_error("cannot allocate HDF5 cleanup reserve");
+        if (::unlink(pattern.c_str()) != 0) {
+            release();
+            throw std::runtime_error("cannot unlink HDF5 cleanup reserve");
+        }
+        // An anonymous allocated extent remains available even when another
+        // writer fills the filesystem. Releasing it lets HDF5 unwind cached
+        // writes and close metadata after an ENOSPC error.
+        const int error = ::posix_fallocate(descriptor_, 0, 2 * 1024 * 1024);
+        if (error != 0) {
+            release();
+            throw std::runtime_error("cannot reserve HDF5 cleanup space: " + std::string(std::strerror(error)));
+        }
+    }
+
+    void release() noexcept {
+        if (descriptor_ < 0) return;
+        ::close(descriptor_);
+        descriptor_ = -1;
+    }
+
+private:
+    int descriptor_{-1};
+};
+
 class Writer final {
 public:
     Writer(const std::filesystem::path &final_path, std::uint16_t width,
@@ -36,11 +72,19 @@ public:
            std::int64_t nominal_block_us = 10'000)
         : final_path_(final_path), partial_path_(final_path.string() + ".partial"),
           width_(width), height_(height), nominal_block_us_(nominal_block_us) {
-        if (width_ == 0 || height_ == 0 || compression < -1 || compression > 9 ||
+        if (width_ == 0 || height_ == 0 || height_ > 32'768 || compression < -1 || compression > 9 ||
             nominal_block_us_ <= 0 || nominal_block_us_ > 65'536 ||
             std::filesystem::exists(final_path_) || std::filesystem::exists(partial_path_)) {
             throw std::invalid_argument("invalid or colliding scientific HDF5 output");
         }
+        if (compression >= 0) {
+            unsigned capabilities = 0;
+            if (H5Zfilter_avail(H5Z_FILTER_DEFLATE) <= 0 ||
+                H5Zget_filter_info(H5Z_FILTER_DEFLATE, &capabilities) < 0 ||
+                !(capabilities & H5Z_FILTER_CONFIG_ENCODE_ENABLED))
+                throw std::runtime_error("HDF5 deflate encoding unavailable; use --hdf5-compression none");
+        }
+        cleanup_reserve_.allocate(output_directory());
         file_ = std::make_unique<File>(partial_path_.c_str());
         create_group("events");
         create_group("timing");
@@ -52,9 +96,13 @@ public:
         create_group("observation");
         file_->attr("schema", "EBC-scientific-1");
         file_->attr("complete", "no");
+        const auto codec = compression < 0 ? std::string("none") : "deflate:" + std::to_string(compression);
+        file_->attr("/events", "lossless_codec", codec.c_str());
         file_->attr("/events", "data_columns", "x_u16 y_with_p_bit15_u16 dt_us_u16");
         file_->attr("/events", "block_columns",
                     "segment offset source_index count base_camera_us coverage_begin_us coverage_end_us");
+        file_->attr("/events", "trigger_columns",
+                    "segment_hint camera_us channel polarity receipt_monotonic_ns");
         file_->attr("/timing", "integer_units", "camera_us utc_ns monotonic_ns");
         file_->attr("/timing", "segment_columns",
                     "segment origin_camera_us session_start_us first_source_index last_source_index_exclusive");
@@ -82,6 +130,8 @@ public:
             *file_, "events/data", H5T_NATIVE_USHORT, 32768, compression);
         blocks_ = std::make_unique<Table<std::int64_t, 7>>(
             *file_, "events/blocks", H5T_NATIVE_LLONG, 512);
+        external_triggers_ = std::make_unique<Table<std::int64_t, 5>>(
+            *file_, "events/external_triggers", H5T_NATIVE_LLONG, 256);
         segments_ = std::make_unique<Table<std::int64_t, 5>>(
             *file_, "timing/segments", H5T_NATIVE_LLONG, 64);
         pps_ = std::make_unique<Table<std::int64_t, 7>>(
@@ -130,7 +180,7 @@ public:
         file_->attr("/observation", "metadata_json", "{}");
     }
 
-    ~Writer() = default;
+    ~Writer() { cleanup_reserve_.release(); }
     Writer(const Writer &) = delete;
     Writer &operator=(const Writer &) = delete;
 
@@ -206,6 +256,9 @@ public:
              events[begin_offset].camera_us < segment->last_camera_us)) {
             throw std::invalid_argument("event block is outside its timing segment");
         }
+        // Cap unpolled writes as well as the time between checks. Each packed
+        // row is six bytes; allow space for compression overhead and indexing.
+        require_write_space((end_offset - begin_offset) * 8 + 128);
         std::size_t begin = begin_offset;
         while (begin < end_offset) {
             const auto base = events[begin].camera_us;
@@ -255,6 +308,17 @@ public:
                    jitter_us, quality_code});
         state->last_pps_camera_us = camera_us;
         state->last_pps_utc_ns = utc_ns;
+    }
+
+    void add_external_trigger(std::int64_t segment_hint, std::int64_t camera_us,
+                              std::int64_t channel, std::int64_t polarity,
+                              std::int64_t receipt_monotonic_ns) {
+        ensure_open();
+        if (segment_hint < -1 || camera_us < 0 || channel < 0 || channel > 32767 ||
+            (polarity != 0 && polarity != 1) || receipt_monotonic_ns < -1)
+            throw std::invalid_argument("invalid external trigger event");
+        require_write_space(64);
+        external_triggers_->add({segment_hint, camera_us, channel, polarity, receipt_monotonic_ns});
     }
 
     void add_system_receipt(std::uint64_t segment, std::uint64_t source_index,
@@ -446,8 +510,14 @@ public:
 
     void finalize() {
         ensure_open();
+        write_budget_ = 0;
+        require_write_space(1);
+        cleanup_reserve_.release();
         close_tables();
+        file_->attr("complete", "yes");
         checked(H5Fflush(file_->id, H5F_SCOPE_GLOBAL));
+        file_->close();
+        file_.reset();
         sync_file(partial_path_);
         std::error_code error;
         std::filesystem::create_hard_link(partial_path_, final_path_, error);
@@ -455,15 +525,6 @@ public:
             throw std::runtime_error("failed to publish scientific HDF5: " + error.message());
         }
         sync_directory(output_directory());
-        // The final name is first published as incomplete. As both names refer
-        // to the same inode, the following attribute update atomically gives
-        // readers a conservative crash state: a crash can expose an incomplete
-        // file, never a falsely complete one.
-        file_->attr("complete", "yes");
-        checked(H5Fflush(file_->id, H5F_SCOPE_GLOBAL));
-        sync_file(partial_path_);
-        file_->close();
-        file_.reset();
         std::filesystem::remove(partial_path_, error);
         if (error) {
             throw std::runtime_error("published HDF5 retains partial link: " + error.message());
@@ -473,6 +534,23 @@ public:
     }
 
 private:
+    void require_write_space(std::size_t bytes) {
+        const auto now = std::chrono::steady_clock::now();
+        if (bytes > write_budget_ || now >= next_space_check_) {
+            std::error_code error;
+            const auto available = std::filesystem::space(output_directory(), error).available;
+            constexpr std::uintmax_t margin = 512 * 1024;
+            constexpr std::uintmax_t poll_budget = 1024 * 1024;
+            if (error) throw std::runtime_error("scientific HDF5 free-space query failed: " + error.message());
+            if (available < margin || available - margin < bytes)
+                throw std::runtime_error("insufficient free space for scientific HDF5 write");
+            write_budget_ = static_cast<std::size_t>(std::min(available - margin,
+                std::max<std::uintmax_t>(poll_budget, bytes)));
+            next_space_check_ = now + std::chrono::milliseconds(100);
+        }
+        write_budget_ -= bytes;
+    }
+
     static std::int64_t to_i64(std::uint64_t value) {
         if (value > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
             throw std::overflow_error("HDF5 integer field overflow");
@@ -601,6 +679,7 @@ private:
     }
 
     void close_tables() {
+        external_triggers_->close();
         meteor_fits_->close();
         meteor_tracks_->close();
         profile_boundaries_->close();
@@ -637,6 +716,7 @@ private:
     std::unique_ptr<File> file_;
     std::unique_ptr<Table<std::uint16_t, 3>> data_;
     std::unique_ptr<Table<std::int64_t, 7>> blocks_;
+    std::unique_ptr<Table<std::int64_t, 5>> external_triggers_;
     std::unique_ptr<Table<std::int64_t, 5>> segments_;
     std::unique_ptr<Table<std::int64_t, 7>> pps_;
     std::unique_ptr<Table<std::int64_t, 6>> system_;
@@ -662,6 +742,10 @@ private:
     std::uint64_t last_source_exclusive_{0};
     bool have_source_events_{false};
     bool finalized_{false};
+    std::size_t write_budget_{0};
+    std::chrono::steady_clock::time_point next_space_check_{};
+    // Destroy first if setup throws before the Writer destructor can run.
+    CleanupReserve cleanup_reserve_;
 };
 
 } // namespace ebc::recording::scientific

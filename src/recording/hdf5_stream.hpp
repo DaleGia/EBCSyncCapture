@@ -10,7 +10,9 @@ extern "C" {
 using hid_t = int64_t;
 using hsize_t = unsigned long long;
 int H5open();
-extern hid_t H5T_NATIVE_LLONG_g, H5T_NATIVE_USHORT_g;
+int H5Zfilter_avail(int);
+int H5Zget_filter_info(int, unsigned *);
+extern hid_t H5T_NATIVE_LLONG_g, H5T_NATIVE_USHORT_g, H5T_NATIVE_DOUBLE_g;
 hid_t H5Fcreate(const char *, unsigned, hid_t, hid_t);
 int H5Fclose(hid_t);
 int H5Fflush(hid_t, int);
@@ -28,6 +30,9 @@ constexpr int H5F_SCOPE_GLOBAL = 1;
 constexpr hid_t H5P_DEFAULT = 0;
 #define H5T_NATIVE_LLONG H5T_NATIVE_LLONG_g
 #define H5T_NATIVE_USHORT H5T_NATIVE_USHORT_g
+#define H5T_NATIVE_DOUBLE H5T_NATIVE_DOUBLE_g
+constexpr int H5Z_FILTER_DEFLATE = 1;
+constexpr unsigned H5Z_FILTER_CONFIG_ENCODE_ENABLED = 1;
 #else
 #include <hdf5.h>
 #include <hdf5_hl.h>

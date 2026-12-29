@@ -58,6 +58,7 @@ struct ApplicationOptions {
     bool start_detection{false};
     std::optional<std::filesystem::path> scientific_hdf5;
     bool continuous_hdf5{false};
+    std::optional<int> hdf5_compression;
     std::optional<std::filesystem::path> raw_recording_root;
     std::uintmax_t raw_reserve_bytes{1ULL << 30};
     std::chrono::milliseconds raw_cycle{0};
@@ -70,6 +71,16 @@ ApplicationOptions parse_options(int argc, char **argv) {
     bool have_auto_exit = false;
     for (int index = 1; index < argc; ++index) {
         const std::string argument = argv[index];
+        if (argument == "--hdf5-compression") {
+            if (options.hdf5_compression || index + 1 >= argc)
+                throw std::invalid_argument("--hdf5-compression requires one value: none or 0..9");
+            const std::string value = argv[++index];
+            if (value == "none") options.hdf5_compression = -1;
+            else if (value.size() == 1 && value[0] >= '0' && value[0] <= '9')
+                options.hdf5_compression = value[0] - '0';
+            else throw std::invalid_argument("--hdf5-compression must be none or 0..9");
+            continue;
+        }
         if (argument == "--detection-profile") {
             if (options.detection_profile || index + 1 >= argc)
                 throw std::invalid_argument("--detection-profile requires one JSON file");
@@ -160,6 +171,7 @@ ApplicationOptions parse_options(int argc, char **argv) {
                 "[--detection-profile PROFILE.json] "
                 "[--scientific-hdf5 UNIQUE_OUTPUT.h5] "
                 "[--continuous-hdf5 UNIQUE_OUTPUT.h5] "
+                "[--hdf5-compression none|0..9] "
                 "[--raw-recording-root EXISTING_DIRECTORY] "
                 "[--raw-reserve-bytes BYTES] [--raw-cycle-ms INTERVAL] "
                 "[--target NAME] [--telescope NAME] [--filter NAME] "
@@ -178,6 +190,8 @@ ApplicationOptions parse_options(int argc, char **argv) {
     }
     if (options.raw_cycle.count() && (!options.raw_recording_root || options.auto_exit.count() == 0))
         throw std::invalid_argument("RAW cycling requires --raw-recording-root and --auto-exit-ms");
+    if (options.hdf5_compression && !options.scientific_hdf5)
+        throw std::invalid_argument("--hdf5-compression requires an HDF5 recording mode");
     return options;
 }
 
@@ -193,7 +207,7 @@ public:
                    Metavision::PeriodicFrameGenerationAlgorithm &frame_generator,
                    std::atomic<bool> &preview_enabled, bool detection_enabled,
                    const std::optional<std::filesystem::path> &scientific_output,
-                   bool scientific_continuous,
+                   bool scientific_continuous, int hdf5_compression,
                    ebc::recording::ScientificWriterInitialMetadata
                        scientific_metadata,
                    std::function<void(std::uint64_t)> timing_segment_sink,
@@ -212,7 +226,7 @@ public:
           scientific_writer_(scientific_output
                                  ? std::make_unique<ebc::recording::ScientificAsyncWriter>(
                                        *scientific_output, width, height, 4096,
-                                       writer_queue_bytes, 1,
+                                       writer_queue_bytes, hdf5_compression,
                                        std::move(scientific_metadata))
                                  : nullptr),
           science_pipeline_((detection_enabled ||
@@ -220,6 +234,11 @@ public:
                                 ? make_science_pipeline()
                                 : nullptr),
           source_(width, height, [this](const ebc::acquisition::EventBlockRef &block) {
+              if (block->metadata().sequence == 0) {
+                  trigger_segment_hint_ = static_cast<std::int64_t>(block->metadata().segment);
+                  trigger_segment_origin_us_ = block->first_camera_us();
+                  last_external_trigger_us_ = -1;
+              }
               if (block->metadata().sequence == 0 && timing_segment_sink_) {
                   timing_segment_sink_(block->metadata().segment);
               }
@@ -306,9 +325,35 @@ public:
         }
     }
 
+    // Called by the SDK decoding thread alongside CD callbacks. Before the
+    // first CD block or around a backwards trigger timestamp, retain the
+    // exact trigger but leave the segment hint unresolved.
+    void submit_external_trigger(const Metavision::EventExtTrigger &trigger,
+                                 std::int64_t receipt_ns) noexcept {
+        if (!scientific_writer_) return;
+        if (trigger.t < trigger_segment_origin_us_ || trigger.t < last_external_trigger_us_)
+            trigger_segment_hint_ = -1;
+        last_external_trigger_us_ = trigger.t;
+        try {
+            if (!scientific_writer_->try_external_trigger(trigger_segment_hint_, trigger.t,
+                                                         trigger.id, trigger.p, receipt_ns))
+                throw std::runtime_error("scientific writer rejected an external trigger");
+        } catch (const std::exception &error) {
+            record_processing_error(error);
+        }
+    }
+
     void reset_preview() {
         std::lock_guard<std::mutex> guard(frame_mutex_);
         frame_generator_.reset();
+    }
+
+    void abort_scientific(const std::string &reason) {
+        if (scientific_writer_) scientific_writer_->abort(reason);
+    }
+
+    bool scientific_finalized() const {
+        return !scientific_writer_ || scientific_writer_->metrics().finalized;
     }
 
     void set_accumulation_time(std::uint32_t accumulation_us) {
@@ -422,6 +467,14 @@ private:
     void science_loop() noexcept {
         while (const auto block = science_queue_.wait_pop()) {
             try {
+                if (scientific_writer_) {
+                    const auto &meta = block->metadata();
+                    const auto timing = timeline_.observe_block(meta.first_event_index, block->events().size(),
+                        block->first_camera_us(), block->last_camera_us(), meta.receipt_monotonic_ns,
+                        meta.receipt_system_utc_ns, meta.sequence == 0);
+                    if (timing.segment != meta.segment)
+                        throw std::runtime_error("HDF5 timing segments disagree with acquisition segments");
+                }
                 if (science_pipeline_) {
                     science_pipeline_->consume(block);
                 } else {
@@ -494,20 +547,9 @@ private:
                 if (!scientific_writer_) {
                     return;
                 }
-                const auto receipt = first->metadata().receipt_monotonic_ns;
-                if (!have_observation_receipt_) {
-                    observation_first_receipt_ns_ = receipt;
-                    have_observation_receipt_ = true;
-                }
-                if (receipt < observation_first_receipt_ns_) {
-                    throw std::runtime_error(
-                        "host monotonic receipt moved backwards at a timing-segment start");
-                }
-                const auto session_start_us =
-                    (receipt - observation_first_receipt_ns_) / 1'000;
                 if (!scientific_writer_->try_begin_segment(
                         first->metadata().segment, first->first_camera_us(),
-                        session_start_us,
+                        timeline_.segments().back().session_origin_us,
                         first->metadata().first_event_index)) {
                     throw std::runtime_error(
                         "scientific writer rejected a timing-segment start: " +
@@ -550,18 +592,9 @@ private:
                     "scientific writer rejected a continuous timing-segment end: " +
                     scientific_writer_->error());
             }
-            const auto receipt = metadata.receipt_monotonic_ns;
-            if (!have_observation_receipt_) {
-                observation_first_receipt_ns_ = receipt;
-                have_observation_receipt_ = true;
-            }
-            if (receipt < observation_first_receipt_ns_) {
-                throw std::runtime_error(
-                    "host monotonic receipt moved backwards at a timing-segment start");
-            }
             if (!scientific_writer_->try_begin_segment(
                     metadata.segment, block->first_camera_us(),
-                    (receipt - observation_first_receipt_ns_) / 1'000,
+                    timeline_.segments().back().session_origin_us,
                     metadata.first_event_index)) {
                 throw std::runtime_error(
                     "scientific writer rejected a continuous timing-segment start: " +
@@ -655,13 +688,15 @@ private:
     std::atomic<std::uint64_t> callback_failures_{0};
     std::atomic<std::uint64_t> processing_failures_{0};
     std::atomic<bool> stopped_{false};
-    std::int64_t observation_first_receipt_ns_{0};
-    bool have_observation_receipt_{false};
+    ebc::timing::SessionTimeline timeline_{1'000'000, false};
     std::uint64_t system_receipt_segment_{0};
     std::int64_t last_system_receipt_ns_{0};
     bool have_system_receipt_{false};
     std::uint64_t direct_writer_segment_{0};
     std::uint64_t direct_writer_last_source_{0};
+    std::int64_t trigger_segment_hint_{-1};
+    std::int64_t trigger_segment_origin_us_{0};
+    std::int64_t last_external_trigger_us_{-1};
     bool have_direct_writer_segment_{false};
 };
 
@@ -702,7 +737,8 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
                          const std::optional<std::filesystem::path> &rawRecordingRoot,
                          std::uintmax_t rawReserveBytes, std::chrono::milliseconds rawCycle,
                          ebc::recording::ObservationMetadata observingMetadata,
-                         std::optional<std::filesystem::path> detectionProfile)
+                         std::optional<std::filesystem::path> detectionProfile,
+                         int hdf5Compression)
 {
     this->observingMetadata = std::move(observingMetadata);
     this->rawReserveBytes = rawReserveBytes;
@@ -761,7 +797,7 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
         static_cast<std::uint16_t>(camera.geometry().width()),
         static_cast<std::uint16_t>(camera.geometry().height()), frame_gen,
         this->isTransmissionEnabled, startDetection, scientificOutput,
-        continuousHdf5,
+        continuousHdf5, hdf5Compression,
         [&] {
             ebc::recording::ScientificWriterInitialMetadata metadata;
             const auto &configuration = camera.get_camera_configuration();
@@ -776,7 +812,7 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
             metadata.observation_json =
                 nlohmann::json{
                     {"session_time_basis",
-                     "host monotonic receipt delta from first decoded callback"},
+                     "camera elapsed time with host monotonic gaps across segment resets"},
                     {"session_time_basis_uncertainty",
                      "transport latency is uncalibrated"},
                     {"absolute_utc_status",
@@ -859,17 +895,20 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
     }
     if (triggerIn != nullptr)
     {
+        const auto channels = triggerIn->get_available_channels();
+        const auto main = channels.find(Metavision::I_TriggerIn::Channel::Main);
+        const short ppsChannel = main == channels.end() ? -1 : main->second;
         this->camera.ext_trigger().add_callback(
-            [this](const Metavision::EventExtTrigger *begin,
+            [this, &live_processing, ppsChannel](const Metavision::EventExtTrigger *begin,
                    const Metavision::EventExtTrigger *end)
         {
             for (const Metavision::EventExtTrigger *ev = begin; ev < end; ++ev)
             {
-                if (ev->p == 1)
+                const auto receipt = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                live_processing.submit_external_trigger(*ev, receipt);
+                if (ev->p == 1 && ev->id == ppsChannel)
                 {
-                    const auto receipt = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                             std::chrono::steady_clock::now().time_since_epoch())
-                                             .count();
                     const auto snapshot =
                         this->ppsSync.observeRisingEdge(ev->t, receipt);
                     this->auditPps(ev->t, receipt, snapshot);
@@ -1023,9 +1062,21 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
 
     this->exitFlag.store(true);
     this->controlScreen.setRefreshCallback({});
+    const bool streamWasRunning = this->camera.is_running();
+    const auto quiesced = this->lifecycle.quiesce_for_shutdown();
+    std::string captureFailure;
+    {
+        std::lock_guard<std::mutex> guard(this->cameraFaultMutex);
+        captureFailure = this->cameraFault;
+    }
+    if (captureFailure.empty() && (!streamWasRunning || !quiesced.ok))
+        captureFailure = "camera stream did not stop cleanly";
+    if (!captureFailure.empty())
+        live_processing.abort_scientific(captureFailure);
     if (this->isRecordingEnabled.load())
     {
-        this->stopRecording();
+        if (!captureFailure.empty()) this->recordingFailure = captureFailure;
+        this->stopRecording("observation shutdown", captureFailure.empty());
     }
     const auto shutdown = this->lifecycle.shutdown();
     if (!shutdown.ok)
@@ -1040,6 +1091,8 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
     this->gnss.stop();
     live_processing.stop();
     this->pollRecordingCompletion(true);
+    if (!live_processing.scientific_finalized())
+        throw std::runtime_error("scientific HDF5 failed to finalize; see processing diagnostics");
 }
 
 void EBCSyncCapture::stop()
@@ -1139,7 +1192,7 @@ bool EBCSyncCapture::startRecording()
     return true;
 }
 
-bool EBCSyncCapture::stopRecording(const std::string &completionReason)
+bool EBCSyncCapture::stopRecording(const std::string &completionReason, bool captureQuiesced)
 {
     this->backendFailure.clear();
     const auto recordingStopped = this->lifecycle.stop_recording(this->currentSaveName);
@@ -1205,7 +1258,7 @@ bool EBCSyncCapture::stopRecording(const std::string &completionReason)
             std::lock_guard<std::mutex> guard(this->cameraFaultMutex);
             if (!this->cameraFault.empty()) this->recordingFailure = this->cameraFault;
         }
-        if (!this->camera.is_running() && this->recordingFailure.empty())
+        if (!captureQuiesced && !this->camera.is_running() && this->recordingFailure.empty())
             this->recordingFailure = "camera stream ended unexpectedly during recording";
         if (!this->recordingFailure.empty()) throw std::runtime_error(this->recordingFailure);
         const auto completedPath = this->recordingSession->final_directory().string();
@@ -1751,7 +1804,8 @@ int main(int argc, char **argv)
                         options.start_detection, options.scientific_hdf5,
                         options.continuous_hdf5,
                         options.raw_recording_root, options.raw_reserve_bytes, options.raw_cycle,
-                        options.observing_metadata, options.detection_profile);
+                        options.observing_metadata, options.detection_profile,
+                        options.hdf5_compression.value_or(1));
         return EXIT_SUCCESS;
     }
     catch (const std::exception &error)

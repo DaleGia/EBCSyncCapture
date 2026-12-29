@@ -6,24 +6,33 @@ development for EBCSyncCapture. It is separate from the earlier
 candidate in `src/recording/scientific_writer.hpp`: it has cross-language
 round-trip tests and is connected to the live camera science worker through the
 bounded asynchronous adapter in `src/recording/scientific_async_writer.hpp`.
-Short covered-sensor lifecycle runs have been validated; long-duration and
-hardware-triggered event-recovery tests remain outstanding.
+Covered-camera acquisition, exact replay, disk-full handling, and storage
+benchmarks are described below. Field endurance and physical PPS calibration
+remain separate validation tasks.
 
-The live executable exposes two non-overlapping modes. `--scientific-hdf5`
-stores triggered unfiltered full-sensor windows. `--continuous-hdf5` queues
+The live executable supports preview only (`--start-preview`), independent RAW
+and sidecars (`--raw-recording-root DIRECTORY`), triggered unfiltered HDF5
+(`--scientific-hdf5 PATH`), RAW plus triggered HDF5 (both flags), and continuous
+unfiltered HDF5 (`--continuous-hdf5 PATH`). Continuous HDF5 queues
 every immutable decoded block and stores all original decoded events. Optional
 detection in continuous mode writes candidates and window/source-range audit
-metadata without duplicating the event payload.
+metadata without duplicating the event payload. Set `--hdf5-compression none`
+to disable compression or choose a lossless deflate level from `0` to `9`.
+The default is `1`. The selected codec is recorded in `/events` as `lossless_codec`.
 
 ## Publication and integrity
 
 The writer creates `NAME.h5.partial` with root attributes
 `schema=EBC-scientific-1` and `complete=no`. On normal finalisation it flushes
-and closes all packet tables, synchronises data to the filesystem, creates the
-requested final name using a no-overwrite hard link, synchronises the directory,
-changes the shared inode to `complete=yes`, synchronises it, and removes the
-partial name. A crash can therefore expose an incomplete file, but cannot label
-an unpublished file complete. Existing final or partial names are refused.
+and closes the packet tables, writes `complete=yes`, then flushes, closes and
+syncs the HDF5 file before creating the final name with a no-overwrite hard link.
+It syncs the directory, removes the partial link, and syncs again. The Python
+reader refuses `.partial` paths even if the writer was interrupted after
+closing the complete file but before publishing it. Existing final or partial
+names are refused. A failed write or publication retains the partial artifact.
+The writer preallocates an anonymous 2 MiB cleanup reserve and checks remaining
+space during event writes and before finalization. The reserve is released before
+HDF5 handle cleanup. A concurrent writer can still exhaust space between checks.
 
 The current `complete=yes` indicator proves only that the writer completed its
 normal close sequence. It does not prove that the camera or USB transport
@@ -54,7 +63,12 @@ filter, crop, sort, merge, or deduplicate events. Source indices preserve gaps
 between selected trigger windows. A zero-count block explicitly records a time
 interval known to contain no events; absence of a block does not make that
 claim. HDF5 records numeric datatype metadata, so readers need not assume host
-byte order.
+byte order. `/events/external_triggers` retains both edge polarities, original
+camera timestamps, channel IDs, callback order and duplicate edges separately
+from the CD stream. Its segment field is a hint and can be `-1` near acquisition
+boundaries. RAW replay retains the original trigger values and leaves the
+segment hint and monotonic arrival time unresolved (`-1`). Trigger edges do not
+imply PPS-to-UTC association.
 
 Triggered recordings must receive merged, full-sensor event windows from the
 unfiltered history pipeline. Detection output belongs in `/detections`; it must
@@ -88,8 +102,9 @@ receiver, association, trigger, camera, and optical latency all require physical
 validation. The present computer has no satellite view or physical PPS, so no
 absolute timing accuracy is claimed.
 
-The current live adapter derives each segment's `session_start_us` from the
-host-monotonic receipt delta relative to the first decoded callback. Each camera
+The live adapter uses the shared session timeline model. Across a reset, the
+new segment starts at the preceding session time plus the host-monotonic
+receipt gap. Within a segment, elapsed time comes from the camera. Each camera
 callback captures adjacent host monotonic and system-clock observations; the
 adapter samples those pairs into `/timing/system` at segment start and
 approximately every 100 ms thereafter.
@@ -171,15 +186,66 @@ The reader rejects an unknown schema, a non-complete file, and a missing
 required hierarchy. A final name that is absent while its `.partial` name is
 present is reported as an incomplete recording.
 
-## Outstanding validation
+## Production-mode replay and storage benchmark
 
-- Add per-dataset checksums or chunk integrity records and recovery tooling.
-- Benchmark compression levels against Metavision RAW and sustained IMX636
-  traffic on the target disk.
-- Simulate disk-full and mid-finalisation failures on a disposable filesystem.
-- Confirm exact triggered-window recovery against an independent continuous
-  hardware recording.
-- Validate real PPS association and uncertainty with an external time reference.
+`offline/validate_recording_modes.py APP STORAGE_BENCH --temp-parent DIRECTORY`
+checks all five live modes with the camera. A permissive test profile generates
+triggered windows from covered-sensor events. In the simultaneous mode, selected
+source indices are mapped to native RAW replay indices to compare every tuple.
+On the covered IMX636, the combined test recovered 917,623 exact tuples with
+no extras or omissions compared with the union of audited time windows.
+At application shutdown, capture quiesces with both consumers attached so the
+last buffer can enter both writers. Independently starting or stopping RAW
+during capture still allows different extents. Software fixtures check exact
+external trigger fields, empty coverage, gaps, repeated timestamps, and a
+packed delta of 65,535 µs followed by a new block at 65,536 µs. A private 4 MiB
+tmpfs exercises real HDF5 ENOSPC. A late destination collision verifies that the
+existing path is preserved and the staged file is not published.
+
+The simulated timing fixture associates PPS epoch messages with camera edges
+using the C++ timing model and stores them through the asynchronous writer.
+The Python reader reproduces integer camera, session and host values, the
+locked GNSS estimate under simulated 10 ppm drift, and the exact epoch at an
+isolated reset-segment anchor. A neighbouring event remains invalid for
+absolute UTC. The returned uncertainty describes recorded anchor uncertainty.
+
+A covered IMX636 run streamed for about 13 seconds and finalized 13,055,669
+continuous HDF5 events at 6.196 bytes/event without software rejection. The
+independently started native RAW file contained 12,941,499 events, with a verified
+first source index of 110,277. This run preceded the common shutdown cutoff.
+Total launch, capture, RAW replay verification and shutdown took 17.65 s, with
+3.46 CPU seconds.
+
+A separate 30-second covered-camera run with deflate level 1 finalized all
+32,933,943 decoded events, with zero reported software rejections and writer
+queue high water of 394,824 bytes. The result was 160,488,946 bytes (4.873
+bytes/event). Launch, acquisition and shutdown took 38.57 s with 13.50 process
+CPU seconds. The native tuple reader reopened all rows at 23.33 MEv/s. This
+validates sustained writing at the covered-camera rate for that interval.
+
+These are medians of three serial runs on the same 12,941,499 events from the
+physical EVT3 RAW stream, on the development host's ext4 NVMe. Write tests read
+that RAW, decode and fingerprint tuples, write the target format and sync it.
+Read tests reopen the output, reconstruct and fingerprint the tuples. All runs
+produced the same ordered-tuple fingerprint. Immediate reads are cache-warm.
+Process CPU is relative to wall clock and can exceed 100% across multiple cores.
+
+| Format | Bytes/event | Write MEv/s | Write CPU | Read MEv/s | Read CPU |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Metavision RAW | 5.381 | 35.58 | 279% | 40.33 | 309% |
+| Scientific HDF5, none | 6.182 | 18.43 | 191% | 68.92 | 458% |
+| Scientific HDF5, deflate 1 | 4.842 | 5.68 | 128% | 22.46 | 216% |
+| Scientific HDF5, deflate 6 | 4.804 | 2.82 | 114% | 23.22 | 220% |
+
+The installed OpenEB SDK rejected the native HDF5/ECF writer probe with
+`HDF5 is not available`. It was built with `HDF5_DISABLED=ON`. RAW needs the
+Metavision HAL decoder plugin for its event encoding. Scientific HDF5 uses
+the system HDF5 library and its built-in deflate filter, with h5py for the
+Python reader. Repeat with `ebc_storage_bench write INPUT.raw OUTPUT
+raw|ecf|none|0..9` and `ebc_storage_bench read OUTPUT raw|ecf|custom`.
+The benchmark measures native tuple reconstruction, independent of Python
+timing interpolation. Checksums, recovery tooling, cold-cache measurements,
+long-duration endurance and real PPS validation remain field-readiness work.
 
 ## 2026-12-28 covered-sensor live validation
 
