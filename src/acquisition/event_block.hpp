@@ -33,7 +33,11 @@ struct BlockMetadata {
     std::int64_t receipt_system_utc_ns{-1};
 };
 
+class EventBlockPool;
+
 class EventBlock final {
+    friend class EventBlockPool;
+    struct PooledStorage {};
 public:
     EventBlock(BlockMetadata metadata, std::vector<Event> events)
         : metadata_(metadata), events_(std::move(events)) {
@@ -62,6 +66,10 @@ public:
             previous = event.camera_us;
         }
     }
+
+    // Used after DecodedEventSource has validated the metadata and each event.
+    EventBlock(BlockMetadata metadata, std::vector<Event> &events, PooledStorage) noexcept
+        : metadata_(metadata), events_(std::move(events)) {}
 
     const BlockMetadata &metadata() const noexcept { return metadata_; }
     const std::vector<Event> &events() const noexcept { return events_; }

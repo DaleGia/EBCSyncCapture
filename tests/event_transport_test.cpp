@@ -6,6 +6,8 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <iostream>
+#include <string_view>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -43,9 +45,64 @@ EventBlockRef make_block(std::uint64_t segment, std::uint64_t sequence,
     return block;
 }
 
+void benchmark() {
+    using Clock = std::chrono::steady_clock;
+    const auto clock_ns = [] {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+            Clock::now().time_since_epoch()).count();
+    };
+    EventBlockPool pool(1024ULL << 20, 512);
+    BoundedEventQueue queue(4096, 512ULL << 20);
+    UnfilteredRingBuffer ring(2'000'000, 768ULL << 20);
+    DecodedEventSource source(1280, 720, [&](const auto &block) {
+        require(queue.try_push(block) == PushResult::Accepted, "benchmark queue exhausted");
+    }, &pool, [](const auto &) { throw std::runtime_error("benchmark pool exhausted"); });
+    std::vector<Event> batch(512);
+    std::uint64_t source_index = 0;
+    std::int64_t camera_start = 0;
+    for (const auto events_per_us : {10, 20}) {
+        constexpr std::int64_t span_us = 2'100'000;
+        const auto count = span_us * events_per_us;
+        std::int64_t maximum_queue_age_ns = 0;
+        const auto start_ns = clock_ns();
+        for (std::int64_t i = 0; i < count;) {
+            const auto chunk = std::min<std::int64_t>(batch.size(), count - i);
+            for (std::int64_t offset = 0; offset < chunk; ++offset) {
+                batch[offset] = {camera_start + (i + offset) / events_per_us,
+                    static_cast<std::uint16_t>((i + offset) % 1280), 0,
+                    static_cast<std::uint8_t>(offset % 2)};
+            }
+            const auto receipt = clock_ns();
+            source.submit(batch.begin(), batch.begin() + chunk, receipt,
+                          [](const Event &event) { return event; });
+            const auto block = queue.try_pop();
+            maximum_queue_age_ns = std::max(maximum_queue_age_ns, clock_ns() - receipt);
+            require(block && block->metadata().first_event_index == source_index &&
+                        block->events().size() == static_cast<std::size_t>(chunk),
+                    "benchmark transport changes source indices");
+            require(ring.append(block), "benchmark ring rejected input");
+            i += chunk;
+            source_index += chunk;
+        }
+        const auto elapsed = clock_ns() - start_ns;
+        const auto history = ring.metrics();
+        require(history.retained_history_us >= 2'000'000, "insufficient full-rate history");
+        std::cout << "transport replay input_MEv_s=" << events_per_us
+                  << " throughput_MEv_s=" << 1000.0 * count / elapsed
+                  << " max_handoff_ns=" << maximum_queue_age_ns
+                  << " pool_high_water_bytes=" << pool.metrics().high_water_bytes
+                  << " retained_history_us=" << history.retained_history_us << '\n';
+        camera_start += span_us;
+    }
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--benchmark") {
+        benchmark();
+        return EXIT_SUCCESS;
+    }
     struct Decoded {
         std::int64_t timestamp;
         std::uint16_t x;
@@ -226,6 +283,58 @@ int main() {
     const auto gapped = discontinuous.select(0, 0, 199);
     require(gapped.known_gap && !gapped.software_coverage_complete,
             "known gaps invalidate complete-coverage claims");
+
+    {
+        EventBlockPool pool(600, 4);
+        std::vector<EventBlockRef> pending;
+        std::vector<PoolLoss> rejected;
+        DecodedEventSource source(32, 32, [&](const auto &block) { pending.push_back(block); },
+                                  &pool, [&](const auto &gap) { rejected.push_back(gap); });
+        const std::vector<Event> events{{10, 0, 0, 0}, {10, 0, 0, 0}, {10, 1, 0, 1},
+            {11, 0, 0, 0}, {12, 0, 0, 0}, {12, 1, 0, 0}, {12, 2, 0, 0}, {13, 0, 0, 0}};
+        const auto identity = [](const Event &event) { return event; };
+        source.submit(events.begin(), events.end(), 1, identity);
+        require(pending.size() == 2 && pending[0]->events().size() == 4 &&
+                    pending[1]->metadata().first_event_index == 4,
+                "long callback splits into fixed pool slots with exact source indices");
+        while (pool.metrics().used_bytes < pool.metrics().capacity_bytes)
+            source.submit(events.end() - 1, events.end(), 2, identity);
+        auto external_reference = pending.front();
+        const auto old_address = external_reference.get();
+        const auto before = source.snapshot().events;
+        const std::vector<Event> missing{{13, 0, 0, 1}, {15, 0, 0, 0}, {16, 0, 0, 1}};
+        source.submit(missing.begin(), missing.end(), 3, identity);
+        require(rejected.size() == 1 &&
+                    rejected[0].metadata.first_event_index == before &&
+                    rejected[0].event_count == 3 && rejected[0].first_camera_us == 13 &&
+                    rejected[0].last_camera_us == 16,
+                "pool exhaustion produces an exact loss interval");
+        pending.erase(pending.begin());
+        source.submit(missing.end() - 1, missing.end(), 4, identity);
+        require(rejected.size() == 2 && external_reference->events()[1].camera_us == 10,
+                "external pin prevents reuse after queue releases its reference");
+        external_reference.reset();
+        source.submit(missing.end() - 1, missing.end(), 5, identity);
+        require(pending.back().get() == old_address &&
+                    pending.back()->metadata().first_event_index == before + 4 &&
+                    pending.back()->events().size() == 1 &&
+                    pool.metrics().high_water_bytes == pool.metrics().capacity_bytes,
+                "last release permits exact slot reuse and preserves indices after gaps");
+        require(source.snapshot().pool_rejected_events == 4,
+                "all pool-rejected events are counted");
+    }
+
+    {
+        UnfilteredRingBuffer capacity_limited(2'000'000, bytes * 2);
+        capacity_limited.append(first);
+        capacity_limited.append(make_block(0, 1, 4, 100, 199));
+        capacity_limited.append(make_block(0, 2, 8, 200, 299));
+        const auto losses = capacity_limited.take_loss_intervals();
+        require(losses.size() == 1 && losses.front().reason == RejectionReason::HistoryCapacity &&
+                    losses.front().first_event_index == 0 && losses.front().event_count == 4 &&
+                    !capacity_limited.select(0, 0, 299).software_coverage_complete,
+                "memory eviction inside requested history reports exact lost coverage");
+    }
 
     return EXIT_SUCCESS;
 }

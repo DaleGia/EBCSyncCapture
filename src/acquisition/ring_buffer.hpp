@@ -1,6 +1,6 @@
 #pragma once
 
-#include "acquisition/event_block.hpp"
+#include "acquisition/bounded_queue.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -120,13 +120,16 @@ public:
         while (!blocks_.empty() &&
                (expired_locked(block->metadata().software_coverage_end_us) ||
                 bytes > available_bytes(off_ring_pinned, retained_bytes_))) {
+            if (!expired_locked(block->metadata().software_coverage_end_us))
+                log_history_loss(blocks_.front(), RejectionReason::HistoryCapacity);
             evict_front_locked();
             off_ring_pinned = off_ring_pinned_bytes();
         }
         if (bytes > available_bytes(off_ring_pinned, retained_bytes_)) {
             ++rejected_blocks_;
             rejected_events_ += block->events().size();
-            gaps_.push_back({block->metadata().segment,
+            log_history_loss(block, RejectionReason::HistoryRejected);
+            remember_gap({block->metadata().segment,
                              block->metadata().first_event_index,
                              static_cast<std::uint64_t>(block->events().size()),
                              block->first_camera_us(),
@@ -243,12 +246,30 @@ public:
                 evicted_blocks_, evicted_events_, rejected_blocks_, rejected_events_};
     }
 
+    std::vector<LossInterval> take_loss_intervals() { return losses_.take(); }
+    std::uint64_t unlogged_loss_intervals() const { return losses_.unlogged_intervals(); }
+
     std::vector<RingGap> gaps() const {
         std::lock_guard<std::mutex> guard(mutex_);
         return {gaps_.begin(), gaps_.end()};
     }
 
 private:
+    void log_history_loss(const EventBlockRef &block, RejectionReason reason) {
+        losses_.record(block->metadata(), block->events().size(), block->first_camera_us(),
+                       block->last_camera_us(), reason);
+    }
+
+    void remember_gap(RingGap gap) {
+        if (!gaps_.empty() && gaps_.back().segment == gap.segment &&
+            gaps_.back().first_event_index + gaps_.back().event_count == gap.first_event_index) {
+            gaps_.back().event_count += gap.event_count;
+            gaps_.back().last_camera_us = gap.last_camera_us;
+        } else {
+            gaps_.push_back(gap);
+        }
+    }
+
     std::pair<std::size_t, std::size_t> pinned_usage() const {
         std::lock_guard<std::mutex> guard(pin_state_->mutex);
         return {pin_state_->pinned_bytes, pin_state_->off_ring_bytes};
@@ -299,7 +320,7 @@ private:
                 throw std::invalid_argument("out-of-order event block segment");
             }
             if (block->metadata().first_event_index > previous_end_event_index_) {
-                gaps_.push_back({block->metadata().segment,
+                remember_gap({block->metadata().segment,
                                  previous_end_event_index_,
                                  block->metadata().first_event_index - previous_end_event_index_,
                                  block->first_camera_us(),
@@ -316,7 +337,7 @@ private:
             throw std::invalid_argument("out-of-order event block");
         }
         if (block->metadata().first_event_index > previous_end_event_index_) {
-            gaps_.push_back({block->metadata().segment,
+            remember_gap({block->metadata().segment,
                              previous_end_event_index_,
                              block->metadata().first_event_index - previous_end_event_index_,
                              previous_coverage_end_us_,
@@ -351,6 +372,7 @@ private:
     mutable std::mutex mutex_;
     std::deque<EventBlockRef> blocks_;
     std::deque<RingGap> gaps_;
+    LossLedger losses_;
     std::size_t retained_bytes_{0};
     std::size_t high_water_bytes_{0};
     std::uint64_t evicted_blocks_{0};

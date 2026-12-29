@@ -45,6 +45,8 @@
 #include "acquisition/decoded_source.hpp"
 #include "acquisition/ring_buffer.hpp"
 #include "performance/monitor.hpp"
+#include <metavision/hal/facilities/i_hw_identification.h>
+#include <metavision/hal/utils/raw_file_header.h>
 #include "processing/live_science.hpp"
 #include "profiles/live_profiles.hpp"
 #include "recording/scientific_async_writer.hpp"
@@ -200,7 +202,10 @@ public:
     static constexpr std::size_t preview_queue_bytes = 128ULL * 1024 * 1024;
     static constexpr std::size_t science_queue_bytes = 512ULL * 1024 * 1024;
     static constexpr std::int64_t required_history_us = 2'000'000;
-    static constexpr std::size_t ring_bytes = 1024ULL * 1024 * 1024;
+    static constexpr std::size_t event_pool_bytes = 1024ULL * 1024 * 1024;
+    static constexpr std::size_t events_per_slot = 512;
+    // Leave room for new callbacks while history and off-ring pins are resident.
+    static constexpr std::size_t ring_bytes = 768ULL * 1024 * 1024;
     static constexpr std::size_t writer_queue_bytes = 512ULL * 1024 * 1024;
 
     LiveProcessing(std::uint16_t width, std::uint16_t height,
@@ -211,16 +216,19 @@ public:
                    ebc::recording::ScientificWriterInitialMetadata
                        scientific_metadata,
                    std::function<void(std::uint64_t)> timing_segment_sink,
+                   std::function<void()> raw_gap_sink,
                    std::function<void(const ebc::acquisition::EventBlockRef &)>
                        observation_audit_sink,
                    ebc::profiles::LiveProfiles &profiles,
                    std::function<void(const ebc::recording::ProfileRevision &)> profile_audit_sink)
         : frame_generator_(frame_generator), preview_enabled_(preview_enabled),
+          pool_(event_pool_bytes, events_per_slot),
           preview_queue_(256, preview_queue_bytes),
           science_queue_(4096, science_queue_bytes),
           ring_(required_history_us, ring_bytes),
           scientific_continuous_(scientific_continuous),
           timing_segment_sink_(std::move(timing_segment_sink)),
+          raw_gap_sink_(std::move(raw_gap_sink)),
           observation_audit_sink_(std::move(observation_audit_sink)),
           profiles_(profiles), profile_audit_sink_(std::move(profile_audit_sink)),
           scientific_writer_(scientific_output
@@ -234,14 +242,7 @@ public:
                                 ? make_science_pipeline()
                                 : nullptr),
           source_(width, height, [this](const ebc::acquisition::EventBlockRef &block) {
-              if (block->metadata().sequence == 0) {
-                  trigger_segment_hint_ = static_cast<std::int64_t>(block->metadata().segment);
-                  trigger_segment_origin_us_ = block->first_camera_us();
-                  last_external_trigger_us_ = -1;
-              }
-              if (block->metadata().sequence == 0 && timing_segment_sink_) {
-                  timing_segment_sink_(block->metadata().segment);
-              }
+              begin_callback_segment(block->metadata(), block->first_camera_us());
               if (observation_audit_sink_) {
                   observation_audit_sink_(block);
               }
@@ -254,6 +255,14 @@ public:
                   {block->metadata().segment, block->last_camera_us(),
                    block->metadata().receipt_monotonic_ns,
                    block->end_event_index()});
+          }, &pool_, [this](const ebc::acquisition::PoolLoss &gap) {
+              begin_callback_segment(gap.metadata, gap.first_camera_us);
+              pool_losses_.record(gap.metadata, gap.event_count, gap.first_camera_us,
+                                  gap.last_camera_us, ebc::acquisition::RejectionReason::PoolExhausted);
+              if (raw_gap_sink_) raw_gap_sink_();
+              monitor_.observe(ebc::performance::Stage::Received,
+                  {gap.metadata.segment, gap.last_camera_us, gap.metadata.receipt_monotonic_ns,
+                   gap.metadata.first_event_index + gap.event_count});
           }) {
         monitor_.set_stream_expected(true);
         science_worker_ = std::thread([this] { science_loop(); });
@@ -273,10 +282,8 @@ public:
 
     void submit(const Metavision::EventCD *begin,
                 const Metavision::EventCD *end) noexcept {
+        const auto receipt = monotonic_now_ns();
         try {
-            const auto receipt = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                     std::chrono::steady_clock::now().time_since_epoch())
-                                     .count();
             const auto receipt_system_utc =
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::system_clock::now().time_since_epoch())
@@ -292,6 +299,14 @@ public:
             std::lock_guard<std::mutex> guard(error_mutex_);
             last_error_ = error.what();
         }
+        const auto elapsed = monotonic_now_ns() - receipt;
+        ++callback_count_;
+        callback_total_ns_ += elapsed;
+        callback_max_ns_ = std::max(callback_max_ns_, elapsed);
+        auto bucket = std::size_t{0};
+        while (bucket + 1 < callback_latency_.size() && elapsed > (1LL << bucket) * 1000)
+            ++bucket;
+        ++callback_latency_[bucket];
     }
 
     void submit_gnss(const GNSSSnapshot &snapshot) noexcept {
@@ -379,8 +394,18 @@ public:
         const auto ring = science_pipeline_ ? science_pipeline_->ring_metrics() :
                                               ring_.metrics();
         const auto source = source_.snapshot();
+        const auto pool = pool_.metrics();
+        log_losses("pool", pool_losses_.take(), pool_losses_.unlogged_intervals());
+        log_losses("science", science_queue_.take_loss_intervals(),
+                   science_queue_.unlogged_loss_intervals());
+        log_losses("preview", preview_queue_.take_loss_intervals(),
+                   preview_queue_.unlogged_loss_intervals());
+        log_losses("history",
+                   science_pipeline_ ? science_pipeline_->take_ring_losses() : ring_.take_loss_intervals(),
+                   science_pipeline_ ? science_pipeline_->unlogged_ring_losses() : ring_.unlogged_loss_intervals());
         const bool upstream_failure =
-            callback_failures_.load() != 0 || science.rejected_events != 0 ||
+            callback_failures_.load() != 0 || source.pool_rejected_events != 0 ||
+            science.rejected_events != 0 ||
             ring.rejected_events != 0 || processing_failures_.load() != 0;
         if (scientific_writer_ && upstream_failure) {
             scientific_writer_->abort(
@@ -400,12 +425,19 @@ public:
                 science_queue_.oldest_receipt_monotonic_ns()});
         monitor_.set_history(ring.retained_history_us, required_history_us);
         monitor_.set_integrity_counters(
-            science.rejected_events + ring.rejected_events, 0, 0);
+            source.pool_rejected_events + science.rejected_events + ring.rejected_events, 0, 0);
         const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
                              std::chrono::steady_clock::now().time_since_epoch())
                              .count();
         const auto performance = monitor_.sample(now);
         std::cout << "Live processing summary: received_events=" << source.events
+                  << " pool_capacity_bytes=" << pool.capacity_bytes
+                  << " pool_high_water_bytes=" << pool.high_water_bytes
+                  << " pool_rejected_events=" << source.pool_rejected_events
+                  << " callback_count=" << callback_count_
+                  << " callback_mean_ns=" << (callback_count_ ? callback_total_ns_ / callback_count_ : 0)
+                  << " callback_p99_upper_us=" << callback_percentile(99)
+                  << " callback_max_ns=" << callback_max_ns_
                   << " blocks=" << source.blocks
                   << " segments=" << source.segments
                   << " preview_accepted_events=" << preview.accepted_events
@@ -443,9 +475,7 @@ public:
                   << " warning=" << static_cast<int>(performance.warning)
                   << " transport_loss=unknown"
                   << std::endl;
-        if (callback_failures_.load() != 0 || preview.rejected_events != 0 ||
-            science.rejected_events != 0 || ring.rejected_events != 0 ||
-            processing_failures_.load() != 0 || !scientific_ok) {
+        if (upstream_failure || preview.rejected_events != 0 || !scientific_ok) {
             std::cerr << "Live processing integrity warning: callback_failures="
                       << callback_failures_.load()
                       << " preview_rejected_events=" << preview.rejected_events
@@ -464,6 +494,46 @@ public:
     }
 
 private:
+    static std::int64_t monotonic_now_ns() {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
+    void begin_callback_segment(const ebc::acquisition::BlockMetadata &metadata,
+                                std::int64_t camera_us) {
+        if (metadata.sequence != 0) return;
+        trigger_segment_hint_ = static_cast<std::int64_t>(metadata.segment);
+        trigger_segment_origin_us_ = camera_us;
+        last_external_trigger_us_ = -1;
+        if (timing_segment_sink_) timing_segment_sink_(metadata.segment);
+    }
+
+    std::int64_t callback_percentile(std::uint64_t percentile) const {
+        std::uint64_t total = 0;
+        for (std::size_t bucket = 0; bucket < callback_latency_.size(); ++bucket) {
+            total += callback_latency_[bucket];
+            if (total * 100 >= callback_count_ * percentile)
+                return 1LL << bucket;
+        }
+        return 0;
+    }
+
+    static void log_losses(const char *stage, const std::vector<ebc::acquisition::LossInterval> &losses,
+                           std::uint64_t unlogged) {
+        for (const auto &loss : losses) {
+            std::cerr << "Event coverage gap stage=" << stage
+                      << " reason=" << static_cast<int>(loss.reason)
+                      << " segment=" << loss.segment
+                      << " first_source=" << loss.first_event_index
+                      << " events=" << loss.event_count
+                      << " first_camera_us=" << loss.first_camera_us
+                      << " last_camera_us=" << loss.last_camera_us << '\n';
+        }
+        if (unlogged)
+            std::cerr << "Event coverage ledger saturated stage=" << stage
+                      << " unlogged_intervals=" << unlogged << '\n';
+    }
+
     void science_loop() noexcept {
         while (const auto block = science_queue_.wait_pop()) {
             try {
@@ -667,11 +737,14 @@ private:
 
     Metavision::PeriodicFrameGenerationAlgorithm &frame_generator_;
     std::atomic<bool> &preview_enabled_;
+    ebc::acquisition::EventBlockPool pool_;
+    ebc::acquisition::LossLedger pool_losses_;
     ebc::acquisition::BoundedEventQueue preview_queue_;
     ebc::acquisition::BoundedEventQueue science_queue_;
     ebc::acquisition::UnfilteredRingBuffer ring_;
     bool scientific_continuous_{false};
     std::function<void(std::uint64_t)> timing_segment_sink_;
+    std::function<void()> raw_gap_sink_;
     std::function<void(const ebc::acquisition::EventBlockRef &)>
         observation_audit_sink_;
     ebc::profiles::LiveProfiles &profiles_;
@@ -680,6 +753,10 @@ private:
     std::unique_ptr<ebc::processing::LiveSciencePipeline> science_pipeline_;
     ebc::performance::Monitor monitor_;
     ebc::acquisition::DecodedEventSource source_;
+    std::array<std::uint64_t, 24> callback_latency_{};
+    std::uint64_t callback_count_{0};
+    std::uint64_t callback_total_ns_{0};
+    std::int64_t callback_max_ns_{0};
     std::thread preview_worker_;
     std::thread science_worker_;
     std::mutex frame_mutex_;
@@ -824,6 +901,7 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
             return metadata;
         }(),
         [this](std::uint64_t segment) { this->ppsSync.startSegment(segment); },
+        [this] { this->pendingRawOverflow = true; },
         [this](const ebc::acquisition::EventBlockRef &block) {
             this->auditBlock(block);
         }, profiles, [this](const ebc::recording::ProfileRevision &revision) {
@@ -853,7 +931,7 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
         {
             std::lock_guard<std::mutex> guard(this->recordingAuditMutex);
             if (this->rawWriter && this->recordingAudit) {
-                if (!this->rawWriter->add_raw_data(data, size) || this->pendingRawOverflow)
+                if (!this->rawWriter->try_buffer(data, size) || this->pendingRawOverflow)
                     this->recordingAudit->try_block(nullptr);
                 else
                     this->rawPayloadBytes += size;
@@ -1453,8 +1531,13 @@ bool EBCSyncCapture::start_recording(const std::string &path)
             biasPath.replace_extension(".bias");
             this->camera.biases().save_to_file(biasPath.string());
         }
-        auto writer = std::make_shared<Metavision::RAWEventFileWriter>(path);
-        writer->add_metadata_map_from_camera(this->camera);
+        auto *identification = this->camera.get_device().get_facility<Metavision::I_HW_Identification>();
+        if (!identification) throw std::runtime_error("camera RAW header facility is unavailable");
+        auto header = identification->get_header();
+        header.add_date();
+        std::ostringstream encoded_header;
+        encoded_header << header;
+        auto writer = std::make_shared<ebc::recording::RawAsyncWriter>(path, encoded_header.str());
         std::lock_guard<std::mutex> guard(this->recordingAuditMutex);
         this->rawPayloadBytes = 0;
         if (this->recordingAudit && this->currentDetectionRevision &&
@@ -1476,7 +1559,7 @@ bool EBCSyncCapture::stop_recording(const std::string &path)
     this->backendFailure.clear();
     try
     {
-        std::shared_ptr<Metavision::RAWEventFileWriter> writer;
+        std::shared_ptr<ebc::recording::RawAsyncWriter> writer;
         {
             std::lock_guard<std::mutex> guard(this->recordingAuditMutex);
             writer = std::move(this->rawWriter);

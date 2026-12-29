@@ -63,8 +63,8 @@ def run(app, bench, parent):
         profile.update(id="mode-validation", name="Mode validation", builtin=False)
         # The independent RAW writer starts after streaming. Delay detection
         # until the RAW and HDF5 writers are both active.
-        profile["detection"].update(bin_origin_us=250_000, spatial_radius_px=3,
-            temporal_radius_us=3000, minimum_neighbours=1, minimum_unique_pixels=2,
+        profile["detection"].update(bin_origin_us=250_000, bin_us=20_000, spatial_radius_px=8,
+            cluster_radius_px=8, temporal_radius_us=50_000, minimum_neighbours=1, minimum_unique_pixels=2,
             minimum_cluster_events=2, polarity="both")
         profile["recording"].update(pre_trigger_us=0, post_trigger_us=0)
         profile_path = root / "mode-profile.json"

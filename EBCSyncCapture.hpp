@@ -26,7 +26,7 @@
 #include "recording/session_audit.hpp"
 #include "GUIControl.hpp"
 #include <metavision/sdk/driver/camera.h>
-#include <metavision/sdk/driver/raw_event_file_writer.h>
+#include "recording/raw_async_writer.hpp"
 
 /*****************************************************************************/
 /*MACROS                                                             */
@@ -74,7 +74,7 @@ private:
     std::string currentSaveName;
     std::unique_ptr<ebc::recording::ObservationSession> recordingSession;
     std::shared_ptr<ebc::recording::ObservationAuditWriter> recordingAudit;
-    std::shared_ptr<Metavision::RAWEventFileWriter> rawWriter;
+    std::shared_ptr<ebc::recording::RawAsyncWriter> rawWriter;
     std::uint64_t rawPayloadBytes{0};
     std::vector<ebc::acquisition::EventBlockRef> pendingRawBlocks;
     std::size_t pendingRawBytes{0};

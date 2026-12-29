@@ -156,6 +156,8 @@ public:
     }
 
     acquisition::RingMetrics ring_metrics() const { return ring_.metrics(); }
+    std::vector<acquisition::LossInterval> take_ring_losses() { return ring_.take_loss_intervals(); }
+    std::uint64_t unlogged_ring_losses() const { return ring_.unlogged_loss_intervals(); }
 
     std::uint64_t candidate_count() const noexcept { return candidate_count_; }
     // The rate controller samples on the same worker after detector consume.
