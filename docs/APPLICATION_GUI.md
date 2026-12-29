@@ -88,6 +88,12 @@ and 47 PID decisions.
 
 An isolated 4 MiB full-disk test displayed a critical failed-recording warning
 with 200 ms UI delays and preview off. The HDF5 file stayed partial.
+With the same UI delay, the writer-stall fixture displayed a critical warning
+and recovered 1,917,846 contiguous events with preview off. The recoverable
+science-stall runs matched 4,632,079 events in Preserve mode and 1,232,245 in
+Realtime mode against simultaneous RAW, including explicit detection gaps.
+A separate 900 ms stall at a higher input rate exhausted the science queue,
+reported 289,806 software-dropped events, and left the affected HDF5 partial.
 
 Physical USB cable interruption and PPS accuracy remain tracked separately.
 Calibrated automatic bias operation requires scene and sensor validation.
