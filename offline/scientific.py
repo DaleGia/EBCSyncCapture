@@ -355,7 +355,7 @@ class ScientificRecording:
         if anchors.ndim != 2 or anchors.shape[1] != 7:
             raise ValueError("invalid PPS anchor table")
         anchors = anchors[(anchors[:, 1] >= 0) & (anchors[:, 2] >= 0) &
-                          (anchors[:, 3] >= 0) & (anchors[:, 6] > 0)]
+                          (anchors[:, 3] >= 0) & (anchors[:, 6] > 0) & (anchors[:, 6] < 4)]
         anchors = anchors[np.argsort(anchors[:, 1], kind="stable")]
         if len(anchors) > 1 and (np.any(np.diff(anchors[:, 1]) <= 0)
                                  or np.any(np.diff(anchors[:, 2]) <= 0)):
@@ -367,7 +367,7 @@ class ScientificRecording:
         utc = np.full(len(camera), -1, dtype="i8")
         uncertainty = np.full(len(camera), -1, dtype="i8")
         valid = np.zeros(len(camera), dtype=bool)
-        # 0 is unavailable, 1–4 retain the recorded clock quality, and 5
+        # 0 is unavailable, 1–3 retain the recorded clock quality, and 5
         # denotes a retrospective interpolation between distinct anchors.
         quality = np.zeros(len(camera), dtype="i8")
         result = (utc, uncertainty, valid, quality) if with_quality else (utc, uncertainty, valid)

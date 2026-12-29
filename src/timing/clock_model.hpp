@@ -73,7 +73,7 @@ public:
         if (config_.interval_tolerance_us < 0 || config_.interval_tolerance_us > kUsPerSecond / 4 || config_.holdover_us <= 0 ||
             config_.lock_age_us <= 0 || config_.lock_age_us > config_.holdover_us ||
             config_.uncertainty_floor_ns < 0 || !std::isfinite(config_.assumed_drift_ppm) ||
-            config_.assumed_drift_ppm < 0 || config_.residual_rejection_ns < 0 || config_.fit_window < 4 || config_.fit_window > 128) {
+            config_.assumed_drift_ppm < 0 || config_.residual_rejection_ns < 0 || config_.fit_window < 2) {
             throw std::invalid_argument("invalid PPS clock configuration");
         }
     }
@@ -157,13 +157,15 @@ public:
                 missed_associations_ += static_cast<std::uint64_t>(seconds - 1);
             }
         }
-        if (anchors_.size() == config_.fit_window) anchors_.erase(anchors_.begin());
+        if (anchors_.size() == std::max<std::size_t>(4, config_.fit_window))
+            anchors_.erase(anchors_.begin());
         anchors_.push_back({segment_, camera_us, utc_ns, uncertainty_ns});
         quality_ = anchors_.size() >= 3 ? Quality::Locked : Quality::Acquiring;
         return true;
     }
 
     Estimate estimate(std::int64_t camera_us) const {
+        if (camera_us < 0) return {std::nullopt, std::nullopt, Quality::Invalid};
         if (anchors_.empty()) {
             return {std::nullopt, std::nullopt, quality_};
         }

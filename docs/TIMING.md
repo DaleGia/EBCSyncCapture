@@ -108,7 +108,7 @@ sending sky or device reports. An explicit GNSS outage is stored with UTC
 `-1` in HDF5. Scientific HDF5 stores a receipt for every accepted block.
 The Python reader uses source-index containment before trying legacy sparse
 host interpolation. It exposes `utc_quality` alongside UTC validity and
-uncertainty. Codes 1–4 are recorded anchor quality, 5 is retrospective
+uncertainty. Codes 1–3 are recorded anchor quality, 5 is retrospective
 interpolation, and 0 is unavailable. Ambiguous anchor tables are rejected.
 
 In five covered-camera recording cycles, 896,596 CD events matched the live
