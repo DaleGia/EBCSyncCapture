@@ -211,6 +211,8 @@ class ScientificAsyncWriterTests(unittest.TestCase):
         self.assertEqual(events[:, 1].tolist(), [1, 914, 914, 3])
         self.assertEqual(events[:, 2].tolist(), [2, 605, 605, 4])
         self.assertEqual(events[:, 3].tolist(), [0, 1, 0, 1])
+        host = np.concatenate([item["host_ns"] for item in blocks])
+        np.testing.assert_array_equal(host, 1_800_000_000_000_000_000 + events[:, 0] * 1000)
         np.testing.assert_array_equal(
             recording.trigger_windows(),
             [[0, 10000, 20000, 20000, 1, 3, 17, 0, 1]],

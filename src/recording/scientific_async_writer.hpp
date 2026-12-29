@@ -199,7 +199,7 @@ public:
         return try_push(std::move(command));
     }
 
-    bool try_block(acquisition::EventBlockRef block) {
+    bool try_block(acquisition::EventBlockRef block, bool include_timing_receipt = false) {
         if (!block) {
             return false;
         }
@@ -207,6 +207,7 @@ public:
         command.type = CommandType::ContinuousBlock;
         command.event_count = block->events().size();
         command.bytes = block->storage_bytes();
+        command.include_timing_receipt = include_timing_receipt;
         command.block = std::move(block);
         return try_push(std::move(command));
     }
@@ -326,6 +327,7 @@ private:
         std::uint64_t event_count{0};
         std::uint64_t source_count{0};
         std::int64_t receipt_utc_ns{-1};
+        bool include_timing_receipt{false};
         ScientificGnssSample gnss;
         ScientificPpsAnchor pps;
         std::array<std::int64_t, 5> trigger{};
@@ -541,6 +543,12 @@ private:
             break;
         case CommandType::ContinuousBlock:
             writer_->append(command.block);
+            if (command.include_timing_receipt) {
+                const auto &meta = command.block->metadata();
+                writer_->add_system_receipt(meta.segment, meta.first_event_index,
+                    command.event_count, command.block->last_camera_us(),
+                    meta.receipt_monotonic_ns, meta.receipt_system_utc_ns);
+            }
             {
                 std::lock_guard<std::mutex> guard(mutex_);
                 written_events_ += command.event_count;

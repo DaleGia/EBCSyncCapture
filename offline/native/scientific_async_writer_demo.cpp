@@ -294,7 +294,7 @@ int main(int argc, char **argv) {
             ScientificAsyncWriter writer(argv[1], 1280, 720, 16, 1 << 20, -1);
             const auto events = block();
             if (!writer.try_begin_segment(0, 0, 0, 0) ||
-                !writer.try_block(events) ||
+                !writer.try_block(events, true) ||
                 !writer.try_window_metadata(event_window(events)) ||
                 !writer.try_end_segment(0, 4) ||
                 !writer.close()) {
@@ -303,6 +303,7 @@ int main(int argc, char **argv) {
             }
             const auto metrics = writer.metrics();
             if (metrics.written_events != 4 || metrics.accepted_events != 4 ||
+                metrics.accepted_commands != 4 ||
                 metrics.rejected_events != 0 || !metrics.finalized) {
                 throw std::runtime_error("invalid continuous writer metrics");
             }
