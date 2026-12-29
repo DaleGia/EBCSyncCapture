@@ -14,6 +14,8 @@ void PPSSync::startSegment(std::uint64_t segment) {
     latest_ = {};
     latest_.segment = segment_;
     edgeDetails_.clear();
+    lastAcceptedReceiptNs_.reset();
+    lastAcceptedCameraUs_.reset();
 }
 
 PPSSnapshot PPSSync::observeRisingEdge(std::int64_t cameraTimestampUs,
@@ -21,7 +23,10 @@ PPSSnapshot PPSSync::observeRisingEdge(std::int64_t cameraTimestampUs,
     std::lock_guard<std::mutex> guard(mutex_);
     const auto edge = clock_.observe_rising_edge(cameraTimestampUs);
     if (edge.accepted) {
-        associator_.observe_rising_edge(cameraTimestampUs, receiptMonotonicNanoseconds);
+        if (associator_.observe_rising_edge(cameraTimestampUs, receiptMonotonicNanoseconds)) {
+            lastAcceptedReceiptNs_ = receiptMonotonicNanoseconds;
+            lastAcceptedCameraUs_ = cameraTimestampUs;
+        }
         edgeDetails_.push_back(
             {cameraTimestampUs, edge.interval_us, edge.jitter_us});
         while (edgeDetails_.size() > 16) {
@@ -42,19 +47,11 @@ PPSSnapshot PPSSync::observeRisingEdge(std::int64_t cameraTimestampUs,
 PPSAssociation PPSSync::associateEpochDetailed(
     const ebc::timing::PpsEpochMessage &message) {
     std::lock_guard<std::mutex> guard(mutex_);
-    auto association = associator_.associate(message);
-    if (association.anchor) {
-        if (!clock_.add_anchor(association.anchor->camera_us, association.anchor->utc_ns,
-                               association.anchor->uncertainty_ns)) {
-            association.status = ebc::timing::AssociationStatus::ClockRejected;
-            association.anchor.reset();
-            return {association.status, std::nullopt, std::nullopt,
-                    std::nullopt, clock_.quality()};
-        }
-        if (latest_.cameraTimestampUs) {
-            latest_.time = clock_.estimate(*latest_.cameraTimestampUs);
-        }
-    }
+    const auto association = associator_.associate(message, [this](const auto &anchor) {
+        return clock_.add_anchor(anchor.camera_us, anchor.utc_ns, anchor.uncertainty_ns);
+    });
+    if (association.anchor && lastAcceptedCameraUs_)
+        latest_.time = clock_.estimate(*lastAcceptedCameraUs_);
     PPSAssociation result;
     result.status = association.status;
     result.anchor = association.anchor;
@@ -80,6 +77,27 @@ ebc::timing::AssociationStatus PPSSync::associateEpoch(
 PPSSnapshot PPSSync::latest() const {
     std::lock_guard<std::mutex> guard(mutex_);
     return latest_;
+}
+
+PPSSnapshot PPSSync::statusAtMonotonic(std::int64_t nowNs) const {
+    std::lock_guard<std::mutex> guard(mutex_);
+    auto result = latest_;
+    if (!lastAcceptedReceiptNs_ || !lastAcceptedCameraUs_ || nowNs < *lastAcceptedReceiptNs_)
+        return result;
+    const auto elapsed = (nowNs - *lastAcceptedReceiptNs_) / 1000;
+    const auto camera = *lastAcceptedCameraUs_;
+    if (elapsed > std::numeric_limits<std::int64_t>::max() - camera) {
+        result.time = {std::nullopt, std::nullopt, ebc::timing::Quality::Invalid};
+    } else {
+        const auto current_quality = clock_.estimate(camera + elapsed).quality;
+        // This is an edge timestamp display. Monotonic elapsed time ages
+        // its lock status, but must never rewrite the observed PPS epoch.
+        result.time = clock_.estimate(camera);
+        result.time.quality = current_quality;
+        if (current_quality == ebc::timing::Quality::Invalid)
+            result.time = {std::nullopt, std::nullopt, current_quality};
+    }
+    return result;
 }
 
 PPSSnapshot PPSSync::snapshot(std::int64_t cameraTimestampUs) const {

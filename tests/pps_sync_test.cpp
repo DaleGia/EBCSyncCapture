@@ -73,6 +73,13 @@ int main() {
             "anchor uncertainty propagated");
     require(sync.latest().time.quality == ebc::timing::Quality::Locked,
             "latest snapshot refreshed after epoch association");
+    const auto holdover = sync.statusAtMonotonic(15'000'000'000LL);
+    require(holdover.time.quality == ebc::timing::Quality::Holdover &&
+                holdover.time.utc_ns == (epoch_seconds + 2) * ebc::timing::kNsPerSecond,
+            "lock ages without trigger activity and leaves the displayed edge epoch unchanged");
+    require(sync.statusAtMonotonic(23'000'000'001LL).time.quality == ebc::timing::Quality::Invalid &&
+                !sync.statusAtMonotonic(23'000'000'001LL).time.utc_ns,
+            "a disconnected PPS signal cannot display an indefinitely valid lock");
 
     // Preview is only a consumer of the continuous stream. Toggling it must
     // neither restart acquisition nor create a new PPS timing segment.
@@ -114,10 +121,26 @@ int main() {
     for (std::int64_t index = 0; index < 10'000; ++index) {
         const auto camera_us = 20'000'000 + index * 1'000'002;
         const auto monotonic_ns = 30'000'000'000LL + index * 1'000'000'000LL;
-        require(sync.observeRisingEdge(camera_us, monotonic_ns).edgeAccepted,
+        if (index == 1003) continue;
+        const auto edge = sync.observeRisingEdge(camera_us, monotonic_ns);
+        if (index == 1004) require(edge.missedPulses > 0, "skipped physical pulse counted");
+        require(edge.edgeAccepted,
                 "stress PPS edge accepted");
         if (index != 0 && index % 997 == 0) {
             continue;
+        }
+        if (index == 555) {
+            const auto late = sync.associateEpochDetailed(
+                {stress_epoch_seconds + index, 0, monotonic_ns + 950'000'000, 5'000, true});
+            require(late.status == ebc::timing::AssociationStatus::NoCandidate && !late.anchor,
+                    "late trusted-source message outside latency bounds rejected");
+            continue;
+        }
+        if (index == 556) {
+            const auto previous = sync.associateEpochDetailed(
+                {stress_epoch_seconds + index - 1, 0, monotonic_ns + 200'000'000, 5'000, true});
+            require(previous.status == ebc::timing::AssociationStatus::ClockRejected && !previous.anchor,
+                    "stale previous epoch cannot consume the next edge");
         }
         const auto association = sync.associateEpochDetailed(
             {stress_epoch_seconds + index, 0, monotonic_ns + 250'000'000,
@@ -128,9 +151,15 @@ int main() {
                         (stress_epoch_seconds + index) *
                             ebc::timing::kNsPerSecond,
                 "stress epoch associated with the correct edge");
+        if (index % 211 == 0) {
+            const auto repeated = sync.associateEpochDetailed(
+                {stress_epoch_seconds + index, 0, monotonic_ns + 250'000'001, 5'000, true});
+            require(repeated.status == ebc::timing::AssociationStatus::DuplicateEpoch && !repeated.anchor,
+                    "duplicate message does not create a second anchor");
+        }
         ++matched;
     }
-    require(matched == 9'990, "stress run contains the expected missing epochs");
+    require(matched == 9'988, "stress run contains the expected missing epochs");
     const auto stress = sync.latest();
     require(stress.time.quality == ebc::timing::Quality::Locked &&
                 stress.time.utc_ns.has_value(),

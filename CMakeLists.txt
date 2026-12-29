@@ -162,7 +162,7 @@ if(EBC_BUILD_CAMERA_TOOLS)
 
     add_executable(ebc_camera_recording_test tools/camera_recording_test.cpp)
     target_compile_features(ebc_camera_recording_test PRIVATE cxx_std_17)
-    target_link_libraries(ebc_camera_recording_test PRIVATE Metavision::HAL_discovery)
+    target_link_libraries(ebc_camera_recording_test PRIVATE Metavision::HAL_discovery ebc_acquisition)
     target_compile_options(ebc_camera_recording_test PRIVATE -Wall -Wextra -Wpedantic)
 
     add_executable(ebc_camera_bias_sweep tools/camera_bias_sweep.cpp)

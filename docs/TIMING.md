@@ -98,3 +98,32 @@ Consequently, no physical UTC accuracy has been measured and the application
 must show absolute PPS time as unavailable. PPS interval stability by itself
 would validate only the local interval measurement, not the UTC epoch or
 absolute timing accuracy.
+
+## Issue #4 follow-up
+
+The live PPS display now ages its lock from the last accepted edge receipt.
+The displayed epoch remains the epoch of that edge. GNSS timestamps age out
+after three seconds without a time or fix report, even if GPSD continues
+sending sky or device reports. An explicit GNSS outage is stored with UTC
+`-1` in HDF5. Scientific HDF5 stores a receipt for every accepted block.
+The Python reader uses source-index containment before trying legacy sparse
+host interpolation. It exposes `utc_quality` alongside UTC validity and
+uncertainty. Codes 1–4 are recorded anchor quality, 5 is retrospective
+interpolation, and 0 is unavailable. Ambiguous anchor tables are rejected.
+
+In five covered-camera recording cycles, 896,596 CD events matched the live
+ordered sequence on preserve-time and shifted RAW replay. For shifted replay,
+the five measured offsets were 172032, 851968, 1536000, 2215936 and 2899968 µs.
+Each offset applied to that file. Camera time advanced across all four RAW
+recording gaps. A six-event synthetic EVT3 fixture wrapped at 16777216 µs
+through the installed decoder and stayed in one segment. The production
+capture modes passed, including 261,769 exact triggered tuples verified
+against simultaneous RAW.
+
+The 10,000-period simulation rejects late and duplicate epoch messages,
+retains correct assignments through a missing edge, and ages from lock to
+holdover and expiry when the stream of pulses ends. An epoch rejected by the
+clock no longer consumes the candidate edge. Absolute UTC with the attached
+receiver still requires a verified pulse-specific receiver epoch adapter and
+physical PPS validation. Native RAW sidecars continue to use sparse receipt
+anchors. The event-level receipt check applies to scientific HDF5.

@@ -70,10 +70,10 @@ public:
     PpsClockModel() : PpsClockModel(Config{}) {}
 
     explicit PpsClockModel(Config config) : config_(config) {
-        if (config_.interval_tolerance_us < 0 || config_.holdover_us <= 0 ||
+        if (config_.interval_tolerance_us < 0 || config_.interval_tolerance_us > kUsPerSecond / 4 || config_.holdover_us <= 0 ||
             config_.lock_age_us <= 0 || config_.lock_age_us > config_.holdover_us ||
             config_.uncertainty_floor_ns < 0 || !std::isfinite(config_.assumed_drift_ppm) ||
-            config_.assumed_drift_ppm < 0 || config_.residual_rejection_ns < 0 || config_.fit_window < 2) {
+            config_.assumed_drift_ppm < 0 || config_.residual_rejection_ns < 0 || config_.fit_window < 4 || config_.fit_window > 128) {
             throw std::invalid_argument("invalid PPS clock configuration");
         }
     }
@@ -89,17 +89,22 @@ public:
         if (camera_us < 0) {
             return {};
         }
-        if (last_edge_us_ && camera_us <= *last_edge_us_) {
-            return {false, camera_us == *last_edge_us_, std::nullopt, std::nullopt, 0};
+        if (last_edge_us_) {
+            if (camera_us < *last_edge_us_) return {};
+            const auto delta = camera_us - *last_edge_us_;
+            if (delta < kUsPerSecond / 2)
+                return {false, true, std::nullopt, std::nullopt, 0};
         }
 
         EdgeObservation result;
         result.accepted = true;
         if (last_edge_us_) {
             const auto interval = camera_us - *last_edge_us_;
-            const auto periods  = std::max<std::int64_t>(1, (interval + kUsPerSecond / 2) / kUsPerSecond);
-            result.interval_us  = interval;
-            result.jitter_us    = interval - periods * kUsPerSecond;
+            const auto remainder = interval % kUsPerSecond;
+            const bool round_up = remainder >= kUsPerSecond / 2;
+            const auto periods = interval / kUsPerSecond + round_up;
+            result.interval_us = interval;
+            result.jitter_us = remainder - (round_up ? kUsPerSecond : 0);
             result.missed_pulses = static_cast<std::uint64_t>(periods - 1);
             missed_edges_ += result.missed_pulses;
         }
@@ -141,9 +146,9 @@ public:
             if (anchors_.size() >= 4) {
                 const auto prediction = estimate_unbounded(camera_us);
                 if (prediction.utc_ns &&
-                    std::abs(*prediction.utc_ns - utc_ns) >
-                        std::max(config_.residual_rejection_ns,
-                                 8 * prediction.uncertainty_ns.value_or(0))) {
+                    static_cast<long double>(std::abs(*prediction.utc_ns - utc_ns)) >
+                        std::max<long double>(config_.residual_rejection_ns,
+                            8.0L * prediction.uncertainty_ns.value_or(0))) {
                     ++rejected_anchors_;
                     return false;
                 }
@@ -152,6 +157,7 @@ public:
                 missed_associations_ += static_cast<std::uint64_t>(seconds - 1);
             }
         }
+        if (anchors_.size() == config_.fit_window) anchors_.erase(anchors_.begin());
         anchors_.push_back({segment_, camera_us, utc_ns, uncertainty_ns});
         quality_ = anchors_.size() >= 3 ? Quality::Locked : Quality::Acquiring;
         return true;
@@ -169,7 +175,7 @@ public:
             return {std::nullopt, std::nullopt, Quality::Invalid};
         }
         auto result = estimate_unbounded(camera_us);
-        result.quality = age <= config_.lock_age_us ? Quality::Locked : Quality::Holdover;
+        if (result.utc_ns) result.quality = age <= config_.lock_age_us ? Quality::Locked : Quality::Holdover;
         return result;
     }
 
@@ -230,8 +236,11 @@ private:
         if (estimate < 0 || estimate > std::numeric_limits<std::int64_t>::max()) {
             return {std::nullopt, std::nullopt, Quality::Invalid};
         }
+        const auto total_error = anchor_error + std::ceil(static_cast<long double>(robust_error) + drift_error);
+        if (!std::isfinite(total_error) || total_error > std::numeric_limits<std::int64_t>::max())
+            return {std::nullopt, std::nullopt, Quality::Invalid};
         return {static_cast<std::int64_t>(std::llround(estimate)),
-                anchor_error + static_cast<std::int64_t>(std::ceil(robust_error + drift_error)), quality_};
+                static_cast<std::int64_t>(total_error), quality_};
     }
 
     Config config_;
@@ -293,7 +302,7 @@ public:
     bool observe_rising_edge(std::int64_t camera_us, std::int64_t monotonic_ns) {
         if (camera_us < 0 || monotonic_ns < 0 ||
             (!edges_.empty() &&
-             (camera_us <= edges_.back().camera_us || monotonic_ns <= edges_.back().monotonic_ns))) {
+             (camera_us <= edges_.back().camera_us || monotonic_ns < edges_.back().monotonic_ns))) {
             return false;
         }
         edges_.push_back({camera_us, monotonic_ns, false});
@@ -304,6 +313,11 @@ public:
     }
 
     AssociationResult associate(const PpsEpochMessage &message) {
+        return associate(message, [](const Anchor &) { return true; });
+    }
+
+    template <typename AnchorValidator>
+    AssociationResult associate(const PpsEpochMessage &message, AnchorValidator accept_anchor) {
         if (!message.valid || message.utc_seconds < 0 || message.utc_nanoseconds < 0 ||
             message.utc_nanoseconds >= kNsPerSecond || message.receipt_monotonic_ns < 0 ||
             message.uncertainty_ns < 0 ||
@@ -333,10 +347,11 @@ public:
             return {AssociationStatus::Ambiguous, std::nullopt};
         }
         auto &edge = edges_[candidates.front()];
+        const Anchor anchor{segment_, edge.camera_us, epoch_ns, message.uncertainty_ns};
+        if (!accept_anchor(anchor)) return {AssociationStatus::ClockRejected, std::nullopt};
         edge.matched = true;
         last_epoch_ns_ = epoch_ns;
-        return {AssociationStatus::Matched,
-                Anchor{segment_, edge.camera_us, epoch_ns, message.uncertainty_ns}};
+        return {AssociationStatus::Matched, anchor};
     }
 
 private:

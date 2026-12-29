@@ -38,6 +38,7 @@ public:
         const ebc::timing::PpsEpochMessage &message);
     ebc::timing::AssociationStatus associateEpoch(const ebc::timing::PpsEpochMessage &message);
     PPSSnapshot latest() const;
+    PPSSnapshot statusAtMonotonic(std::int64_t nowNs) const;
     PPSSnapshot snapshot(std::int64_t cameraTimestampUs) const;
 
 private:
@@ -52,4 +53,6 @@ private:
     };
     std::deque<EdgeDetails> edgeDetails_;
     std::uint64_t segment_{0};
+    std::optional<std::int64_t> lastAcceptedReceiptNs_;
+    std::optional<std::int64_t> lastAcceptedCameraUs_;
 };

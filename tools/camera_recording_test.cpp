@@ -6,7 +6,7 @@
 #include <metavision/hal/utils/raw_file_config.h>
 #include <metavision/sdk/base/events/event_cd.h>
 
-#include <atomic>
+#include "recording/event_digest.hpp"
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -70,32 +70,17 @@ Options parse_options(int argc, char **argv) {
 }
 
 struct EventStats {
-    std::atomic<std::uint64_t> count{0};
-    std::atomic<std::int64_t> first{-1};
-    std::atomic<std::int64_t> last{-1};
-
-    void clear() {
-        count.store(0, std::memory_order_relaxed);
-        first.store(-1, std::memory_order_relaxed);
-        last.store(-1, std::memory_order_relaxed);
-    }
-
-    void observe(const Metavision::EventCD *begin, const Metavision::EventCD *end) {
-        if (begin == end) {
-            return;
-        }
-        std::int64_t unset = -1;
-        first.compare_exchange_strong(unset, begin->t, std::memory_order_relaxed);
-        last.store((end - 1)->t, std::memory_order_relaxed);
-        count.fetch_add(static_cast<std::uint64_t>(end - begin),
-                        std::memory_order_relaxed);
-    }
-};
-
-struct Snapshot {
-    std::uint64_t count{0};
+    ebc::recording::EventDigest relative;
     std::int64_t first{-1};
     std::int64_t last{-1};
+
+    void observe(const Metavision::EventCD *begin, const Metavision::EventCD *end) {
+        for (auto event = begin; event != end; ++event) {
+            if (first < 0) first = event->t;
+            last = event->t;
+            relative.add(event->t - first, event->x, event->y, event->p);
+        }
+    }
 };
 
 void pump_for(Metavision::I_EventsStream &stream,
@@ -124,11 +109,11 @@ std::filesystem::path cycle_path(const Options &options, int cycle) {
 }
 
 void verify_recording(const std::filesystem::path &path, int cycle,
-                      const Snapshot &expected) {
+                      const EventStats &expected, bool shift) {
     Metavision::RawFileConfig config;
     // Scientific replay must explicitly preserve the encoded camera epoch.
     // The HAL default shifts each RAW file to its first EVT timer-high value.
-    config.do_time_shifting_ = false;
+    config.do_time_shifting_ = shift;
     config.build_index_ = false;
     auto device = Metavision::DeviceDiscovery::open_raw_file(path.string(), config);
     if (!device) {
@@ -160,21 +145,16 @@ void verify_recording(const std::filesystem::path &path, int cycle,
     }
     events->stop();
 
-    const Snapshot decoded{stats.count.load(std::memory_order_relaxed),
-                           stats.first.load(std::memory_order_relaxed),
-                           stats.last.load(std::memory_order_relaxed)};
-    std::cout << "verify." << cycle << ".time_shift=preserve\n"
-              << "verify." << cycle << ".bytes=" << std::filesystem::file_size(path)
-              << '\n'
-              << "verify." << cycle << ".events=" << decoded.count << '\n'
-              << "verify." << cycle << ".first_camera_us="
-              << decoded.first << '\n'
-              << "verify." << cycle << ".last_camera_us="
-              << decoded.last << '\n';
-    if (decoded.count != expected.count || decoded.first != expected.first ||
-        decoded.last != expected.last) {
-        throw std::runtime_error("RAW replay does not exactly match live decoded events: " +
-                                 path.string());
+    const auto offset = expected.first - stats.first;
+    std::cout << "verify." << cycle << ".time_shift=" << (shift ? "zero" : "preserve") << '\n'
+              << "verify." << cycle << ".file_offset_us=" << offset << '\n'
+              << "verify." << cycle << ".events=" << stats.relative.count << '\n'
+              << "verify." << cycle << ".first_camera_us=" << stats.first << '\n'
+              << "verify." << cycle << ".last_camera_us=" << stats.last << '\n';
+    if (stats.relative.count != expected.relative.count ||
+        stats.relative.hash != expected.relative.hash ||
+        expected.last - stats.last != offset || (!shift && offset != 0)) {
+        throw std::runtime_error("RAW replay does not match the live CD sequence: " + path.string());
     }
 }
 
@@ -184,7 +164,7 @@ int main(int argc, char **argv) {
     try {
         const auto options = parse_options(argc, argv);
         std::vector<std::filesystem::path> paths;
-        std::vector<Snapshot> live_snapshots;
+        std::vector<EventStats> live_snapshots;
         paths.reserve(static_cast<std::size_t>(options.cycles));
         live_snapshots.reserve(static_cast<std::size_t>(options.cycles));
         for (int cycle = 0; cycle < options.cycles; ++cycle) {
@@ -218,7 +198,7 @@ int main(int argc, char **argv) {
             pump_for(*events, *decoder, std::chrono::milliseconds(options.gap_ms));
             std::int64_t previous_last = -1;
             for (int cycle = 0; cycle < options.cycles; ++cycle) {
-                stats.clear();
+                stats = {};
                 if (!events->log_raw_data(paths[static_cast<std::size_t>(cycle)].string())) {
                     throw std::runtime_error("could not start RAW log: " +
                                              paths[static_cast<std::size_t>(cycle)].string());
@@ -232,10 +212,10 @@ int main(int argc, char **argv) {
                 }
                 events->stop_log_raw_data();
 
-                const auto first = stats.first.load(std::memory_order_relaxed);
-                const auto last = stats.last.load(std::memory_order_relaxed);
+                const auto first = stats.first;
+                const auto last = stats.last;
                 std::cout << "record." << cycle << ".events="
-                          << stats.count.load(std::memory_order_relaxed) << '\n'
+                          << stats.relative.count << '\n'
                           << "record." << cycle << ".first_camera_us=" << first << '\n'
                           << "record." << cycle << ".last_camera_us=" << last << '\n';
                 if (previous_last >= 0 && first >= 0) {
@@ -244,11 +224,12 @@ int main(int argc, char **argv) {
                               << "record." << cycle
                               << ".timestamp_reset=" << (first < previous_last) << '\n';
                 }
-                if (stats.count.load(std::memory_order_relaxed) == 0) {
+                if (stats.relative.count == 0) {
                     throw std::runtime_error("live recording cycle contained no CD events");
                 }
-                live_snapshots.push_back(
-                    {stats.count.load(std::memory_order_relaxed), first, last});
+                if (previous_last >= 0 && first < previous_last)
+                    throw std::runtime_error("camera timestamp reset between recording windows");
+                live_snapshots.push_back(stats);
                 previous_last = last;
                 pump_for(*events, *decoder,
                          std::chrono::milliseconds(options.gap_ms));
@@ -257,8 +238,9 @@ int main(int argc, char **argv) {
         }
 
         for (int cycle = 0; cycle < options.cycles; ++cycle) {
-            verify_recording(paths[static_cast<std::size_t>(cycle)], cycle,
-                             live_snapshots[static_cast<std::size_t>(cycle)]);
+            const auto index = static_cast<std::size_t>(cycle);
+            verify_recording(paths[index], cycle, live_snapshots[index], false);
+            verify_recording(paths[index], cycle, live_snapshots[index], true);
         }
         return EXIT_SUCCESS;
     } catch (const std::exception &error) {

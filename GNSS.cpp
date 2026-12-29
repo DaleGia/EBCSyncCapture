@@ -62,6 +62,7 @@ void GNSS::publish(GNSSSnapshot snapshot) {
 }
 
 void GNSS::loop() {
+    constexpr std::int64_t stale_ns = 3 * ebc::timing::kNsPerSecond;
     while (!stopRequested_.load()) {
         gps_data_t gpsData{};
         if (gps_open("localhost", DEFAULT_GPSD_PORT, &gpsData) != 0) {
@@ -82,17 +83,30 @@ void GNSS::loop() {
             continue;
         }
 
+        auto last_fix_receipt = state.receiptMonotonicNanoseconds;
         while (!stopRequested_.load()) {
-            if (!gps_waiting(&gpsData, 1'000'000)) {
+            const bool available = gps_waiting(&gpsData, 250'000);
+            if (available) {
+                gpsData.set = 0;
+                if (gps_read(&gpsData, nullptr, 0) <= 0) break;
+            }
+            const auto receipt = monotonic_now_ns();
+            // SKY, device reports and timeouts do not refresh a fix. Publish
+            // a loss transition once when the last usable TPV becomes stale.
+            if (!available || (gpsData.set & (MODE_SET | TIME_SET)) == 0) {
+                if (receipt - last_fix_receipt >= stale_ns &&
+                    (state.timeValid || state.positionValid || state.altitudeValid)) {
+                    state = {};
+                    state.connected = true;
+                    state.receiptMonotonicNanoseconds = receipt;
+                    publish(state);
+                }
                 continue;
             }
-            if (gps_read(&gpsData, nullptr, 0) < 0) {
-                break;
-            }
-
+            last_fix_receipt = receipt;
             GNSSSnapshot next;
             next.connected = true;
-            next.receiptMonotonicNanoseconds = monotonic_now_ns();
+            next.receiptMonotonicNanoseconds = receipt;
             if ((gpsData.set & MODE_SET) != 0) {
                 next.mode = gpsData.fix.mode;
             }
@@ -123,7 +137,8 @@ void GNSS::loop() {
                 next.altitudeValid = true;
                 next.altitudeMSL = gpsData.fix.altMSL;
             }
-            publish(next);
+            state = next;
+            publish(state);
         }
 
         gps_stream(&gpsData, WATCH_DISABLE, nullptr);

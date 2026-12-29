@@ -81,6 +81,12 @@ class ScientificRecording:
                 segment: system_rows[system_rows[:, 0] == segment]
                 for segment in segment_offset
             }
+            for segment, receipts in system.items():
+                receipts = receipts[(receipts[:, 2] > 0) & (receipts[:, 3] >= 0) &
+                                    (receipts[:, 4] >= 0) & (receipts[:, 5] >= 0)]
+                system[segment] = receipts[np.argsort(receipts[:, 1], kind="stable")]
+            for segment, anchors in pps.items():
+                pps[segment] = self._valid_pps(anchors)
             data = handle["events/data"]
             geometry = _attribute_text(handle["camera"].attrs.get("geometry", ""))
             try:
@@ -132,24 +138,26 @@ class ScientificRecording:
                     camera = np.empty(0, dtype="i8")
                     events = np.empty((0, 4), dtype="i8")
                 expected_offset += count
-                utc, uncertainty, valid = self._pps_time(camera, pps.get(segment, np.empty((0, 7), dtype="i8")))
+                utc, uncertainty, valid, quality = self._pps_time(
+                    camera, pps[segment], validated=True, with_quality=True)
                 host = np.full(count, -1, dtype="i8")
-                # A receipt describes one acquisition callback. The compact
-                # event representation may split that callback at a uint16 dt
-                # boundary, so apply the receipt to any fully contained block.
-                anchors = system.get(segment, np.empty((0, 6), dtype="i8"))
-                for _, receipt_source, receipt_count, receipt_last, _, receipt_utc in anchors:
-                    if (
-                        receipt_utc >= 0
-                        and source >= receipt_source
-                        and source + count <= receipt_source + receipt_count
-                        and (count == 0 or camera[-1] <= receipt_last)
-                    ):
-                        host = receipt_utc + (camera - receipt_last) * 1000
-                        break
-                interpolated, interpolated_valid = self._host_time(camera, anchors)
-                use_interpolated = (host < 0) & interpolated_valid
-                host[use_interpolated] = interpolated[use_interpolated]
+                # A compact stored block can be a slice of the acquisition
+                # block. Use its full callback receipt if it contains the slice.
+                anchors = system[segment]
+                if count and len(anchors):
+                    at = int(np.searchsorted(anchors[:, 1], source, side="right")) - 1
+                    if at >= 0:
+                        _, receipt_source, receipt_count, receipt_last, _, receipt_utc = map(int, anchors[at])
+                        if source + count <= receipt_source + receipt_count and camera[-1] <= receipt_last:
+                            if (receipt_last - int(camera[0])) * 1000 <= receipt_utc:
+                                host = receipt_utc - (receipt_last - camera) * 1000
+                    if host[0] < 0:
+                        # Narrow the legacy sparse-receipt search to the
+                        # block's range and its nearest surrounding anchors.
+                        endpoints = anchors[:, 3]
+                        lo = max(0, int(np.searchsorted(endpoints, camera[0], side="left")) - 1)
+                        hi = min(len(anchors), int(np.searchsorted(endpoints, camera[-1], side="right")) + 1)
+                        host, _ = self._host_time(camera, anchors[lo:hi])
                 yield {
                     "segment": segment,
                     "source_index": source,
@@ -160,6 +168,7 @@ class ScientificRecording:
                     "utc_ns": utc,
                     "utc_uncertainty_ns": uncertainty,
                     "utc_valid": valid,
+                    "utc_quality": quality,
                     "host_ns": host,
                     "host_valid": host >= 0,
                 }
@@ -342,21 +351,30 @@ class ScientificRecording:
         return host, valid
 
     @staticmethod
-    def _pps_time(camera, anchors):
+    def _valid_pps(anchors):
+        if anchors.ndim != 2 or anchors.shape[1] != 7:
+            raise ValueError("invalid PPS anchor table")
+        anchors = anchors[(anchors[:, 1] >= 0) & (anchors[:, 2] >= 0) &
+                          (anchors[:, 3] >= 0) & (anchors[:, 6] > 0)]
+        anchors = anchors[np.argsort(anchors[:, 1], kind="stable")]
+        if len(anchors) > 1 and (np.any(np.diff(anchors[:, 1]) <= 0)
+                                 or np.any(np.diff(anchors[:, 2]) <= 0)):
+            raise ValueError("ambiguous PPS anchors")
+        return anchors
+
+    @staticmethod
+    def _pps_time(camera, anchors, *, validated=False, with_quality=False):
         utc = np.full(len(camera), -1, dtype="i8")
         uncertainty = np.full(len(camera), -1, dtype="i8")
         valid = np.zeros(len(camera), dtype=bool)
+        # 0 is unavailable, 1–4 retain the recorded clock quality, and 5
+        # denotes a retrospective interpolation between distinct anchors.
+        quality = np.zeros(len(camera), dtype="i8")
+        result = (utc, uncertainty, valid, quality) if with_quality else (utc, uncertainty, valid)
+        if not validated:
+            anchors = ScientificRecording._valid_pps(anchors)
         if len(camera) == 0 or len(anchors) == 0:
-            return utc, uncertainty, valid
-        anchors = anchors[
-            (anchors[:, 1] >= 0)
-            & (anchors[:, 2] >= 0)
-            & (anchors[:, 3] >= 0)
-            & (anchors[:, 6] > 0)
-        ]
-        if len(anchors) == 0:
-            return utc, uncertainty, valid
-        anchors = anchors[np.argsort(anchors[:, 1], kind="stable")]
+            return result
         edge, epoch, error = anchors[:, 1], anchors[:, 2], anchors[:, 3]
         index = np.searchsorted(edge, camera, side="right") - 1
         candidate = (index >= 0) & (index < len(edge) - 1)
@@ -404,6 +422,7 @@ class ScientificRecording:
             )
         uncertainty[selected] = np.maximum(error[left], error[left + 1])
         valid[selected] = True
+        quality[selected] = 5
         # An event on the final anchor has no following interval but its stored
         # epoch and uncertainty are still directly valid.
         exact_index = np.searchsorted(edge, camera, side="left")
@@ -416,7 +435,8 @@ class ScientificRecording:
         utc[exact_events] = epoch[exact_anchors]
         uncertainty[exact_events] = error[exact_anchors]
         valid[exact_events] = True
-        return utc, uncertainty, valid
+        quality[exact_events] = anchors[exact_anchors, 6]
+        return result
 
 
 def read(path):

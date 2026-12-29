@@ -349,7 +349,7 @@ public:
                   std::int64_t latitude_nanodeg, std::int64_t longitude_nanodeg,
                   std::int64_t altitude_mm) {
         ensure_open();
-        if (receipt_monotonic_ns < 0 || utc_ns < 0 || uncertainty_ns < -1 || mode < 0) {
+        if (receipt_monotonic_ns < 0 || utc_ns < -1 || uncertainty_ns < -1 || mode < 0) {
             throw std::invalid_argument("invalid GNSS sample");
         }
         gnss_->add({receipt_monotonic_ns, utc_ns, uncertainty_ns, mode,

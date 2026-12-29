@@ -128,14 +128,15 @@ class ScientificWriterTests(unittest.TestCase):
         ))
         reset = [block for block in nonempty if block["segment"] == 1][0]
         self.assertFalse(reset["utc_valid"].any())
+        self.assertEqual(reset["utc_quality"].tolist(), [0, 0])
         self.assertEqual(reset["session_us"].tolist(), [100000, 100005])
         first_block = nonempty[0]
         np.testing.assert_array_equal(
             first_block["host_ns"],
             1800000000000000000 + first_block["events"][:, 0] * 1000,
         )
-        anchor_utc, anchor_error, anchor_valid = ScientificRecording._pps_time(
-            np.array([1000000], dtype="i8"),
+        anchor_utc, anchor_error, anchor_valid, quality = ScientificRecording._pps_time(
+            np.array([500000, 1000000], dtype="i8"),
             np.array(
                 [
                     [0, 0, 1800000000000000000, 5000, 0, 0, 1],
@@ -143,10 +144,12 @@ class ScientificWriterTests(unittest.TestCase):
                 ],
                 dtype="i8",
             ),
+            with_quality=True,
         )
-        self.assertEqual(anchor_utc.tolist(), [1800000001000000000])
-        self.assertEqual(anchor_error.tolist(), [6000])
-        self.assertEqual(anchor_valid.tolist(), [True])
+        self.assertEqual(anchor_utc.tolist(), [1800000000500000000, 1800000001000000000])
+        self.assertEqual(anchor_error.tolist(), [6000, 6000])
+        self.assertEqual(anchor_valid.tolist(), [True, True])
+        self.assertEqual(quality.tolist(), [5, 2])
 
         host, host_valid = ScientificRecording._host_time(
             np.array([0, 500, 1000], dtype="i8"),

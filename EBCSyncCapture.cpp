@@ -413,13 +413,13 @@ public:
     }
 
     void submit_gnss(const GNSSSnapshot &snapshot) noexcept {
-        if (!has_scientific_writer() || !snapshot.timeValid) {
+        if (!has_scientific_writer()) {
             return;
         }
         constexpr auto unavailable = std::numeric_limits<std::int64_t>::min();
         ebc::recording::ScientificGnssSample sample;
         sample.receipt_monotonic_ns = snapshot.receiptMonotonicNanoseconds;
-        sample.utc_ns = snapshot.utcNanoseconds;
+        sample.utc_ns = snapshot.timeValid ? snapshot.utcNanoseconds : -1;
         sample.uncertainty_ns =
             snapshot.timeUncertaintyNanoseconds.value_or(-1);
         sample.mode = snapshot.mode;
@@ -860,7 +860,8 @@ private:
                         "scientific writer rejected a continuous event block: " +
                         scientific_writer_->error());
                 }
-                record_system_receipt(block);
+                if (has_scientific_writer() && !scientific_writer_->try_system_receipt(block))
+                    throw std::runtime_error("scientific writer rejected block timing receipt");
                 processed_events_ += block->events().size();
                 monitor_.observe(
                     ebc::performance::Stage::Processed,
@@ -999,31 +1000,6 @@ private:
         direct_writer_last_source_ = block->end_event_index();
     }
 
-    void record_system_receipt(
-        const ebc::acquisition::EventBlockRef &block) {
-        if (!has_scientific_writer()) {
-            return;
-        }
-        constexpr std::int64_t receipt_interval_ns = 100'000'000;
-        const auto &metadata = block->metadata();
-        const bool new_segment =
-            !have_system_receipt_ || metadata.segment != system_receipt_segment_;
-        if (!new_segment &&
-            metadata.receipt_monotonic_ns - last_system_receipt_ns_ <
-                receipt_interval_ns) {
-            return;
-        }
-        if ((!new_segment && metadata.receipt_monotonic_ns < last_system_receipt_ns_) ||
-            !scientific_writer_->try_system_receipt(block)) {
-            throw std::runtime_error(
-                "scientific writer rejected a system receipt: " +
-                scientific_writer_->error());
-        }
-        have_system_receipt_ = true;
-        system_receipt_segment_ = metadata.segment;
-        last_system_receipt_ns_ = metadata.receipt_monotonic_ns;
-    }
-
     void preview_loop() noexcept {
         std::uint64_t segment = 0;
         std::uint64_t next_source = 0;
@@ -1123,9 +1099,6 @@ private:
     std::atomic<std::uint64_t> processing_failures_{0};
     std::atomic<bool> stopped_{false};
     ebc::timing::SessionTimeline timeline_{1'000'000, false};
-    std::uint64_t system_receipt_segment_{0};
-    std::int64_t last_system_receipt_ns_{0};
-    bool have_system_receipt_{false};
     std::uint64_t direct_writer_segment_{0};
     std::uint64_t direct_writer_last_source_{0};
     std::int64_t trigger_segment_hint_{-1};
@@ -2161,12 +2134,14 @@ void EBCSyncCapture::updateTimingGUI()
     this->controlScreen.gnssWindow->altitudeMSLBox->setValue(
         gps.altitudeValid ? std::to_string(gps.altitudeMSL) : "UNAVAILABLE");
 
-    const auto pps = this->ppsSync.latest();
+    const auto pps = this->ppsSync.statusAtMonotonic(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count());
     this->controlScreen.gnssWindow->PPSJitter->setValue(
         pps.jitterUs ? std::to_string(*pps.jitterUs) : "UNAVAILABLE");
     if (pps.time.utc_ns)
     {
-        this->controlScreen.gnssWindow->SystemUTCPPS->setValue(formatUtc(*pps.time.utc_ns));
+        this->controlScreen.gnssWindow->SystemUTCPPS->setValue(formatUtc(*pps.time.utc_ns) +
+            " (" + std::string(ebc::timing::to_string(pps.time.quality)) + ")");
         const auto seconds = static_cast<time_t>(*pps.time.utc_ns / 1'000'000'000LL);
         std::tm local{};
         char date[64]{};
