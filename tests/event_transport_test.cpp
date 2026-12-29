@@ -156,6 +156,18 @@ int main(int argc, char **argv) {
                 preview_reset->metadata().first_event_index == 4,
             "decoded blocks preserve multiplicity, continuous coverage and reset metadata");
 
+    source.begin_new_stream();
+    const std::vector<Event> reopened{{500, 5, 6, 1}, {500, 5, 6, 1}};
+    source.submit(reopened.begin(), reopened.end(), 1'000'000'002,
+                  [](const Event &event) { return event; });
+    const auto replacement = science_queue.try_pop();
+    require(replacement && replacement->metadata().segment == 2 &&
+                replacement->metadata().sequence == 0 &&
+                replacement->metadata().first_event_index == decoded.size() &&
+                replacement->metadata().software_coverage_begin_us == 500 &&
+                replacement->events().size() == 2,
+            "reopen begins a new segment at a higher clock value without resetting source indices");
+
     const auto first = make_block(0, 0, 0, 100, 100);
     require(first->events().size() == 4 && first->events()[0].camera_us == 100 &&
                 first->events()[3].camera_us == 100,

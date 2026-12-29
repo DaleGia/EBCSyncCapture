@@ -25,12 +25,15 @@ public:
     explicit MetavisionHardware(
         Metavision::I_LL_Biases &biases,
         std::map<std::string, VerifiedDirection> verified_directions = {})
-        : biases_(biases), verified_directions_(std::move(verified_directions)) {}
+        : biases_(&biases), verified_directions_(std::move(verified_directions)) {}
+
+    // Call while holding the controller's camera-bias mutex.
+    void attach(Metavision::I_LL_Biases *biases) noexcept { biases_ = biases; }
 
     std::optional<Capability> capability(const std::string &name) const override {
         try {
             Metavision::LL_Bias_Info info;
-            if (!biases_.get_bias_info(name, info)) {
+            if (!biases_ || !biases_->get_bias_info(name, info)) {
                 return std::nullopt;
             }
             auto range = info.get_bias_recommended_range();
@@ -55,10 +58,10 @@ public:
     std::optional<int> read(const std::string &name) override {
         try {
             Metavision::LL_Bias_Info info;
-            if (!biases_.get_bias_info(name, info)) {
+            if (!biases_ || !biases_->get_bias_info(name, info)) {
                 return std::nullopt;
             }
-            return biases_.get(name);
+            return biases_->get(name);
         } catch (...) {
             return std::nullopt;
         }
@@ -66,7 +69,7 @@ public:
 
     bool write(const std::string &name, int value) override {
         try {
-            return biases_.set(name, value);
+            return biases_ && biases_->set(name, value);
         } catch (...) {
             return false;
         }
@@ -77,7 +80,7 @@ public:
     }
 
 private:
-    Metavision::I_LL_Biases &biases_;
+    Metavision::I_LL_Biases *biases_;
     std::map<std::string, VerifiedDirection> verified_directions_;
 };
 

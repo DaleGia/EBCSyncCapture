@@ -22,9 +22,11 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstddef>
 #include <ctime>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <iostream>
 #include <mutex>
 #include <optional>
@@ -32,6 +34,7 @@
 #include <cstdlib>
 #include <iomanip>
 #include <limits>
+#include <map>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
@@ -53,6 +56,7 @@
 #include <ctime>
 #include <unistd.h>
 #include <metavision/hal/facilities/i_hw_identification.h>
+#include <metavision/hal/facilities/i_geometry.h>
 #include <metavision/hal/utils/raw_file_header.h>
 #include "processing/live_science.hpp"
 #include "profiles/live_profiles.hpp"
@@ -76,6 +80,10 @@ struct ApplicationOptions {
     ebc::performance::LiveConfig performance;
     bool performance_explicit{false};
     int validation_ui_delay_ms{0};
+    std::chrono::milliseconds validation_hdf5_cycle{0};
+    bool validation_reconnect{false};
+    bool validation_pps{false};
+    std::optional<std::filesystem::path> validation_replay;
     bool use_recording_settings{false};
     std::optional<std::filesystem::path> bias_calibration;
     std::optional<std::filesystem::path> pid_log;
@@ -122,6 +130,31 @@ ApplicationOptions parse_options(int argc, char **argv) {
         }
         if (argument == "--record-from-settings") {
             options.use_recording_settings = true;
+            continue;
+        }
+        if (argument == "--validation-replay") {
+            if (options.validation_replay || index + 1 >= argc)
+                throw std::invalid_argument("--validation-replay requires one RAW file");
+            options.validation_replay = argv[++index];
+            continue;
+        }
+        if (argument == "--validation-pps") {
+            options.validation_pps = true;
+            continue;
+        }
+        if (argument == "--validation-reconnect") {
+            options.validation_reconnect = true;
+            continue;
+        }
+        if (argument == "--validation-hdf5-cycle-ms") {
+            if (index + 1 >= argc) throw std::invalid_argument("missing HDF5 cycle interval");
+            const std::string value = argv[++index];
+            if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos)
+                throw std::invalid_argument("HDF5 cycle interval must be an integer");
+            const auto interval = std::stoll(value);
+            if (interval < 400 || interval > 3000)
+                throw std::invalid_argument("HDF5 cycle interval must be between 400 and 3000 ms");
+            options.validation_hdf5_cycle = std::chrono::milliseconds(interval);
             continue;
         }
         if (argument == "--validation-ui-delay-ms") {
@@ -288,6 +321,25 @@ ApplicationOptions parse_options(int argc, char **argv) {
         options.auto_exit = std::chrono::milliseconds{milliseconds};
         have_auto_exit = true;
     }
+    if (options.validation_replay &&
+        (!options.continuous_hdf5 || !options.pid_log || options.raw_recording_root ||
+         options.validation_pps || options.validation_reconnect || options.pps_epoch_fifo ||
+         options.start_preview || options.start_detection || options.bias_calibration ||
+         options.auto_exit.count() < 1000 || options.auto_exit.count() > 10000))
+        throw std::invalid_argument("validation replay requires continuous HDF5, a PID log, and a bounded auto-exit");
+    if (options.validation_pps &&
+        (!options.scientific_hdf5 || options.raw_recording_root || options.pps_epoch_fifo ||
+         options.auto_exit.count() < 8500 || options.auto_exit.count() > 30000))
+        throw std::invalid_argument("simulated PPS requires HDF5 alone and an auto-exit of 8.5–30 seconds");
+    if (options.validation_reconnect &&
+        (!options.raw_recording_root || !options.scientific_hdf5 || options.raw_cycle.count() ||
+         options.validation_hdf5_cycle.count() || options.auto_exit.count() < 5000 ||
+         options.auto_exit.count() > 30000))
+        throw std::invalid_argument("reconnect validation requires RAW, HDF5 and an auto-exit of 5–30 seconds");
+    if (options.validation_hdf5_cycle.count() &&
+        (!options.raw_recording_root || options.raw_cycle.count() || options.scientific_hdf5 ||
+         options.auto_exit.count() < 2500 || options.auto_exit.count() > 30000))
+        throw std::invalid_argument("HDF5 cycling requires simultaneous RAW and a bounded auto-exit");
     if (options.raw_cycle.count() && (!options.raw_recording_root || options.auto_exit.count() == 0))
         throw std::invalid_argument("RAW cycling requires --raw-recording-root and --auto-exit-ms");
     if (options.hdf5_compression && !options.scientific_hdf5 && !options.use_recording_settings)
@@ -352,6 +404,15 @@ public:
     static constexpr std::size_t ring_bytes = 768ULL * 1024 * 1024;
     static constexpr std::size_t writer_queue_bytes = 512ULL * 1024 * 1024;
 
+    using Writer = ebc::recording::ScientificAsyncWriter;
+    using WriterMetrics = ebc::recording::ScientificWriterMetrics;
+    enum class RecordingPhase { Idle, Starting, Recording, Finalizing, Complete, Failed };
+    struct RecordingStatus {
+        RecordingPhase phase{RecordingPhase::Idle};
+        std::filesystem::path path;
+        std::string error;
+    };
+
     LiveProcessing(std::uint16_t width, std::uint16_t height,
                    Metavision::PeriodicFrameGenerationAlgorithm &frame_generator,
                    std::atomic<bool> &preview_enabled, bool detection_enabled,
@@ -373,18 +434,18 @@ public:
           preview_queue_(preview_queue_blocks, preview_queue_bytes),
           science_queue_(science_queue_blocks, science_queue_bytes),
           ring_(required_history_us, ring_bytes),
-          scientific_continuous_(scientific_continuous),
+          scientific_continuous_(scientific_continuous), detection_enabled_(detection_enabled),
+          width_(width), height_(height), scientific_metadata_(scientific_metadata),
           performance_config_(performance),
           overload_policy_(performance.policy),
           bias_(bias),
           science_test_stall_(validation_stalls.science),
-          scientific_path_(scientific_output),
           timing_segment_sink_(std::move(timing_segment_sink)),
           raw_gap_sink_(std::move(raw_gap_sink)),
           observation_audit_sink_(std::move(observation_audit_sink)),
           profiles_(profiles), profile_audit_sink_(std::move(profile_audit_sink)),
           scientific_writer_(scientific_output
-                                 ? std::make_unique<ebc::recording::ScientificAsyncWriter>(
+                                 ? std::make_shared<Writer>(
                                        *scientific_output, width, height, writer_queue_commands,
                                        writer_queue_bytes, hdf5_compression,
                                        std::move(scientific_metadata), validation_stalls.writer)
@@ -425,6 +486,8 @@ public:
                   {gap.metadata.segment, gap.last_camera_us, gap.metadata.receipt_monotonic_ns,
                    gap.metadata.first_event_index + gap.event_count});
           }) {
+        publish_pipeline();
+        if (scientific_output) publish_scientific(*scientific_output);
         science_worker_ = std::thread([this] { science_loop(); });
         try {
             preview_worker_ = std::thread([this] { preview_loop(); });
@@ -440,26 +503,12 @@ public:
 
     ~LiveProcessing() { stop(); }
 
-    void submit(const Metavision::EventCD *begin,
-                const Metavision::EventCD *end) noexcept {
-        const auto receipt = monotonic_now_ns();
-        try {
-            const auto receipt_system_utc =
-                std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    std::chrono::system_clock::now().time_since_epoch())
-                    .count();
-            source_.submit(begin, end, receipt, receipt_system_utc,
-                           [](const Metavision::EventCD &event) {
-                return ebc::acquisition::Event{
-                    event.t, event.x, event.y,
-                    static_cast<std::uint8_t>(event.p)};
-            });
-        } catch (const std::exception &error) {
-            callback_failures_.fetch_add(1, std::memory_order_relaxed);
-            std::lock_guard<std::mutex> guard(error_mutex_);
-            last_error_ = error.what();
-        }
-        const auto elapsed = monotonic_now_ns() - receipt;
+    void submit(const Metavision::EventCD *begin, const Metavision::EventCD *end) noexcept {
+        const auto started = monotonic_now_ns();
+        const auto utc_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        submit_with_receipt(begin, end, started, utc_ns);
+        const auto elapsed = monotonic_now_ns() - started;
         ++callback_count_;
         callback_total_ns_ += elapsed;
         callback_max_ns_ = std::max(callback_max_ns_, elapsed);
@@ -467,6 +516,34 @@ public:
         while (bucket + 1 < callback_latency_.size() && elapsed > (1LL << bucket) * 1000)
             ++bucket;
         ++callback_latency_[bucket];
+    }
+
+    void submit_with_receipt(const Metavision::EventCD *begin, const Metavision::EventCD *end,
+                             std::int64_t monotonic_ns, std::int64_t utc_ns) noexcept {
+        try {
+            source_.submit(begin, end, monotonic_ns, utc_ns, [](const Metavision::EventCD &event) {
+                return ebc::acquisition::Event{event.t, event.x, event.y,
+                                               static_cast<std::uint8_t>(event.p)};
+            });
+        } catch (const std::exception &error) {
+            callback_failures_.fetch_add(1, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> guard(error_mutex_);
+            last_error_ = error.what();
+        }
+    }
+
+    void prepare_new_stream() {
+        source_.begin_new_stream();
+        trigger_segment_hint_ = -1;
+        trigger_segment_origin_us_ = 0;
+        last_external_trigger_us_ = -1;
+        segment_span_us_.store(0);
+        heartbeat_ns_.store(-1);
+    }
+
+    void resume_scientific_controls() {
+        std::lock_guard<std::mutex> lock(scientific_mutex_);
+        scientific_transport_error_.clear();
     }
 
     void stream_heartbeat() noexcept {
@@ -502,24 +579,49 @@ public:
         return performance_snapshot_;
     }
 
+    bool start_scientific(const std::filesystem::path &path, bool continuous, int compression) {
+        const auto boundary = source_.snapshot().events;
+        std::lock_guard<std::mutex> lock(scientific_mutex_);
+        const auto phase = scientific_status_.phase;
+        if (!scientific_transport_error_.empty() ||
+            phase == RecordingPhase::Starting || phase == RecordingPhase::Recording ||
+            phase == RecordingPhase::Finalizing) return false;
+        scientific_request_ = ScientificRequest{path, continuous, compression, boundary};
+        scientific_status_ = {RecordingPhase::Starting, path, {}};
+        return true;
+    }
+
+    void stop_scientific() {
+        const auto boundary = source_.snapshot().events;
+        std::lock_guard<std::mutex> lock(scientific_mutex_);
+        if (scientific_status_.phase == RecordingPhase::Recording) {
+            scientific_stop_boundary_ = boundary;
+            scientific_status_.phase = RecordingPhase::Finalizing;
+        }
+    }
+
+    RecordingStatus scientific_status() {
+        std::lock_guard<std::mutex> lock(scientific_mutex_);
+        return scientific_status_;
+    }
+
     void submit_epoch(const PPSAssociation &association) {
-        if (!has_scientific_writer() || !association.anchor) return;
+        if (!association.anchor) return;
         const auto &anchor = *association.anchor;
-        std::lock_guard<std::mutex> guard(pps_writer_mutex_);
+        std::lock_guard<std::mutex> guard(scientific_mutex_);
+        const auto &writer = published_writer_;
+        if (!writer || writer->failed()) return;
         if (anchor.segment != pps_writer_segment_ || anchor.camera_us < pps_writer_origin_) {
             std::cerr << "Associated PPS edge outside the current HDF5 segment origin\n";
             return;
         }
-        if (!scientific_writer_->try_pps({anchor.segment, anchor.camera_us, anchor.utc_ns,
+        if (!writer->try_pps({anchor.segment, anchor.camera_us, anchor.utc_ns,
                 anchor.uncertainty_ns, association.intervalUs.value_or(0),
                 association.jitterUs.value_or(0), static_cast<std::int64_t>(association.quality)}))
             record_processing_error(std::runtime_error("scientific writer rejected a PPS anchor"));
     }
 
     void submit_gnss(const GNSSSnapshot &snapshot) noexcept {
-        if (!has_scientific_writer()) {
-            return;
-        }
         constexpr auto unavailable = std::numeric_limits<std::int64_t>::min();
         ebc::recording::ScientificGnssSample sample;
         sample.receipt_monotonic_ns = snapshot.receiptMonotonicNanoseconds;
@@ -539,11 +641,13 @@ public:
             snapshot.altitudeValid
                 ? static_cast<std::int64_t>(std::llround(snapshot.altitudeMSL * 1e3))
                 : unavailable;
-        if (!scientific_writer_->try_gnss(sample)) {
+        std::lock_guard<std::mutex> guard(scientific_mutex_);
+        const auto &writer = published_writer_;
+        if (writer && !writer->failed() && !writer->try_gnss(sample)) {
             processing_failures_.fetch_add(1, std::memory_order_relaxed);
             std::lock_guard<std::mutex> guard(error_mutex_);
             last_error_ = "scientific writer rejected a GNSS report: " +
-                          scientific_writer_->error();
+                          writer->error();
         }
     }
 
@@ -552,12 +656,14 @@ public:
     // exact trigger but leave the segment hint unresolved.
     void submit_external_trigger(const Metavision::EventExtTrigger &trigger,
                                  std::int64_t receipt_ns) noexcept {
-        if (!has_scientific_writer()) return;
         if (trigger.t < trigger_segment_origin_us_ || trigger.t < last_external_trigger_us_)
             trigger_segment_hint_ = -1;
         last_external_trigger_us_ = trigger.t;
+        std::lock_guard<std::mutex> guard(scientific_mutex_);
+        const auto &writer = published_writer_;
+        if (!writer || writer->failed()) return;
         try {
-            if (!scientific_writer_->try_external_trigger(trigger_segment_hint_, trigger.t,
+            if (!writer->try_external_trigger(trigger_segment_hint_, trigger.t,
                                                          trigger.id, trigger.p, receipt_ns))
                 throw std::runtime_error("scientific writer rejected an external trigger");
         } catch (const std::exception &error) {
@@ -571,12 +677,17 @@ public:
     }
 
     void abort_scientific(const std::string &reason) {
-        if (scientific_writer_) scientific_writer_->abort(reason);
+        std::lock_guard<std::mutex> guard(scientific_mutex_);
+        scientific_transport_error_ = reason;
+        if (scientific_request_) {
+            scientific_request_.reset();
+            scientific_status_.phase = RecordingPhase::Failed;
+            scientific_status_.error = reason;
+        }
+        if (published_writer_) published_writer_->abort(reason);
     }
 
-    bool scientific_finalized() const {
-        return !scientific_writer_ || scientific_writer_->metrics().finalized;
-    }
+    bool scientific_finalized() const { return !last_scientific_failed_; }
 
     void set_accumulation_time(std::uint32_t accumulation_us) {
         std::lock_guard<std::mutex> guard(frame_mutex_);
@@ -623,19 +734,9 @@ public:
         log_losses("history",
                    science_pipeline_ ? science_pipeline_->take_ring_losses() : ring_.take_loss_intervals(),
                    science_pipeline_ ? science_pipeline_->unlogged_ring_losses() : ring_.unlogged_loss_intervals());
-        const bool upstream_failure =
-            callback_failures_.load() != 0 || source.pool_rejected_events != 0 ||
-            science.rejected_events != 0 ||
-            ring.rejected_events != 0 || processing_failures_.load() != 0;
-        if (scientific_writer_ && upstream_failure) {
-            scientific_writer_->abort(
-                "upstream acquisition or science-processing integrity failure");
-        }
-        const bool scientific_ok =
-            scientific_writer_ ? scientific_writer_->close() : true;
-        const auto writer = scientific_writer_
-                                ? scientific_writer_->metrics()
-                                : ebc::recording::ScientificWriterMetrics{};
+        const bool upstream_failure = input_losses() || ring.rejected_events || processing_failures_.load();
+        const bool scientific_ok = !last_scientific_failed_;
+        const auto writer = last_scientific_metrics_;
         monitor_.set_stream_expected(false);
         monitor_.set_queue(
             0, {preview.bytes, preview_queue_bytes, preview.high_water_bytes,
@@ -689,7 +790,7 @@ public:
                   << " incomplete_triggered_windows="
                   << (science_pipeline_ ? science_pipeline_->incomplete_window_count() : 0)
                   << " scientific_hdf5_enabled="
-                  << static_cast<bool>(scientific_writer_)
+                  << had_scientific_writer_
                   << " scientific_written_events=" << writer.written_events
                   << " scientific_queue_high_water_bytes="
                   << writer.high_water_bytes
@@ -715,8 +816,8 @@ public:
             if (!last_error_.empty()) {
                 std::cerr << " last_error=" << last_error_;
             }
-            if (scientific_writer_ && !scientific_writer_->error().empty()) {
-                std::cerr << " scientific_error=" << scientific_writer_->error();
+            if (!scientific_status_.error.empty()) {
+                std::cerr << " scientific_error=" << scientific_status_.error;
             }
             std::cerr << std::endl;
         }
@@ -736,15 +837,29 @@ private:
                             std::int64_t start) {
         using namespace ebc::performance;
         const auto now = monotonic_now_ns();
+        std::shared_ptr<Writer> capture_writer;
+        std::filesystem::path capture_path;
+        RecordingPhase phase;
+        std::uint64_t generation;
+        bool capture_continuous;
+        {
+            std::lock_guard<std::mutex> guard(scientific_mutex_);
+            capture_writer = published_writer_;
+            capture_path = scientific_status_.path;
+            phase = scientific_status_.phase;
+            generation = scientific_generation_;
+            capture_continuous = published_continuous_;
+        }
+        const auto pipeline = std::atomic_load(&published_pipeline_);
         LiveSnapshot snapshot;
         snapshot.preview = preview_queue_.metrics();
         snapshot.science = science_queue_.metrics();
         snapshot.pool = pool_.metrics();
-        snapshot.history = science_pipeline_ ? science_pipeline_->ring_metrics() : ring_.metrics();
+        snapshot.history = pipeline ? pipeline->ring_metrics() : ring_.metrics();
         const auto source = source_.snapshot();
         const auto raw = raw_status.writer ? raw_status.writer->metrics() :
             ebc::recording::RawAsyncWriter::Metrics{};
-        const auto writer = scientific_writer_ ? scientific_writer_->metrics() :
+        const auto writer = capture_writer ? capture_writer->metrics() :
             ebc::recording::ScientificWriterMetrics{};
         if (raw_status.writer) {
             snapshot.raw = {raw.bytes, raw_status.writer->capacity(), raw.high_water,
@@ -769,15 +884,17 @@ private:
 
         const bool full_history_expected = segment_span_us_.load() >= required_history_us;
         monitor_.set_history(snapshot.history.retained_history_us,
-                             full_history_expected && science_pipeline_ ? required_history_us : 0);
+                             full_history_expected && pipeline ? required_history_us : 0);
         monitor_.set_stream_heartbeat(heartbeat_ns_.load());
         monitor_.set_stream_expected(now - start >= performance_config_.monitor.stream_stall_ns);
-        if (!scientific_writer_ && raw_status.session != last_raw_session_) {
+        if (generation != last_scientific_generation_ ||
+            (!capture_writer && raw_status.session != last_raw_session_)) {
             monitor_.reset_written();
             observed_written_ = 0;
             last_raw_session_ = raw_status.session;
+            last_scientific_generation_ = generation;
         }
-        const auto written = scientific_writer_ ? writer.last_written : raw.last_written;
+        const auto written = capture_writer ? writer.last_written : raw.last_written;
         if (written && written->total_events != observed_written_) {
             monitor_.observe(Stage::Written, *written);
             observed_written_ = written->total_events;
@@ -785,10 +902,11 @@ private:
         const auto lost = source.pool_rejected_events + snapshot.science.rejected_events;
         monitor_.set_integrity_counters(lost, skipped_detection_bins_.load(), missed_pps);
         const bool raw_active = static_cast<bool>(raw_status.writer);
-        const bool active = scientific_writer_ || raw_active || raw_status.failed;
-        const bool failed = writer.failed || raw.failed || raw_status.failed ||
+        const bool capture_failed = phase == RecordingPhase::Failed;
+        const bool active = capture_writer || capture_failed || raw_active || raw_status.failed;
+        const bool failed = capture_failed || writer.failed || raw.failed || raw_status.failed ||
             callback_failures_.load() != 0 || processing_failures_.load() != 0 ||
-            (scientific_writer_ && (lost != 0 || snapshot.history.rejected_events != 0));
+            (capture_writer && (lost != 0 || snapshot.history.rejected_events != 0));
         monitor_.set_recording_state(active, failed);
 
         std::error_code filesystem_error;
@@ -801,16 +919,17 @@ private:
             return space.available;
         };
         const auto raw_space = raw_path ? space_for(*raw_path) : std::nullopt;
-        const auto hdf5_space = scientific_path_ ? space_for(*scientific_path_) : std::nullopt;
+        const auto hdf5_space = capture_writer ? space_for(capture_path) : std::nullopt;
         snapshot.disk_available = hdf5_space ? hdf5_space : raw_space;
         if (raw_space && hdf5_space) snapshot.disk_available = std::min(*raw_space, *hdf5_space);
         if (!active) snapshot.disk_available = space_for(std::filesystem::path{"."});
-        auto hdf5_bytes = scientific_path_ ? std::filesystem::file_size(
-            scientific_path_->string() + ".partial", filesystem_error) : 0;
+        auto hdf5_bytes = capture_writer ? std::filesystem::file_size(
+            capture_path.string() + ".partial", filesystem_error) : 0;
         if (filesystem_error) hdf5_bytes = 0;
         const auto bytes = raw.written_bytes + hdf5_bytes;
         snapshot.output_bytes = bytes;
-        if (active && (recording_started_ns_ == 0 || (raw_active && !scientific_writer_ &&
+        if (active && (recording_started_ns_ == 0 || generation != previous_disk_scientific_generation_ ||
+                                                     (raw_active && !capture_writer &&
                                                      raw_status.session != previous_disk_raw_session_)))
             recording_started_ns_ = now;
         if (!active) recording_started_ns_ = 0;
@@ -820,11 +939,13 @@ private:
         if (previous_performance_ns_ > 0 && now > previous_performance_ns_) {
             const auto seconds = (now - previous_performance_ns_) / 1e9;
             snapshot.process_cpu_percent = 100.0 * (cpu - previous_cpu_) / CLOCKS_PER_SEC / seconds;
-            if (raw_status.session == previous_disk_raw_session_ && bytes >= previous_disk_bytes_)
+            if (raw_status.session == previous_disk_raw_session_ &&
+                generation == previous_disk_scientific_generation_ && bytes >= previous_disk_bytes_)
                 snapshot.disk_bytes_per_second = (bytes - previous_disk_bytes_) / seconds;
         }
         previous_disk_bytes_ = bytes;
         previous_disk_raw_session_ = raw_status.session;
+        previous_disk_scientific_generation_ = generation;
         previous_cpu_ = cpu;
         previous_performance_ns_ = now;
         std::ifstream statm("/proc/self/statm");
@@ -847,7 +968,7 @@ private:
                 queue.command_capacity ?
                 static_cast<double>(queue.commands) / queue.command_capacity : 0.0);
         };
-        const bool critical_now = science_pipeline_ &&
+        const bool critical_now = pipeline &&
             (snapshot.metrics.processing_lag_us.value_or(0) >= config.lag_threshold_us[2] ||
              fill(science) >= config.queue_threshold[2] ||
              (science.oldest_receipt_monotonic_ns &&
@@ -859,7 +980,7 @@ private:
             science_critical_ = false;
             science_recovery_ = 0;
         }
-        const bool fallback_feasible = scientific_writer_ && !scientific_continuous_ &&
+        const bool fallback_feasible = capture_writer && !capture_continuous &&
             hdf5_space && *hdf5_space >= fallback_minimum_space &&
             fill(snapshot.hdf5) < config.queue_threshold[0] &&
             (!writer.oldest_monotonic_ns ||
@@ -870,7 +991,7 @@ private:
         const bool old_preview = preview_shed_.exchange(actions.shed_preview);
         skip_detection_.store(actions.skip_detection && old_preview);
         if (actions.continuous_fallback && old_preview)
-            request_fallback_.store(true);
+            request_fallback_.store(generation);
         snapshot.preview_shed = actions.shed_preview;
         snapshot.realtime_skip = skip_detection_.load();
         snapshot.continuous_fallback = fallback_active_.load();
@@ -902,7 +1023,7 @@ private:
         log_losses("science", science_queue_.take_loss_intervals(), 0);
         log_losses("preview", preview_queue_.take_loss_intervals(), 0);
         log_losses("history",
-            science_pipeline_ ? science_pipeline_->take_ring_losses() : ring_.take_loss_intervals(), 0);
+            pipeline ? pipeline->take_ring_losses() : ring_.take_loss_intervals(), 0);
         std::lock_guard<std::mutex> guard(performance_mutex_);
         performance_snapshot_ = snapshot;
     }
@@ -942,15 +1063,177 @@ private:
                       << " unlogged_intervals=" << unlogged << '\n';
     }
 
+    void publish_pipeline() {
+        std::atomic_store(&published_pipeline_, science_pipeline_);
+    }
+
+    void publish_scientific(const std::filesystem::path &path) {
+        std::lock_guard<std::mutex> lock(scientific_mutex_);
+        had_scientific_writer_ = true;
+        published_continuous_ = scientific_continuous_;
+        published_writer_ = scientific_writer_;
+        if (!scientific_transport_error_.empty())
+            published_writer_->abort(scientific_transport_error_);
+        writer_generation_ = ++scientific_generation_;
+        scientific_status_ = {RecordingPhase::Recording, path, {}};
+    }
+
+    std::uint64_t input_losses() const {
+        return source_.snapshot().pool_rejected_events + science_queue_.metrics().rejected_events +
+               callback_failures_.load();
+    }
+
+    void finish_pipeline() {
+        if (science_pipeline_) {
+            science_pipeline_->finish();
+            return;
+        }
+        if (has_scientific_writer() && have_direct_writer_segment_ &&
+            !scientific_writer_->try_end_segment(direct_writer_segment_, direct_writer_last_source_))
+            throw std::runtime_error("scientific writer rejected the final timing segment");
+    }
+
+    void finish_scientific(bool shutdown) {
+        if (!scientific_writer_) {
+            if (shutdown) finish_pipeline();
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(scientific_mutex_);
+            published_writer_.reset();
+            ++scientific_generation_;
+            scientific_status_.phase = RecordingPhase::Finalizing;
+            pps_writer_segment_ = std::numeric_limits<std::uint64_t>::max();
+        }
+        try {
+            finish_pipeline();
+        } catch (const std::exception &error) {
+            scientific_writer_->abort(error.what());
+            record_processing_error(error);
+        }
+        const auto history = science_pipeline_ ? science_pipeline_->ring_metrics() : ring_.metrics();
+        if (input_losses() != writer_input_losses_ ||
+            processing_failures_.load() != writer_processing_failures_ ||
+            history.rejected_events != writer_history_losses_)
+            scientific_writer_->abort("upstream acquisition or science-processing integrity failure");
+
+        auto close = [writer = std::move(scientific_writer_)] {
+            writer->close();
+            return std::make_pair(writer->metrics(), writer->error());
+        };
+        starting_profile_.reset();
+        if (shutdown) {
+            update_scientific_completion(close());
+            return;
+        }
+        try {
+            scientific_close_ = std::async(std::launch::async, close);
+        } catch (const std::system_error &) {
+            update_scientific_completion(close());
+        }
+        have_direct_writer_segment_ = false;
+        fallback_active_.store(false);
+        applying_realtime_skip_ = false;
+        science_pipeline_ = detection_enabled_ ? make_science_pipeline() : nullptr;
+        publish_pipeline();
+    }
+
+    void update_scientific_completion(std::pair<WriterMetrics, std::string> result) {
+        last_scientific_metrics_ = result.first;
+        last_scientific_failed_ = !result.first.finalized;
+        std::lock_guard<std::mutex> lock(scientific_mutex_);
+        scientific_status_.phase = last_scientific_failed_ ? RecordingPhase::Failed :
+            RecordingPhase::Complete;
+        scientific_status_.error = std::move(result.second);
+        std::cerr << "HDF5 " << (last_scientific_failed_ ? "incomplete " : "complete ")
+                  << scientific_status_.path;
+        if (last_scientific_failed_) std::cerr << ": " << scientific_status_.error;
+        std::cerr << '\n';
+    }
+
+    // The science worker applies controls between immutable source blocks.
+    // Camera buffers and RAW audit callbacks never wait for close or fsync.
+    void service_scientific_controls(const ebc::acquisition::EventBlockRef &block) {
+        if (scientific_close_.valid() &&
+            scientific_close_.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready)
+            update_scientific_completion(scientific_close_.get());
+
+        bool stop_requested = false;
+        std::optional<ScientificRequest> request;
+        {
+            std::lock_guard<std::mutex> lock(scientific_mutex_);
+            const auto reached = [&block](auto boundary) {
+                return !block || block->metadata().first_event_index >= boundary;
+            };
+            if (scientific_stop_boundary_ && reached(*scientific_stop_boundary_)) {
+                scientific_stop_boundary_.reset();
+                stop_requested = true;
+            }
+            if (!stopped_.load() && scientific_request_ && reached(scientific_request_->boundary))
+                request = std::exchange(scientific_request_, std::nullopt);
+        }
+        if (stop_requested || (!stopped_.load() && scientific_writer_ && scientific_writer_->failed()))
+            finish_scientific(false);
+        if (!request) return;
+        try {
+            starting_profile_ = profiles_.active();
+            if (request->continuous && !detection_enabled_ && !starting_profile_)
+                starting_profile_ = profiles_.initial();
+            auto metadata = scientific_metadata_;
+            const auto &profile = starting_profile_.value_or(profiles_.initial());
+            metadata.filter_configuration_json = ebc::profiles::to_json(profile).dump();
+            auto observation = nlohmann::json::parse(metadata.observation_json);
+            observation["recording_mode"] = request->continuous ? "continuous_unfiltered" :
+                "triggered_unfiltered";
+            observation["started_utc_ns"] = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+            metadata.observation_json = observation.dump();
+            auto writer = std::make_shared<Writer>(request->path, width_, height_,
+                writer_queue_commands, writer_queue_bytes, request->compression, std::move(metadata));
+            if (science_pipeline_) science_pipeline_->finish();
+            scientific_continuous_ = request->continuous;
+            science_pipeline_ = (detection_enabled_ || !scientific_continuous_)
+                ? make_science_pipeline() : nullptr;
+            if (science_pipeline_) ring_.clear_history();
+            publish_pipeline();
+            writer_input_losses_ = input_losses();
+            writer_processing_failures_ = processing_failures_.load();
+            writer_history_losses_ = science_pipeline_ ? 0 : ring_.metrics().rejected_events;
+            scientific_writer_ = std::move(writer);
+            publish_scientific(request->path);
+        } catch (const std::exception &error) {
+            starting_profile_.reset();
+            last_scientific_failed_ = true;
+            std::lock_guard<std::mutex> lock(scientific_mutex_);
+            scientific_status_ = {RecordingPhase::Failed, request->path, error.what()};
+            std::cerr << "HDF5 start failed: " << error.what() << '\n';
+        }
+    }
+
+    void write_starting_profile(const ebc::acquisition::EventBlockRef &block) {
+        if (!starting_profile_) return;
+        const auto profile = std::exchange(starting_profile_, std::nullopt);
+        if (!scientific_writer_->try_profile_revision({block->metadata().segment,
+                block->first_camera_us(), block->metadata().first_event_index,
+                profile->detector.revision, ebc::profiles::to_json(*profile).dump()}))
+            throw std::runtime_error("scientific writer rejected the initial detection revision");
+    }
+
     void science_loop() noexcept {
-        while (const auto block = science_queue_.wait_pop()) {
+        for (;;) {
+            const auto block = science_queue_.wait_pop_for(std::chrono::milliseconds(20));
             try {
+                service_scientific_controls(block);
+                if (!block) {
+                    if (stopped_.load() || science_queue_.metrics().closed) break;
+                    continue;
+                }
                 if (science_test_stall_.count() && processed_events_ && block->metadata().receipt_monotonic_ns - science_start_ns_ >= 350'000'000) {
                     std::this_thread::sleep_for(science_test_stall_);
                     science_test_stall_ = {};
                 }
                 if (!processed_events_) science_start_ns_ = block->metadata().receipt_monotonic_ns;
-                if (has_scientific_writer()) {
+                {
                     const auto &meta = block->metadata();
                     const auto timing = timeline_.observe_block(meta.first_event_index, block->events().size(),
                         block->first_camera_us(), block->last_camera_us(), meta.receipt_monotonic_ns,
@@ -960,7 +1243,9 @@ private:
                 }
                 if (science_pipeline_) {
                     const auto &meta = block->metadata();
-                    const bool fallback_requested = request_fallback_.exchange(false);
+                    const auto fallback_generation = request_fallback_.exchange(0);
+                    const bool fallback_requested = fallback_generation &&
+                        fallback_generation == writer_generation_ && !scientific_continuous_;
                     const bool skip_requested = skip_detection_.load(std::memory_order_relaxed);
                     const bool backlog = (fallback_requested || skip_requested) &&
                         ((monotonic_now_ns() - meta.receipt_monotonic_ns) / 1000 >=
@@ -985,14 +1270,13 @@ private:
                     update_writer_segment(block);
                     ring_.append(block);
                 }
-                if (has_scientific_writer() && (scientific_continuous_ || fallback_active_.load()) &&
-                    !scientific_writer_->try_block(block)) {
-                    throw std::runtime_error(
-                        "scientific writer rejected a continuous event block: " +
-                        scientific_writer_->error());
+                if (has_scientific_writer()) {
+                    const bool continuous = scientific_continuous_ || fallback_active_.load();
+                    const bool queued = continuous ? scientific_writer_->try_block(block, true) :
+                        scientific_writer_->try_system_receipt(block);
+                    if (!queued) throw std::runtime_error("scientific writer rejected the event block or timing receipt: " +
+                                                          scientific_writer_->error());
                 }
-                if (has_scientific_writer() && !scientific_writer_->try_system_receipt(block))
-                    throw std::runtime_error("scientific writer rejected block timing receipt");
                 processed_events_ += block->events().size();
                 monitor_.observe(
                     ebc::performance::Stage::Processed,
@@ -1005,20 +1289,12 @@ private:
                 record_processing_error(error);
             }
         }
-        if (science_pipeline_) {
-            try {
-                science_pipeline_->finish();
-            } catch (const std::exception &error) {
-                record_processing_error(error);
-            }
-        } else if (has_scientific_writer() && have_direct_writer_segment_) {
-            if (!scientific_writer_->try_end_segment(
-                    direct_writer_segment_, direct_writer_last_source_)) {
-                record_processing_error(std::runtime_error(
-                    "scientific writer rejected a continuous timing-segment end: " +
-                    scientific_writer_->error()));
-            }
-            have_direct_writer_segment_ = false;
+        try {
+            if (scientific_close_.valid()) update_scientific_completion(scientific_close_.get());
+            finish_scientific(true);
+        } catch (const std::exception &error) {
+            record_processing_error(error);
+            last_scientific_failed_ = true;
         }
     }
 
@@ -1035,10 +1311,10 @@ private:
             throw std::runtime_error("scientific writer rejected an overload transition");
     }
 
-    std::unique_ptr<ebc::processing::LiveSciencePipeline>
+    std::shared_ptr<ebc::processing::LiveSciencePipeline>
     make_science_pipeline() {
-        const auto &profile = profiles_.initial();
-        return std::make_unique<ebc::processing::LiveSciencePipeline>(
+        const auto profile = profiles_.active().value_or(profiles_.initial());
+        return std::make_shared<ebc::processing::LiveSciencePipeline>(
             required_history_us, ring_bytes, profile.detector, profile.pre_trigger_us, profile.post_trigger_us,
             [this](std::uint64_t, const ebc::detection::Candidate &candidate) {
                 if (has_scientific_writer() &&
@@ -1068,13 +1344,14 @@ private:
                 }
                 if (!scientific_writer_->try_begin_segment(
                         first->metadata().segment, first->first_camera_us(),
-                        timeline_.segments().back().session_origin_us,
+                        timeline_.session_time_us(first->metadata().segment, first->first_camera_us()),
                         first->metadata().first_event_index)) {
                     throw std::runtime_error(
                         "scientific writer rejected a timing-segment start: " +
                         scientific_writer_->error());
                 }
                 register_pps_segment(first);
+                write_starting_profile(first);
             },
             [this](std::uint64_t segment, std::uint64_t last_source) {
                 if (has_scientific_writer() &&
@@ -1108,7 +1385,7 @@ private:
     }
 
     void register_pps_segment(const ebc::acquisition::EventBlockRef &block) {
-        std::lock_guard<std::mutex> guard(pps_writer_mutex_);
+        std::lock_guard<std::mutex> guard(scientific_mutex_);
         pps_writer_segment_ = block->metadata().segment;
         pps_writer_origin_ = block->first_camera_us();
     }
@@ -1130,13 +1407,14 @@ private:
             }
             if (!scientific_writer_->try_begin_segment(
                     metadata.segment, block->first_camera_us(),
-                    timeline_.segments().back().session_origin_us,
+                    timeline_.session_time_us(metadata.segment, block->first_camera_us()),
                     metadata.first_event_index)) {
                 throw std::runtime_error(
                     "scientific writer rejected a continuous timing-segment start: " +
                     scientific_writer_->error());
             }
             register_pps_segment(block);
+            write_starting_profile(block);
             direct_writer_segment_ = metadata.segment;
             have_direct_writer_segment_ = true;
         }
@@ -1189,21 +1467,47 @@ private:
     ebc::acquisition::BoundedEventQueue preview_queue_;
     ebc::acquisition::BoundedEventQueue science_queue_;
     ebc::acquisition::UnfilteredRingBuffer ring_;
-    const bool scientific_continuous_;
+    bool scientific_continuous_;
+    const bool detection_enabled_;
+    const std::uint16_t width_, height_;
+    const ebc::recording::ScientificWriterInitialMetadata scientific_metadata_;
+    struct ScientificRequest {
+        std::filesystem::path path;
+        bool continuous;
+        int compression;
+        std::uint64_t boundary;
+    };
+    std::mutex scientific_mutex_;
+    std::optional<ScientificRequest> scientific_request_;
+    RecordingStatus scientific_status_;
+    std::shared_ptr<Writer> published_writer_;
+    std::uint64_t scientific_generation_{0};
+    bool published_continuous_{false};
+    std::optional<std::uint64_t> scientific_stop_boundary_;
+    std::string scientific_transport_error_;
+    std::future<std::pair<WriterMetrics, std::string>> scientific_close_;
+    WriterMetrics last_scientific_metrics_;
+    bool last_scientific_failed_{false};
+    bool had_scientific_writer_{false};
+    std::uint64_t writer_input_losses_{0};
+    std::uint64_t writer_processing_failures_{0};
+    std::uint64_t writer_history_losses_{0};
+    std::uint64_t writer_generation_{0};
+    std::optional<ebc::profiles::DetectionProfile> starting_profile_;
     const ebc::performance::LiveConfig performance_config_;
     std::atomic<ebc::performance::OverloadPolicy> overload_policy_;
     ebc::bias::LiveController *const bias_;
     std::chrono::milliseconds science_test_stall_;
     std::int64_t science_start_ns_{0};
-    const std::optional<std::filesystem::path> scientific_path_;
     std::function<void(std::uint64_t)> timing_segment_sink_;
     std::function<void()> raw_gap_sink_;
     std::function<void(const ebc::acquisition::EventBlockRef &)>
         observation_audit_sink_;
     ebc::profiles::LiveProfiles &profiles_;
     std::function<void(const ebc::recording::ProfileRevision &)> profile_audit_sink_;
-    std::unique_ptr<ebc::recording::ScientificAsyncWriter> scientific_writer_;
-    std::unique_ptr<ebc::processing::LiveSciencePipeline> science_pipeline_;
+    std::shared_ptr<Writer> scientific_writer_;
+    std::shared_ptr<ebc::processing::LiveSciencePipeline> science_pipeline_;
+    std::shared_ptr<ebc::processing::LiveSciencePipeline> published_pipeline_;
     ebc::performance::Monitor monitor_;
     ebc::acquisition::DecodedEventSource source_;
     std::array<std::uint64_t, 24> callback_latency_{};
@@ -1216,7 +1520,7 @@ private:
     ebc::performance::LiveSnapshot performance_snapshot_;
     std::atomic<bool> preview_shed_{false};
     std::atomic<bool> skip_detection_{false};
-    std::atomic<bool> request_fallback_{false};
+    std::atomic<std::uint64_t> request_fallback_{0};
     std::atomic<bool> fallback_active_{false};
     std::atomic<std::int64_t> heartbeat_ns_{-1};
     std::atomic<std::int64_t> segment_span_us_{0};
@@ -1225,7 +1529,9 @@ private:
     std::uint64_t processed_events_{0};
     std::uint64_t observed_written_{0};
     std::uint64_t last_raw_session_{0};
+    std::uint64_t last_scientific_generation_{0};
     std::uint64_t previous_disk_raw_session_{0};
+    std::uint64_t previous_disk_scientific_generation_{0};
     std::uint64_t previous_disk_bytes_{0};
     std::int64_t previous_performance_ns_{0};
     std::int64_t recording_started_ns_{0};
@@ -1248,7 +1554,6 @@ private:
     ebc::timing::SessionTimeline timeline_{1'000'000, false};
     std::uint64_t direct_writer_segment_{0};
     std::uint64_t direct_writer_last_source_{0};
-    std::mutex pps_writer_mutex_;
     std::uint64_t pps_writer_segment_{std::numeric_limits<std::uint64_t>::max()};
     std::int64_t pps_writer_origin_{0};
     std::int64_t trigger_segment_hint_{-1};
@@ -1302,7 +1607,9 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
                          std::optional<std::filesystem::path> pidLogPath,
                          ebc::profiles::ApplicationSettings settings,
                          int validationUiDelayMs,
-                         std::optional<std::filesystem::path> ppsEpochFifo)
+                         std::optional<std::filesystem::path> ppsEpochFifo,
+                         std::chrono::milliseconds validationHdf5Cycle,
+                         bool validationReconnect, bool validationPps)
 {
     this->observingMetadata = std::move(observingMetadata);
     this->rawReserveBytes = rawReserveBytes;
@@ -1322,10 +1629,7 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
     /* CONNECT TO CAMERA */
     // open the first available camera
     this->camera = Metavision::Camera::from_first_available();
-    this->camera.add_runtime_error_callback([this](const Metavision::CameraException &error) {
-        std::lock_guard<std::mutex> guard(this->cameraFaultMutex);
-        if (this->cameraFault.empty()) this->cameraFault = error.what();
-    });
+    std::atomic<bool> camera_ready{false};
     auto *biases = this->camera.get_device().get_facility<Metavision::I_LL_Biases>();
     if (!biases && biasCalibration)
         throw std::runtime_error("this camera does not expose the contrast bias facility");
@@ -1345,7 +1649,7 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
         std::cout << "PID diagnostic log " << pid_log->path() << '\n';
         live_bias = std::make_unique<ebc::bias::LiveController>(*bias_hardware,
             this->cameraBiasMutex, calibration.controller, calibration.overload_target_eps,
-            [this] { return this->camera.is_running(); },
+            [&camera_ready] { return camera_ready.load(); },
             [log = pid_log.get()](const auto &iteration) { log->append(ebc::bias::iteration_row(iteration)); },
             [log = pid_log.get()](const auto &result) {
                 nlohmann::json readback = nlohmann::json::object();
@@ -1389,7 +1693,7 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
     const bool detectionEnabled = startDetection || (scientificOutput && !continuousHdf5);
     ebc::profiles::LiveProfiles profiles(initial, width, height, history);
     auto *profile_window = new GUIProfilesWindow(this->controlScreen, profiles, width, height,
-                                                 history, detectionEnabled);
+                                                 history, true);
     auto *profile_status = new nanogui::Label(this->controlScreen.detection,
         detectionEnabled ? initial.name : "Detection disabled for this launch");
     auto *profile_button = new nanogui::Button(this->controlScreen.detection, "Detection profiles");
@@ -1419,7 +1723,7 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
                      "camera elapsed time with host monotonic gaps across segment resets"},
                     {"session_time_basis_uncertainty",
                      "transport latency is uncalibrated"},
-                    {"absolute_utc_status", ppsEpochFifo ?
+                    {"absolute_utc_status", validationPps ? "simulated PPS validation only" : ppsEpochFifo ?
                      "explicit receiver epoch FIFO enabled, anchors require valid matches" :
                      "unavailable without pulse-specific epochs; GPSD TPV reports are logged independently"},
                     {"profile_engine", "timestamp_surface_single_bin"},
@@ -1439,8 +1743,35 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
             if (this->rawWriter && this->recordingAudit)
                 this->recordingAudit->try_profile_revision(revision);
         });
-    auto *capture_summary = new nanogui::Label(this->controlScreen.capture,
-        scientificOutput ? (continuousHdf5 ? "Continuous HDF5" : "Triggered HDF5") : "Native RAW available");
+    auto *hdf5_mode = new nanogui::ComboBox(this->controlScreen.capture,
+        {"Continuous HDF5", "Triggered HDF5"});
+    hdf5_mode->setSelectedIndex((scientificOutput ? !continuousHdf5 : settings.triggered_hdf5) ? 1 : 0);
+    auto *hdf5_button = new nanogui::Button(this->controlScreen.capture, "Start HDF5");
+    auto *capture_summary = new nanogui::Label(this->controlScreen.capture, "HDF5 idle");
+    capture_summary->setFixedWidth(570);
+    auto hdf5_sequence = std::uint64_t{0};
+    const auto toggle_hdf5 = [this, &live_processing, hdf5_mode, capture_summary, &settings,
+                              &hdf5_sequence] {
+        using Phase = LiveProcessing::RecordingPhase;
+        const auto phase = live_processing.scientific_status().phase;
+        if (phase == Phase::Recording) {
+            live_processing.stop_scientific();
+            return;
+        }
+        if (phase == Phase::Starting || phase == Phase::Finalizing || !lifecycle.stream_running()) return;
+        const std::filesystem::path directory(this->controlScreen.capture->saveLocation->value());
+        std::error_code error;
+        if (!std::filesystem::is_directory(directory, error)) {
+            capture_summary->setCaption("Select an existing recording directory");
+            return;
+        }
+        const auto utc_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        const auto file = directory / ("EBC-" + std::to_string(utc_ns) + "-" +
+            std::to_string(::getpid()) + "-" + std::to_string(++hdf5_sequence) + ".h5");
+        live_processing.start_scientific(file, hdf5_mode->selectedIndex() == 0, settings.compression);
+    };
+    hdf5_button->setCallback(toggle_hdf5);
     auto *capture_stats = new nanogui::Label(this->controlScreen.capture, "0 s  |  0 MB  |  0 candidates");
     auto *performance_status = this->controlScreen.performanceStatus;
     auto *performance_window = this->controlScreen.performance;
@@ -1470,7 +1801,7 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
         "Triggered HDF5", "RAW and triggered HDF5"});
     launch_mode->setSelectedIndex(settings.launch_recording_mode);
     launch_mode->setCallback([&settings](int value) { settings.launch_recording_mode = value; });
-    new nanogui::Label(set, "HDF5 compression for the next armed launch");
+    new nanogui::Label(set, "HDF5 compression for new recordings");
     auto *compression = new nanogui::IntBox<int>(set, settings.compression);
     compression->setMinValue(-1);
     compression->setMaxValue(9);
@@ -1481,11 +1812,12 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
     auto *settings_status = new nanogui::Label(set, settings.error.empty() ?
         "Settings are saved when you close the application" : settings.error);
     settings_status->setFixedWidth(570);
-    const auto save_settings = [this, &settings, &live_processing, validationUiDelayMs] {
+    const auto save_settings = [this, &settings, &live_processing, hdf5_mode, validationUiDelayMs] {
         settings.preview_window_us = this->accumulationTimeUs;
         settings.preview_fps = this->fps;
         if (!validationUiDelayMs) settings.selected_tab = this->controlScreen.tabs->activeTab();
         settings.raw_directory = this->controlScreen.capture->saveLocation->value();
+        settings.triggered_hdf5 = hdf5_mode->selectedIndex() == 1;
         settings.overload_policy = live_processing.policy() == ebc::performance::OverloadPolicy::Preserve ?
             "preserve" : "realtime";
         std::string configuration_json;
@@ -1550,14 +1882,22 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
     pid_window->performLayout(graphics);
     pid_window->setSize(pid_window->preferredSize(graphics));
 
+    std::function<void()> recover_camera;
     this->controlScreen.setRefreshCallback(
         [this, profile_window, performance_status, performance_rows, &live_processing,
          controller = live_bias.get(), bias_panel, bias_fields, bias_editable, mode_control, bias_state, pid_window, capture_summary, capture_stats,
-         scientificOutput, continuousHdf5,
-         &profiles, profile_status, detectionEnabled, validationUiDelayMs,
+         hdf5_button, hdf5_mode, validationHdf5Cycle,
+         &profiles, profile_status, validationUiDelayMs, validationPps, &recover_camera,
+         last_timing_quality = ebc::timing::Quality::Invalid,
+         last_gui_warning = ebc::performance::WarningLevel::Normal,
+         last_gui_integrity = ebc::performance::RecordingIntegrity::NotRecording,
+         next_hdf5_cycle = std::chrono::steady_clock::now() + validationHdf5Cycle,
+         validation_recordings = 0,
+         validation_profile_changed = false,
          next_update = std::chrono::steady_clock::time_point{},
          validation_tab = 0,
          next_detail_update = std::chrono::steady_clock::time_point{}]() mutable {
+            recover_camera();
             this->updateTimingGUI();
             if (profile_window->visible()) profile_window->refresh();
             const auto now = std::chrono::steady_clock::now();
@@ -1569,13 +1909,18 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
                 validation_tab = (validation_tab + 1) % this->controlScreen.tabs->tabCount();
                 std::this_thread::sleep_for(std::chrono::milliseconds(validationUiDelayMs));
             }
-            if (detectionEnabled) profile_status->setCaption(profiles.status());
+            profile_status->setCaption(profiles.status());
             const auto timing = this->ppsSync.statusAtMonotonic(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count());
-            const auto timing_label = timing.time.utc_ns ?
+            const auto timing_label = validationPps ? "Simulated PPS " +
+                std::string(ebc::timing::to_string(timing.time.quality)) : timing.time.utc_ns ?
                 std::string(ebc::timing::to_string(timing.time.quality)) : "GNSS UTC unavailable | host receipt";
+            if (validationPps && timing.time.quality != last_timing_quality) {
+                std::cerr << timing_label << '\n';
+                last_timing_quality = timing.time.quality;
+            }
             this->controlScreen.connectionStatus->setCaption(
-                (this->camera.is_running() ? "Camera " + this->cameraName : "Camera disconnected") +
+                (this->lifecycle.stream_running() ? "Camera " + this->cameraName : "Camera disconnected") +
                 "  |  " + timing_label);
             if (controller) {
                 const auto state = controller->latest();
@@ -1602,14 +1947,44 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
                       << perf.output_bytes / 1e6 << " MB  |  " << perf.candidates << " candidates";
                 capture_stats->setCaption(stats.str());
             }
-            if (scientificOutput) {
-                std::ostringstream capture;
-                capture << (continuousHdf5 || perf.continuous_fallback ? "Continuous HDF5: " : "Triggered HDF5: ")
-                        << scientificOutput->filename().string();
-                capture_summary->setCaption(capture.str());
+            using Phase = LiveProcessing::RecordingPhase;
+            const auto hdf5 = live_processing.scientific_status();
+            const bool hdf5_busy = hdf5.phase == Phase::Starting || hdf5.phase == Phase::Finalizing;
+            const bool hdf5_active = hdf5.phase == Phase::Recording;
+            hdf5_button->setCaption(hdf5_active ? "Stop HDF5" : "Start HDF5");
+            hdf5_button->setEnabled(!hdf5_busy && (hdf5_active || lifecycle.stream_running()));
+            hdf5_mode->setEnabled(!hdf5_busy && !hdf5_active);
+            if (hdf5.phase != Phase::Idle) {
+                const char *label = hdf5.phase == Phase::Starting ? "Starting HDF5 " :
+                    hdf5.phase == Phase::Recording ? "Recording HDF5 " :
+                    hdf5.phase == Phase::Finalizing ? "Finalizing HDF5 " :
+                    hdf5.phase == Phase::Complete ? "Complete HDF5 " : "Incomplete HDF5 ";
+                capture_summary->setCaption(label + hdf5.path.filename().string());
+                capture_summary->setTooltip(hdf5.error.empty() ? hdf5.path.string() : hdf5.error);
+            }
+            if (validationHdf5Cycle.count() && now >= next_hdf5_cycle && !hdf5_busy &&
+                (hdf5_active || validation_recordings < 4)) {
+                if (hdf5_active && validation_recordings == 2 && !validation_profile_changed) {
+                    auto profile = profiles.active().value_or(profiles.initial());
+                    profile.name += " revised";
+                    profiles.stage(std::move(profile));
+                    validation_profile_changed = true;
+                    next_hdf5_cycle = now + validationHdf5Cycle;
+                    return;
+                }
+                if (!hdf5_active) hdf5_mode->setSelectedIndex(validation_recordings++ % 2);
+                hdf5_button->callback()();
+                next_hdf5_cycle = now + validationHdf5Cycle;
             }
             const bool show_details = this->controlScreen.tabs->activeTab() == 4 && now >= next_detail_update;
             update_performance_widgets(perf, performance_status, performance_rows, show_details);
+            if (validationUiDelayMs && (perf.metrics.warning != last_gui_warning ||
+                                        perf.metrics.recording_integrity != last_gui_integrity)) {
+                std::cerr << "GUI status " << performance_status->caption()
+                          << " preview=" << this->isTransmissionEnabled.load() << '\n';
+                last_gui_warning = perf.metrics.warning;
+                last_gui_integrity = perf.metrics.recording_integrity;
+            }
             if (show_details) next_detail_update = now + (perf.preview_shed ?
                 std::chrono::milliseconds(1000) : std::chrono::milliseconds(200));
         });
@@ -1621,41 +1996,7 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
         this->auditGnss(snapshot);
     });
 
-    camera.cd().add_callback(
-    [&live_processing]
-    (const Metavision::EventCD *begin, 
-    const Metavision::EventCD *end)
-    {
-        live_processing.submit(begin, end);
-    });
-    // OpenEB calls RAW callbacks after all decoded callbacks for that buffer.
-    // Commit the raw bytes and their decoded audit together at this boundary.
-    camera.raw_data().add_callback([this, &live_processing](const std::uint8_t *data, std::size_t size) {
-        live_processing.stream_heartbeat();
-        {
-            std::lock_guard<std::mutex> guard(this->recordingAuditMutex);
-            if (this->rawWriter && this->recordingAudit) {
-                std::optional<ebc::performance::StageSample> progress;
-                if (!this->pendingRawBlocks.empty() && !this->pendingRawOverflow) {
-                    const auto &last = this->pendingRawBlocks.back();
-                    progress = ebc::performance::StageSample{last->metadata().segment,
-                        last->last_camera_us(), last->metadata().receipt_monotonic_ns,
-                        last->end_event_index() - this->pendingRawBlocks.front()->metadata().first_event_index};
-                }
-                if (!this->rawWriter->try_buffer(data, size, progress) || this->pendingRawOverflow)
-                    this->recordingAudit->try_block(nullptr);
-                else
-                    this->rawPayloadBytes += size;
-                for (const auto &block : this->pendingRawBlocks)
-                    this->recordingAudit->try_block(block);
-            }
-        }
-        this->pendingRawBlocks.clear();
-        this->pendingRawBytes = 0;
-        this->pendingRawOverflow = false;
-    });
-
-        // to render the frames, we create a window using the Window class of the UI module
+    // to render the frames, we create a window using the Window class of the UI module
     Metavision::MTWindow window(
         "Metavision SDK Get Started", 
         camera.geometry().width(),
@@ -1672,39 +2013,82 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
         window.show_async(frame, false);
     });
 
-    /* ENABLE CAMERA PPS */
-    auto *triggerIn = this->camera.get_device().get_facility<Metavision::I_TriggerIn>();
-    if (triggerIn == nullptr)
-    {
-        std::cerr << "Camera does not expose an external trigger input facility" << std::endl;
-    }
-    else if (!triggerIn->enable(Metavision::I_TriggerIn::Channel::Main))
-    {
-        std::cerr << "Failed to enable the main external trigger input" << std::endl;
-    }
-    if (triggerIn != nullptr)
-    {
-        const auto channels = triggerIn->get_available_channels();
-        const auto main = channels.find(Metavision::I_TriggerIn::Channel::Main);
-        const short ppsChannel = main == channels.end() ? -1 : main->second;
-        this->camera.ext_trigger().add_callback(
-            [this, &live_processing, ppsChannel](const Metavision::EventExtTrigger *begin,
-                   const Metavision::EventExtTrigger *end)
+    const auto attach_camera_callbacks = [this, &live_processing, validationPps] {
+        this->camera.add_runtime_error_callback([this](const Metavision::CameraException &error) {
+            std::lock_guard<std::mutex> guard(this->cameraFaultMutex);
+            if (this->cameraFault.empty()) this->cameraFault = error.what();
+        });
+        camera.cd().add_callback(
+        [&live_processing]
+        (const Metavision::EventCD *begin,
+        const Metavision::EventCD *end)
         {
-            for (const Metavision::EventExtTrigger *ev = begin; ev < end; ++ev)
+            live_processing.submit(begin, end);
+        });
+        // OpenEB calls RAW callbacks after all decoded callbacks for that buffer.
+        // Commit the raw bytes and their decoded audit together at this boundary.
+        camera.raw_data().add_callback([this, &live_processing](const std::uint8_t *data, std::size_t size) {
+            live_processing.stream_heartbeat();
             {
-                const auto receipt = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    std::chrono::steady_clock::now().time_since_epoch()).count();
-                live_processing.submit_external_trigger(*ev, receipt);
-                if (ev->p == 1 && ev->id == ppsChannel)
-                {
-                    const auto snapshot =
-                        this->ppsSync.observeRisingEdge(ev->t, receipt);
-                    this->auditPps(ev->t, receipt, snapshot);
+                std::lock_guard<std::mutex> guard(this->recordingAuditMutex);
+                if (this->rawWriter && this->recordingAudit) {
+                    std::optional<ebc::performance::StageSample> progress;
+                    if (!this->pendingRawBlocks.empty() && !this->pendingRawOverflow) {
+                        const auto &last = this->pendingRawBlocks.back();
+                        progress = ebc::performance::StageSample{last->metadata().segment,
+                            last->last_camera_us(), last->metadata().receipt_monotonic_ns,
+                            last->end_event_index() - this->pendingRawBlocks.front()->metadata().first_event_index};
+                    }
+                    if (!this->rawWriter->try_buffer(data, size, progress) || this->pendingRawOverflow)
+                        this->recordingAudit->try_block(nullptr);
+                    else
+                        this->rawPayloadBytes += size;
+                    for (const auto &block : this->pendingRawBlocks)
+                        this->recordingAudit->try_block(block);
                 }
             }
+            this->pendingRawBlocks.clear();
+            this->pendingRawBytes = 0;
+            this->pendingRawOverflow = false;
         });
-    }
+
+            if (validationPps) return;
+        /* ENABLE CAMERA PPS */
+        auto *triggerIn = this->camera.get_device().get_facility<Metavision::I_TriggerIn>();
+        if (triggerIn == nullptr)
+        {
+            std::cerr << "Camera does not expose an external trigger input facility" << std::endl;
+        }
+        else if (!triggerIn->enable(Metavision::I_TriggerIn::Channel::Main))
+        {
+            std::cerr << "Failed to enable the main external trigger input" << std::endl;
+        }
+        if (triggerIn != nullptr)
+        {
+            const auto channels = triggerIn->get_available_channels();
+            const auto main = channels.find(Metavision::I_TriggerIn::Channel::Main);
+            const short ppsChannel = main == channels.end() ? -1 : main->second;
+            this->camera.ext_trigger().add_callback(
+                [this, &live_processing, ppsChannel](const Metavision::EventExtTrigger *begin,
+                       const Metavision::EventExtTrigger *end)
+            {
+                for (const Metavision::EventExtTrigger *ev = begin; ev < end; ++ev)
+                {
+                    const auto receipt = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch()).count();
+                    live_processing.submit_external_trigger(*ev, receipt);
+                    if (ev->p == 1 && ev->id == ppsChannel)
+                    {
+                        const auto snapshot =
+                            this->ppsSync.observeRisingEdge(ev->t, receipt);
+                        this->auditPps(ev->t, receipt, snapshot);
+                    }
+                }
+            });
+        }
+
+    };
+    attach_camera_callbacks();
 
     std::unique_ptr<ebc::timing::EpochInput> epoch_input;
     if (ppsEpochFifo) {
@@ -1752,6 +2136,7 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
         throw std::runtime_error("failed to enable the initial preview");
     }
 
+    camera_ready.store(true);
     /* Set the camera name */
     this->cameraName = camera.get_camera_configuration().serial_number;
     this->controlScreen.capture->connectedCamera->setValue(this->cameraName);
@@ -1808,8 +2193,10 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
 
     /* Diff On Callback*/
     this->controlScreen.cameraWindow->diffOn->setCallback(
-        [this, biases, controller = live_bias.get()](int value)
+        [this, controller = live_bias.get()](int value)
         {
+            if (!this->lifecycle.stream_running()) return false;
+            auto *biases = this->camera.get_device().get_facility<Metavision::I_LL_Biases>();
             const bool ret = biases && this->setBiasWithHistory(*biases, "bias_diff_on", value, controller);
             this->updateGUI();
             return ret;
@@ -1817,8 +2204,10 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
 
     /* Diff Off Callback*/
     this->controlScreen.cameraWindow->diffOff->setCallback(
-        [this, biases, controller = live_bias.get()](int value)
+        [this, controller = live_bias.get()](int value)
         {
+            if (!this->lifecycle.stream_running()) return false;
+            auto *biases = this->camera.get_device().get_facility<Metavision::I_LL_Biases>();
             const bool ret = biases && this->setBiasWithHistory(*biases, "bias_diff_off", value, controller);
             this->updateGUI();
             return ret;
@@ -1826,8 +2215,10 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
 
     /* bandwidth Callback*/
     this->controlScreen.cameraWindow->bandwidth->setCallback(
-        [this, biases, controller = live_bias.get()](int value)
+        [this, controller = live_bias.get()](int value)
         {
+            if (!this->lifecycle.stream_running()) return false;
+            auto *biases = this->camera.get_device().get_facility<Metavision::I_LL_Biases>();
             const bool ret = biases && this->setBiasWithHistory(*biases, "bias_fo", value, controller);
             this->updateGUI();
             return ret;
@@ -1835,8 +2226,10 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
 
     /* hdf Callback*/
     this->controlScreen.cameraWindow->hpf->setCallback(
-        [this, biases, controller = live_bias.get()](int value)
+        [this, controller = live_bias.get()](int value)
         {    
+            if (!this->lifecycle.stream_running()) return false;
+            auto *biases = this->camera.get_device().get_facility<Metavision::I_LL_Biases>();
             const bool ret = biases && this->setBiasWithHistory(*biases, "bias_hpf", value, controller);
             this->updateGUI();
             return ret;
@@ -1844,8 +2237,10 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
 
     /* refr Callback*/
     this->controlScreen.cameraWindow->refr->setCallback(
-        [this, biases, controller = live_bias.get()](int value)
+        [this, controller = live_bias.get()](int value)
         {
+            if (!this->lifecycle.stream_running()) return false;
+            auto *biases = this->camera.get_device().get_facility<Metavision::I_LL_Biases>();
             const bool ret = biases && this->setBiasWithHistory(*biases, "bias_refr", value, controller);
             this->updateGUI();
             return ret;
@@ -1873,14 +2268,167 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
     }
     this->updateGUI();
 
+    const auto started_at = std::chrono::steady_clock::now();
+    std::future<Metavision::Camera> camera_open;
+    auto next_reconnect = started_at;
+    auto validation_resumed_at = std::chrono::steady_clock::time_point::max();
+    bool validation_fault_sent = false;
+    bool validation_rearmed = false;
+    recover_camera = [&] {
+        using Phase = LiveProcessing::RecordingPhase;
+        const auto now = std::chrono::steady_clock::now();
+        if (validationReconnect && !validation_fault_sent &&
+            now - started_at >= std::chrono::milliseconds(1200)) {
+            std::lock_guard<std::mutex> guard(this->cameraFaultMutex);
+            this->cameraFault = "injected camera transport loss";
+            validation_fault_sent = true;
+        }
+        if (this->lifecycle.stream_running()) {
+            std::string failure;
+            {
+                std::lock_guard<std::mutex> guard(this->cameraFaultMutex);
+                failure = this->cameraFault;
+            }
+            if (!this->camera.is_running() && failure.empty()) failure = "camera stream stopped";
+            if (failure.empty()) {
+                if (validationReconnect && !validation_rearmed && now >= validation_resumed_at &&
+                    live_processing.scientific_status().phase == Phase::Failed) {
+                    validation_rearmed = this->startRecording() &&
+                        live_processing.start_scientific(scientificOutput->parent_path() / "recovered.h5",
+                                                        continuousHdf5, hdf5Compression);
+                    if (!validation_rearmed) std::cerr << "Reconnect fixture could not rearm recording\n";
+                    validation_resumed_at = std::chrono::steady_clock::time_point::max();
+                }
+                return;
+            }
+
+            std::cerr << "Camera transport lost: " << failure << '\n';
+            camera_ready.store(false);
+            if (live_bias) live_bias->request_mode(ebc::bias::Mode::Manual);
+            {
+                std::lock_guard<std::mutex> guard(this->cameraBiasMutex);
+                if (bias_hardware) bias_hardware->attach(nullptr);
+            }
+            live_processing.abort_scientific(failure);
+            if (this->isRecordingEnabled.load()) {
+                this->recordingFailure = failure;
+                this->stopRecording(failure);
+            }
+            const auto cleanup = this->lifecycle.transport_lost();
+            if (!cleanup.ok) std::cerr << "Disconnect cleanup: " << cleanup.message << '\n';
+            this->camera = Metavision::Camera();
+            if (this->isRecordingEnabled.exchange(false)) {
+                std::string audit_failure;
+                this->closeRecordingAudit(audit_failure);
+                this->rawRecordingFailed.store(true);
+                if (this->recordingSession) {
+                    try { this->recordingSession->mark_failed(failure); }
+                    catch (const std::exception &error) {
+                        std::cerr << "Could not mark interrupted RAW: " << error.what() << '\n';
+                    }
+                    this->recordingSession.reset();
+                }
+                this->controlScreen.capture->setRecordingStatus("INCOMPLETE: " + this->currentSavePath);
+            }
+            this->pendingRawBlocks.clear();
+            this->pendingRawBytes = 0;
+            this->pendingRawOverflow = false;
+            this->ppsSync.startSegment(this->ppsSync.latest().segment);
+            live_processing.prepare_new_stream();
+            this->updateGUI();
+            next_reconnect = now + std::chrono::milliseconds(700);
+            return;
+        }
+
+        if (!camera_open.valid()) {
+            if (now >= next_reconnect) {
+                try {
+                    camera_open = std::async(std::launch::async,
+                        [serial = this->cameraName] { return Metavision::Camera::from_serial(serial); });
+                } catch (const std::system_error &error) {
+                    std::cerr << "Could not schedule camera reconnect: " << error.what() << '\n';
+                    next_reconnect = now + std::chrono::seconds(2);
+                }
+            }
+            return;
+        }
+        if (camera_open.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) return;
+        try {
+            auto reopened = camera_open.get();
+            if (reopened.geometry().width() != width || reopened.geometry().height() != height)
+                throw std::runtime_error("camera geometry changed while reconnecting");
+            this->camera = std::move(reopened);
+            attach_camera_callbacks();
+            {
+                std::lock_guard<std::mutex> guard(this->cameraFaultMutex);
+                this->cameraFault.clear();
+            }
+            if (!this->lifecycle.connect().ok || !this->lifecycle.start_streaming().ok)
+                throw std::runtime_error("could not restart camera stream: " + this->backendFailure);
+            {
+                std::lock_guard<std::mutex> guard(this->cameraBiasMutex);
+                if (bias_hardware) bias_hardware->attach(
+                    this->camera.get_device().get_facility<Metavision::I_LL_Biases>());
+            }
+            camera_ready.store(true);
+            live_processing.resume_scientific_controls();
+            if (this->isTransmissionEnabled.load()) this->lifecycle.set_preview(true);
+            this->controlScreen.capture->connectedCamera->setValue(this->cameraName);
+            this->updateGUI();
+            std::cerr << "Camera reconnected " << this->cameraName << '\n';
+            if (validationReconnect && !validation_rearmed)
+                validation_resumed_at = now + std::chrono::milliseconds(350);
+        } catch (const std::exception &error) {
+            std::cerr << "Reconnect attempt: " << error.what() << '\n';
+            this->lifecycle.transport_lost();
+            this->camera = Metavision::Camera();
+            next_reconnect = now + std::chrono::seconds(2);
+        }
+    };
+
     /* Start the GUI*/
     live_processing.start_performance([this] {
         std::lock_guard<std::mutex> guard(this->recordingAuditMutex);
         return LiveProcessing::RawStatus{this->rawWriter, this->rawWriterGeneration,
                                          this->rawRecordingFailed.load()};
     }, [this] { return this->ppsSync.latest().missedPulses; });
+    std::atomic<bool> pps_fixture_stop{false};
+    std::thread pps_fixture;
+    if (validationPps) {
+        pps_fixture = std::thread([this, &live_processing, &pps_fixture_stop] {
+            const std::array pulse_seconds{0, 1, 2, 5, 6, 7};
+            std::optional<std::int64_t> first;
+            std::size_t next = 0;
+            while (!pps_fixture_stop.load() && next < pulse_seconds.size()) {
+                const auto received = live_processing.performance().metrics.latest_received;
+                if (received) {
+                    if (!first) first = received->camera_us + 300'000;
+                    const auto pulse = *first + pulse_seconds[next] * 1'000'000;
+                    if (received->camera_us >= pulse) {
+                        const auto receipt = received->monotonic_ns;
+                        const auto edge = this->ppsSync.observeRisingEdge(pulse, receipt);
+                        if (edge.edgeAccepted) {
+                            const auto match = this->ppsSync.associateEpochDetailed(
+                                {1'700'000'000 + pulse_seconds[next], 0, receipt + 1, 5'000, true});
+                            live_processing.submit_epoch(match);
+                        }
+                        ++next;
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+        });
+    }
     if (live_bias) live_bias->start();
-    this->controlScreen.start(autoExit);
+    try {
+        this->controlScreen.start(autoExit);
+    } catch (...) {
+        pps_fixture_stop.store(true);
+        if (pps_fixture.joinable()) pps_fixture.join();
+        throw;
+    }
+    pps_fixture_stop.store(true);
+    if (pps_fixture.joinable()) pps_fixture.join();
     if (live_bias) {
         live_bias->stop();
         if (!live_bias->error().empty()) std::cerr << "Bias controller " << live_bias->error() << '\n';
@@ -1889,7 +2437,7 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
     this->exitFlag.store(true);
     epoch_input.reset();
     this->controlScreen.setRefreshCallback({});
-    const bool streamWasRunning = this->camera.is_running();
+    const bool streamWasRunning = this->lifecycle.stream_running() && this->camera.is_running();
     const auto quiesced = this->lifecycle.quiesce_for_shutdown();
     std::string captureFailure;
     {
@@ -1962,7 +2510,7 @@ bool EBCSyncCapture::startRecording()
 {
     this->pollRecordingCompletion();
     if (this->recordingCompletion.valid()) return false;
-    if (this->isRecordingEnabled.load() || !this->camera.is_running()) return false;
+    if (this->isRecordingEnabled.load() || !this->lifecycle.stream_running()) return false;
     this->recordingFailure.clear();
     if(false == this->createRecordingDirectory())
     {
@@ -2390,14 +2938,14 @@ void EBCSyncCapture::updateGUI()
         this->controlScreen.capture->transmissionButton->setBackgroundColor(
             this->controlScreen.capture->RED);
         this->controlScreen.capture->transmissionButton->setCaption(
-            "Stop Transmission");
+            "Stop Preview");
     }
     else
     {
         this->controlScreen.capture->transmissionButton->setBackgroundColor(
             this->controlScreen.capture->GREEN);
         this->controlScreen.capture->transmissionButton->setCaption(
-            "Start Transmission");
+            "Start Preview");
     }
 
     if(true == this->isRecordingEnabled.load())
@@ -2405,17 +2953,17 @@ void EBCSyncCapture::updateGUI()
         this->controlScreen.capture->recordingButton->setBackgroundColor(
             this->controlScreen.capture->RED);
         this->controlScreen.capture->recordingButton->setCaption(
-            "Stop Recording");
+            "Stop RAW");
     }
     else
     {
         this->controlScreen.capture->recordingButton->setBackgroundColor(
             this->controlScreen.capture->GREEN);
         this->controlScreen.capture->recordingButton->setCaption(
-            "Start Recording");
+            "Start RAW");
     }
 
-    if (!this->camera.is_running()) {
+    if (!this->lifecycle.stream_running() || !this->camera.is_running()) {
         this->controlScreen.capture->connectedCamera->setValue("CAMERA STREAM STOPPED");
         return;
     }
@@ -2659,11 +3207,173 @@ bool EBCSyncCapture::createRecordingDirectory()
 
 
 
+namespace {
+
+// Offline fixture for the live science consumer and PID decision code. The
+// artificial receipt clock and bias readback never enter a live observation.
+class ReplayBiasHardware final : public ebc::bias::Hardware {
+public:
+    std::optional<ebc::bias::Capability> capability(const std::string &name) const override {
+        if (!values_.count(name)) return std::nullopt;
+        return ebc::bias::Capability{name, -16, 16, true, 1, true};
+    }
+    std::optional<int> read(const std::string &name) override { return values_.at(name); }
+    bool write(const std::string &name, int value) override {
+        values_.at(name) = value;
+        return true;
+    }
+private:
+    std::map<std::string, int> values_{{"bias_diff_on", 0}, {"bias_diff_off", 0}};
+};
+
+void validate_replay(const ApplicationOptions &options) {
+    if (std::filesystem::file_size(*options.validation_replay) > (16ULL << 20))
+        throw std::invalid_argument("validation needs a RAW fixture at most 16 MiB");
+    Metavision::RawFileConfig config;
+    config.do_time_shifting_ = false;
+    config.build_index_ = false;
+    auto device = Metavision::DeviceDiscovery::open_raw_file(options.validation_replay->string(), config);
+    if (!device) throw std::runtime_error("could not open validation RAW");
+    auto *geometry = device->get_facility<Metavision::I_Geometry>();
+    auto *stream = device->get_facility<Metavision::I_EventsStream>();
+    auto *decoder = device->get_facility<Metavision::I_EventsStreamDecoder>();
+    auto *cd = device->get_facility<Metavision::I_EventDecoder<Metavision::EventCD>>();
+    if (!geometry || !stream || !decoder || !cd || geometry->get_width() <= 0 ||
+        geometry->get_width() > 65535 || geometry->get_height() <= 0 || geometry->get_height() > 32768)
+        throw std::runtime_error("validation replay lacks decoder or supported geometry");
+
+    const auto width = static_cast<std::uint16_t>(geometry->get_width());
+    const auto height = static_cast<std::uint16_t>(geometry->get_height());
+    Metavision::PeriodicFrameGenerationAlgorithm frame_generator(width, height, 10'000, 20);
+    std::atomic<bool> preview_enabled{false};
+    ebc::profiles::LiveProfiles profiles(ebc::profiles::defaults().front(), width, height,
+                                         LiveProcessing::required_history_us);
+    const ebc::recording::ScientificWriterInitialMetadata metadata{
+        "{}", "{}", R"({"recording_mode":"continuous_unfiltered","timing_source":"simulated replay receipts"})"};
+    LiveProcessing science(width, height, frame_generator, preview_enabled, false,
+        options.scientific_hdf5, true, 0, options.performance, {}, nullptr, metadata,
+        {}, {}, {}, profiles, {});
+    science.start_performance([] { return LiveProcessing::RawStatus{}; }, [] { return 0; });
+
+    ReplayBiasHardware bias;
+    ebc::bias::Config bias_config;
+    bias_config.update_interval_s = 0.1;
+    bias_config.settling_s = 0.0;
+    bias_config.total_target_eps = 1500;
+    ebc::bias::Controller controller(bias, bias_config);
+    controller.set_mode(ebc::bias::Mode::AutoTrack);
+    auto header = ebc::bias::log_header(bias_config, bias, "simulated replay");
+    header["started_utc_ns"] = 1'700'000'000'000'000'000LL;
+    ebc::bias::DiagnosticLog log(*options.pid_log, header);
+
+    std::promise<void> start_replay;
+    auto permission_to_start = start_replay.get_future();
+    auto replay = std::async(std::launch::async, [&] {
+        permission_to_start.get();
+        const auto started_at = std::chrono::steady_clock::now();
+        std::optional<std::int64_t> previous_camera;
+        std::optional<std::int64_t> bin_end;
+        std::int64_t elapsed_us = 0;
+        std::uint64_t on_events = 0, off_events = 0;
+        std::int64_t last_adjustment = 0;
+        const auto consume = [&](const Metavision::EventCD *begin, const Metavision::EventCD *end) {
+            if (begin == end) return;
+            const auto last = (end - 1)->t;
+            if (previous_camera) {
+                if (begin->t < *previous_camera)
+                    throw std::runtime_error("validation fixture must use one camera timing segment");
+                elapsed_us += std::max<std::int64_t>(1, last - *previous_camera);
+            }
+            previous_camera = last;
+            if (elapsed_us > 8'000'000)
+                throw std::runtime_error("validation fixture spans more than eight seconds");
+            science.submit_with_receipt(begin, end, 1'000'000'000 + elapsed_us * 1000,
+                1'700'000'000'000'000'000LL + elapsed_us * 1000);
+            for (auto event = begin; event != end; ++event) {
+                if (!bin_end) bin_end = event->t + 100'000;
+                while (event->t >= *bin_end) {
+                    ebc::bias::Iteration iteration;
+                    iteration.camera_us = *bin_end;
+                    iteration.requested_mode = ebc::bias::Mode::AutoTrack;
+                    iteration.gains = {bias_config.kp, bias_config.ki, bias_config.kd};
+                    iteration.sample = {(1'000'000 + *bin_end) * 1000, 0.1,
+                                        std::exchange(on_events, 0), std::exchange(off_events, 0)};
+                    iteration.decision = controller.update(iteration.sample);
+                    if (iteration.decision.write_succeeded) last_adjustment = iteration.sample.monotonic_ns;
+                    iteration.last_adjustment_ns = last_adjustment;
+                    iteration.actual_on = bias.read(bias_config.on_name);
+                    iteration.actual_off = bias.read(bias_config.off_name);
+                    log.append(ebc::bias::iteration_row(iteration));
+                    *bin_end += 100'000;
+                }
+                if (event->p) ++on_events;
+                else ++off_events;
+            }
+            std::this_thread::sleep_until(started_at + std::chrono::microseconds(elapsed_us / 3));
+        };
+        cd->add_event_buffer_callback([&](const Metavision::EventCD *begin, const Metavision::EventCD *end) {
+            while (begin != end) {
+                const auto count = std::min<std::ptrdiff_t>(end - begin, 512);
+                consume(begin, begin + count);
+                begin += count;
+            }
+        });
+        stream->start();
+        try {
+            while (true) {
+                const auto available = stream->wait_next_buffer();
+                if (available < 0) break;
+                if (!available) continue;
+                const auto buffer = stream->get_latest_raw_data();
+                decoder->decode(buffer->data(), buffer->data() + buffer->size());
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+        } catch (...) {
+            stream->stop();
+            science.abort_scientific("validation replay interrupted");
+            throw;
+        }
+        stream->stop();
+    });
+
+    if (options.validation_ui_delay_ms) {
+        try {
+            GUIControl gui;
+            gui.setRefreshCallback([&, next = std::chrono::steady_clock::now(), tab = 0]() mutable {
+                const auto now = std::chrono::steady_clock::now();
+                if (now < next) return;
+                next = now + std::chrono::milliseconds(200);
+                gui.tabs->setActiveTab(tab);
+                tab = (tab + 1) % gui.tabs->tabCount();
+                const auto metrics = science.performance().metrics;
+                gui.performanceStatus->setCaption("RAW replay events " +
+                    std::to_string(metrics.latest_received ? metrics.latest_received->total_events : 0));
+                std::this_thread::sleep_for(std::chrono::milliseconds(options.validation_ui_delay_ms));
+            });
+            start_replay.set_value();
+            gui.start(options.auto_exit);
+        } catch (...) {
+            try { start_replay.set_exception(std::current_exception()); } catch (const std::future_error &) {}
+            throw;
+        }
+    } else start_replay.set_value();
+    replay.get();
+    science.stop();
+    log.sync();
+    if (!science.scientific_finalized()) throw std::runtime_error("validation replay lost data");
+}
+
+} // namespace
+
 int main(int argc, char **argv)
 {
     try
     {
         auto options = parse_options(argc, argv);
+        if (options.validation_replay) {
+            validate_replay(options);
+            return EXIT_SUCCESS;
+        }
         auto settings = ebc::profiles::ApplicationSettings::load();
         apply_recording_settings(options, settings);
         if (!options.performance_explicit && settings.overload_policy == "realtime")
@@ -2676,7 +3386,8 @@ int main(int argc, char **argv)
                         options.observing_metadata, options.detection_profile,
                         options.hdf5_compression.value_or(1), options.performance,
                         options.validation_stalls, options.bias_calibration, options.bias_mode, options.pid_log,
-                        std::move(settings), options.validation_ui_delay_ms, options.pps_epoch_fifo);
+                        std::move(settings), options.validation_ui_delay_ms, options.pps_epoch_fifo, options.validation_hdf5_cycle,
+                        options.validation_reconnect, options.validation_pps);
         return EXIT_SUCCESS;
     }
     catch (const std::exception &error)

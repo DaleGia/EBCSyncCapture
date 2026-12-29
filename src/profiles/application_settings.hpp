@@ -15,6 +15,7 @@ struct ApplicationSettings {
     int preview_fps{10};
     int selected_tab{0};
     int launch_recording_mode{0};
+    bool triggered_hdf5{false};
     int compression{1};
     std::string raw_directory;
     std::string overload_policy{"preserve"};
@@ -42,6 +43,7 @@ struct ApplicationSettings {
             result.preview_fps = document.at("preview_fps");
             result.selected_tab = document.at("selected_tab");
             result.launch_recording_mode = document.value("launch_recording_mode", 0);
+            result.triggered_hdf5 = document.value("triggered_hdf5", result.launch_recording_mode >= 3);
             result.compression = document.value("compression", 1);
             result.raw_directory = document.at("raw_directory");
             result.overload_policy = document.at("overload_policy");
@@ -67,7 +69,8 @@ struct ApplicationSettings {
         const nlohmann::json document{{"version", 1}, {"preview_window_us", preview_window_us},
             {"preview_fps", preview_fps}, {"selected_tab", selected_tab}, {"raw_directory", raw_directory},
             {"overload_policy", overload_policy}, {"detection_profile", detection_profile},
-            {"launch_recording_mode", launch_recording_mode}, {"compression", compression}};
+            {"launch_recording_mode", launch_recording_mode}, {"triggered_hdf5", triggered_hdf5},
+            {"compression", compression}};
         std::ofstream output;
         output.exceptions(std::ios::failbit | std::ios::badbit);
         try {

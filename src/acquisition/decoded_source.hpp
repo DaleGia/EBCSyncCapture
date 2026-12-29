@@ -98,9 +98,10 @@ public:
             if (next_event_index_ == std::numeric_limits<std::uint64_t>::max()) {
                 throw std::overflow_error("decoded event index overflow");
             }
-            if (!have_segment_ || event.camera_us < previous_camera_us_) {
+            if (!have_segment_ || segment_requested_ || event.camera_us < previous_camera_us_) {
                 flush();
                 start_segment(event.camera_us);
+                segment_requested_ = false;
             }
             if (pool_ && count == pool_->events_per_slot()) flush();
             if (!count) {
@@ -121,6 +122,11 @@ public:
     SourceSnapshot snapshot() const {
         std::lock_guard<std::mutex> guard(mutex_);
         return {next_event_index_, emitted_blocks_, segments_.size(), pool_rejected_events_};
+    }
+
+    void begin_new_stream() {
+        std::lock_guard<std::mutex> guard(mutex_);
+        segment_requested_ = true;
     }
 
     std::vector<SourceSegment> segments() const {
@@ -162,6 +168,7 @@ private:
     std::int64_t previous_camera_us_{0};
     std::int64_t previous_coverage_end_us_{0};
     bool have_segment_{false};
+    bool segment_requested_{false};
     std::uint64_t pool_rejected_events_{0};
 };
 

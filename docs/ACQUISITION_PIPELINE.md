@@ -42,25 +42,25 @@ own counters.
 
 ## Continuous live camera lifecycle
 
-The live application opens and starts the camera once per connection. Preview
-and RAW recording are independent consumers of that continuous stream. Turning
-preview off does not stop a recording, and starting or stopping a recording
-does not change preview state or stop the camera. The stream is stopped only
-during application shutdown or device disconnect.
+The live application opens and starts the camera once per connection. Preview,
+RAW and scientific HDF5 independently consume that continuous stream. Shutdown
+quiesces capture with both recording consumers attached so they can receive
+the final camera buffer.
 
 The production camera, preview and RAW writer calls pass through the same
 backend-independent `Lifecycle` state machine used by the fault-injection
 tests. It exposes disconnected, idle, streaming, error and shutdown states;
-failed SDK starts/stops cannot be reported as successful. Orderly shutdown
-stops active writers before the stream. A transport-loss transition is more
+failed SDK starts/stops cannot be reported as successful. A transport-loss transition is more
 conservative: it attempts cleanup, reports every failure, clears false active
 state, and permits a later connection to establish a new timing segment. Any
-observation interrupted this way must be marked incomplete by its owner.
+observation interrupted this way is marked incomplete. The application retries
+the same serial number and installs callbacks before starting the replacement.
 
 This preserves the camera timestamp domain across ordinary observing-mode
-changes. A device reopen starts a new timing segment because the IDS IMX636 was
-measured to reset its exposed timestamp epoch on reopen. See the dated hardware
-audit for the measured lifecycle results and their limits.
+changes. A device reopen forces a new timing segment even when the new camera
+timestamp is greater than the last recorded value. Source indices stay global
+and the session clock bridges the interruption using monotonic receipts. The
+dated hardware audit describes the IMX636 clock behaviour on reopen.
 
 ## Unfiltered history and triggered windows
 

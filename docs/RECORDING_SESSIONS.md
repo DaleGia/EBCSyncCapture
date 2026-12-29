@@ -165,7 +165,10 @@ verification record after the SDK wrote a truncated file.
 To validate physical disconnect, start RAW recording into a disposable directory
 and unplug the camera's USB cable while the Capture panel shows `RECORDING`.
 The panel should report `INCOMPLETE` and the directory should remain `.partial`.
-Quit, reconnect the camera, and verify a new session can record and finalize.
+Reconnect the camera while the application is open. After the same serial
+reappears, start another recording and verify it finalizes in a new timing
+segment. The GUI validation fixture injects a transport error and exercises
+this path with the physical SDK camera.
 A host USB reset was attempted on this camera and left the stream running, so
 the cable-interruption check remains pending.
 

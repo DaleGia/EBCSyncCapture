@@ -97,16 +97,21 @@ void GUIControl::start(std::chrono::milliseconds autoExit)
             }
         });
     }
-    nanogui::mainloop();
-    {
-        std::lock_guard<std::mutex> guard(timerMutex);
-        mainloopFinished = true;
+    const auto stopTimer = [&] {
+        {
+            std::lock_guard<std::mutex> guard(timerMutex);
+            mainloopFinished = true;
+        }
+        timerCondition.notify_all();
+        if (timer.joinable()) timer.join();
+    };
+    try {
+        nanogui::mainloop();
+    } catch (...) {
+        stopTimer();
+        throw;
     }
-    timerCondition.notify_all();
-    if (timer.joinable())
-    {
-        timer.join();
-    }
+    stopTimer();
 }
 
 void GUIControl::setRefreshCallback(std::function<void()> callback)

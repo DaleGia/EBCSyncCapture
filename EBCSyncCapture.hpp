@@ -66,7 +66,9 @@ public:
              std::optional<std::filesystem::path> pidLogPath = std::nullopt,
              ebc::profiles::ApplicationSettings settings = {},
              int validationUiDelayMs = 0,
-             std::optional<std::filesystem::path> ppsEpochFifo = std::nullopt);
+             std::optional<std::filesystem::path> ppsEpochFifo = std::nullopt,
+             std::chrono::milliseconds validationHdf5Cycle = std::chrono::milliseconds{0},
+             bool validationReconnect = false, bool validationPps = false);
 
 private:
     // Metavision::Camera cam; // create the camera

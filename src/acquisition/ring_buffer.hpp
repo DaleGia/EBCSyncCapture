@@ -146,6 +146,13 @@ public:
         return true;
     }
 
+    void clear_history() {
+        std::lock_guard<std::mutex> guard(mutex_);
+        while (!blocks_.empty()) evict_front_locked();
+        gaps_.clear();
+        have_previous_ = false;
+    }
+
     PinnedWindow select(std::uint64_t segment, std::int64_t begin_us,
                         std::int64_t end_us) {
         if (begin_us < 0 || end_us < begin_us ||

@@ -35,6 +35,11 @@ public:
 
     const DetectionProfile &initial() const { return initial_; }
 
+    std::optional<DetectionProfile> active() const {
+        std::lock_guard<std::mutex> guard(mutex_);
+        return manager_.active();
+    }
+
     void stage(DetectionProfile profile) {
         std::lock_guard<std::mutex> guard(mutex_);
         manager_.stage(std::move(profile), width_, height_, history_);

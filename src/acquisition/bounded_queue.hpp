@@ -3,6 +3,7 @@
 #include "acquisition/event_block.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -134,6 +135,13 @@ public:
     EventBlockRef wait_pop() {
         std::unique_lock<std::mutex> guard(mutex_);
         condition_.wait(guard, [this] { return closed_ || size_ != 0; });
+        return pop_locked();
+    }
+
+    template <typename Rep, typename Period>
+    EventBlockRef wait_pop_for(std::chrono::duration<Rep, Period> timeout) {
+        std::unique_lock<std::mutex> guard(mutex_);
+        condition_.wait_for(guard, timeout, [this] { return closed_ || size_ != 0; });
         return pop_locked();
     }
 
