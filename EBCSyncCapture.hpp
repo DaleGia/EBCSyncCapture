@@ -65,7 +65,8 @@ public:
              ebc::bias::Mode biasMode = ebc::bias::Mode::Manual,
              std::optional<std::filesystem::path> pidLogPath = std::nullopt,
              ebc::profiles::ApplicationSettings settings = {},
-             int validationUiDelayMs = 0);
+             int validationUiDelayMs = 0,
+             std::optional<std::filesystem::path> ppsEpochFifo = std::nullopt);
 
 private:
     // Metavision::Camera cam; // create the camera

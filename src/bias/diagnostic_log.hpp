@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <istream>
 #include <system_error>
+#include <string_view>
 #include <fcntl.h>
 #include <unistd.h>
 #include <nlohmann/json.hpp>
@@ -55,13 +56,57 @@ inline nlohmann::json iteration_row(const Iteration &iteration) {
         {"actual_on", optional_value(iteration.actual_on)}, {"actual_off", optional_value(iteration.actual_off)}};
 }
 
+inline constexpr std::string_view csv_header =
+    "kind,segment,camera_us,monotonic_ns,configuration_revision,record_json";
+
+inline std::string csv_bias_row(const nlohmann::json &row) {
+    const auto type = row.value("type", std::string("header"));
+    std::string prefix = type + ",";
+    if (type == "iteration") {
+        prefix += row.at("segment").dump() + "," + row.at("camera_us").dump() + "," +
+            row.at("sample").at("monotonic_ns").dump() + "," +
+            row.at("configuration_revision").dump() + ",";
+    } else {
+        prefix += ",," + (!row.contains("monotonic_ns") ? std::string{} : row.at("monotonic_ns").dump()) + ",,";
+    }
+    prefix += '"';
+    for (const auto c : row.dump()) {
+        if (c == '"') prefix += '"';
+        prefix += c;
+    }
+    return prefix + '"';
+}
+
+inline nlohmann::json parse_csv_bias_row(const std::string &line) {
+    std::size_t start = 0;
+    for (int column = 0; column < 5; ++column) {
+        start = line.find(',', start);
+        if (start == std::string::npos) throw std::invalid_argument("truncated PID CSV record");
+        ++start;
+    }
+    if (start + 1 >= line.size() || line[start] != '"' || line.back() != '"')
+        throw std::invalid_argument("invalid PID CSV payload");
+    std::string decoded;
+    for (std::size_t i = start + 1; i + 1 < line.size(); ++i) {
+        const auto c = line[i];
+        if (c == '"') {
+            if (i + 2 >= line.size() || line[i + 1] != '"')
+                throw std::invalid_argument("invalid PID CSV quoting");
+            ++i;
+        }
+        decoded += c;
+    }
+    return nlohmann::json::parse(decoded);
+}
+
 class DiagnosticLog final {
 public:
     DiagnosticLog(const std::filesystem::path &path, const nlohmann::json &header)
-        : path_(std::filesystem::absolute(path)) {
+        : path_(std::filesystem::absolute(path)), csv_(path_.extension() == ".csv") {
         descriptor_ = ::open(path_.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
         if (descriptor_ < 0) throw std::system_error(errno, std::generic_category(), "creating PID log");
         try {
+            if (csv_) write_all(std::string(csv_header) + "\n");
             append(header);
         } catch (...) {
             ::close(descriptor_);
@@ -76,7 +121,16 @@ public:
     const std::filesystem::path &path() const noexcept { return path_; }
 
     void append(const nlohmann::json &row) {
-        const auto line = row.dump() + "\n";
+        write_all((csv_ ? csv_bias_row(row) : row.dump()) + "\n");
+    }
+
+    void sync() const {
+        if (::fsync(descriptor_) != 0)
+            throw std::system_error(errno, std::generic_category(), "syncing PID diagnostics");
+    }
+
+private:
+    void write_all(const std::string &line) const {
         std::size_t offset = 0;
         while (offset < line.size()) {
             const auto written = ::write(descriptor_, line.data() + offset, line.size() - offset);
@@ -87,13 +141,8 @@ public:
         }
     }
 
-    void sync() const {
-        if (::fsync(descriptor_) != 0)
-            throw std::system_error(errno, std::generic_category(), "syncing PID diagnostics");
-    }
-
-private:
     std::filesystem::path path_;
+    bool csv_;
     int descriptor_{-1};
 };
 
@@ -144,7 +193,12 @@ private:
 inline std::size_t replay_diagnostics(std::istream &input) {
     std::string line;
     if (!std::getline(input, line)) throw std::invalid_argument("empty PID log");
-    const auto header = nlohmann::json::parse(line);
+    const bool csv = line == csv_header;
+    if (csv && !std::getline(input, line)) throw std::invalid_argument("missing PID CSV header record");
+    const auto parse = [&](const auto &record) {
+        return csv ? parse_csv_bias_row(record) : nlohmann::json::parse(record);
+    };
+    const auto header = parse(line);
     if (header.at("schema") != "EBC-PID-iterations-1")
         throw std::invalid_argument("unsupported PID log version");
     const auto config = header.at("config").get<Config>();
@@ -153,7 +207,7 @@ inline std::size_t replay_diagnostics(std::istream &input) {
     std::uint64_t revision = 0;
     std::size_t count = 0;
     while (std::getline(input, line)) {
-        const auto row = nlohmann::json::parse(line);
+        const auto row = parse(line);
         if (row.at("type") == "restore") continue;
         if (row.at("type") != "iteration")
             throw std::runtime_error("unknown PID diagnostic record");

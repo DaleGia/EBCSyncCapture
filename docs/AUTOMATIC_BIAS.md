@@ -156,18 +156,20 @@ and restoration.
 
 The PID Diagnostics window displays 30-second, five-minute and 30-minute
 histories. The acquisition worker's bounded plot history is independent
-of the complete JSON Lines log. Gains can be changed as one revision from
+of the complete iteration log. Gains can be changed as one revision from
 that window. Closing or refreshing the window does not control the sampling
 thread.
 
-The application writes a new log in `$XDG_STATE_HOME/EBCSyncCapture`
-or `~/.local/state/EBCSyncCapture`. Use `--pid-log FILE.jsonl` for a
-chosen unique location. RAW and HDF5 observation metadata include the log
+The application writes a new CSV log in `$XDG_STATE_HOME/EBCSyncCapture`
+or `~/.local/state/EBCSyncCapture`. Use `--pid-log FILE.csv` for a
+chosen unique location or `--pid-log FILE.jsonl` for JSON Lines. CSV
+has searchable boundary columns and a quoted structured decision payload
+in `record_json`. RAW and HDF5 observation metadata include the log
 path. Keep the log with the recording when archiving it. The log contains
 the configuration, device capabilities, segment, camera and monotonic
 time, sample interval, configuration revision, complete decision, ordered
 device I/O outcomes and observed readbacks. A restore has its own record.
-`ebc_replay_bias_log FILE.jsonl` feeds the recorded hardware outcomes back
+`ebc_replay_bias_log FILE.csv` feeds the recorded hardware outcomes back
 through the same native controller and checks each decision and applicable
 readback.
 

@@ -41,8 +41,8 @@ public:
         auto *plot = new nanogui::Widget(this);
         plot->setLayout(new nanogui::GridLayout(nanogui::Orientation::Horizontal, 2,
             nanogui::Alignment::Fill, 0, 5));
-        const std::array<const char *, 10> captions{"Measured MEv/s", "Smoothed MEv/s", "Target MEv/s",
-            "ON readback", "OFF readback", "P (ON)", "I (ON)", "D (ON)", "ON error %", "OFF error %"};
+        const std::array<const char *, 13> captions{"Measured MEv/s", "Smoothed MEv/s", "Target MEv/s",
+            "ON readback", "OFF readback", "P (ON)", "I (ON)", "D (ON)", "ON error %", "OFF error %", "P (OFF)", "I (OFF)", "D (OFF)"};
         for (std::size_t i = 0; i < captions.size(); ++i) {
             graphs_[i] = new nanogui::Graph(plot, captions[i]);
             graphs_[i]->setFixedSize({252, 51});
@@ -76,7 +76,7 @@ public:
             bool available = false;
             for (std::size_t index = 0; index < points.size(); ++index) {
                 auto value = points[index].values[i];
-                if (i >= 8) value = 100 * std::expm1(value);
+                if (i == 8 || i == 9) value = 100 * std::expm1(value);
                 available |= std::isfinite(value);
                 values[index] = std::isfinite(value) ? value : 0;
             }
@@ -101,5 +101,5 @@ private:
     nanogui::Label *status_;
     nanogui::ComboBox *duration_;
     std::array<nanogui::FloatBox<double> *, 3> gains_{};
-    std::array<nanogui::Graph *, 10> graphs_{};
+    std::array<nanogui::Graph *, 13> graphs_{};
 };

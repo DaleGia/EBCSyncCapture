@@ -351,8 +351,10 @@ int main() {
         config.minimum_robust_samples = 1;
         config.allow_overload_target = true;
         Controller controller(hardware, config);
-        std::stringstream log;
-        log << ebc::bias::log_header(config, hardware, "simulated").dump() << '\n';
+        std::stringstream log, csv;
+        const auto header = ebc::bias::log_header(config, hardware, "simulated");
+        log << header.dump() << '\n';
+        csv << ebc::bias::csv_header << '\n' << ebc::bias::csv_bias_row(header) << '\n';
         bool saturated = false, rejected = false, inhibited = false;
         for (std::uint64_t i = 1; i <= 18; ++i) {
             if (i == 2) controller.set_mode(Mode::AutoTrack);
@@ -376,10 +378,12 @@ int main() {
             saturated |= iteration.decision.saturated;
             rejected |= iteration.decision.rollback_attempted;
             inhibited |= iteration.decision.inhibition_reason == "scientific_or_pointing_transient";
-            log << ebc::bias::iteration_row(iteration).dump() << '\n';
+            const auto row = ebc::bias::iteration_row(iteration);
+            log << row.dump() << '\n';
+            csv << ebc::bias::csv_bias_row(row) << '\n';
         }
         require(saturated && rejected && inhibited, "diagnostic fixture exercises actual decision outcomes");
-        require(ebc::bias::replay_diagnostics(log) == 18,
+        require(ebc::bias::replay_diagnostics(log) == 18 && ebc::bias::replay_diagnostics(csv) == 18,
                 "all logged iterations replay exactly, including gain revisions and failed writes");
     }
 

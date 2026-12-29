@@ -1,6 +1,7 @@
 #include "PPSSync.hpp"
 #include "acquisition/lifecycle.hpp"
 #include "performance/monitor.hpp"
+#include "timing/pps_epoch_input.hpp"
 
 #include <cstdlib>
 #include <set>
@@ -39,6 +40,13 @@ struct LifecycleBackend : ebc::acquisition::Backend {
 } // namespace
 
 int main() {
+    const auto epoch_message = ebc::timing::parse_epoch_message(
+        "EBC-PPS-1 1700000000 250000000 9000000000 1000", 9'100'000'000LL);
+    require(epoch_message.valid && epoch_message.utc_nanoseconds == 250'000'000,
+            "explicit pulse epoch parser preserves integer nanoseconds");
+    require(!ebc::timing::parse_epoch_message("TPV 1700000000 0 9000000000 1000", 9'000'000'000LL).valid &&
+                !ebc::timing::parse_epoch_message("EBC-PPS-1 1 0 1 0", 4'000'000'000LL).valid,
+            "generic time reports and delayed FIFO input are rejected");
     PPSSync sync;
     sync.startSegment(7);
 

@@ -33,7 +33,7 @@ struct Iteration {
 
 struct PlotPoint {
     std::int64_t time_ns;
-    std::array<float, 10> values;
+    std::array<float, 13> values;
 };
 
 class LiveController final {
@@ -247,7 +247,8 @@ private:
             iteration.actual_off ? static_cast<float>(*iteration.actual_off) : NAN,
             static_cast<float>(decision.p_on), static_cast<float>(decision.i_on),
             static_cast<float>(decision.d_on), static_cast<float>(decision.error_on),
-            static_cast<float>(decision.error_off)}});
+            static_cast<float>(decision.error_off), static_cast<float>(decision.p_off),
+            static_cast<float>(decision.i_off), static_cast<float>(decision.d_off)}});
         while (history_.size() > 18'000) history_.pop_front();
         latest_ = std::move(iteration);
     }

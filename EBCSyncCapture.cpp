@@ -48,6 +48,7 @@
 #include "GUIPerformanceWindow.hpp"
 #include "bias/live_config.hpp"
 #include "bias/diagnostic_log.hpp"
+#include "timing/pps_epoch_input.hpp"
 #include "GUIBiasDiagnostics.hpp"
 #include <ctime>
 #include <unistd.h>
@@ -78,6 +79,7 @@ struct ApplicationOptions {
     bool use_recording_settings{false};
     std::optional<std::filesystem::path> bias_calibration;
     std::optional<std::filesystem::path> pid_log;
+    std::optional<std::filesystem::path> pps_epoch_fifo;
     ebc::bias::Mode bias_mode{ebc::bias::Mode::Manual};
     ebc::performance::ValidationStalls validation_stalls;
 };
@@ -110,6 +112,12 @@ ApplicationOptions parse_options(int argc, char **argv) {
             else if (value == "auto-tune") options.bias_mode = ebc::bias::Mode::AutoTune;
             else if (value == "auto-track") options.bias_mode = ebc::bias::Mode::AutoTrack;
             else throw std::invalid_argument("bias mode must be manual, auto-tune or auto-track");
+            continue;
+        }
+        if (argument == "--pps-epoch-fifo") {
+            if (options.pps_epoch_fifo || index + 1 >= argc)
+                throw std::invalid_argument("--pps-epoch-fifo requires one input path");
+            options.pps_epoch_fifo = argv[++index];
             continue;
         }
         if (argument == "--record-from-settings") {
@@ -265,6 +273,8 @@ ApplicationOptions parse_options(int argc, char **argv) {
                 "[--raw-recording-root EXISTING_DIRECTORY] "
                 "[--raw-reserve-bytes BYTES] [--raw-cycle-ms INTERVAL] "
                 "[--target NAME] [--telescope NAME] [--filter NAME] "
+                "[--bias-mode manual|auto-tune|auto-track] [--bias-calibration FILE.json] "
+                "[--pid-log FILE.csv] [--pps-epoch-fifo PATH] [--record-from-settings] "
                 "[--auto-exit-ms POSITIVE_INTEGER]");
         }
         const std::string value = argv[++index];
@@ -325,7 +335,7 @@ std::filesystem::path default_pid_log(std::int64_t started_ns) {
     else state = std::filesystem::current_path();
     const auto directory = state / "EBCSyncCapture";
     std::filesystem::create_directories(directory);
-    return directory / ("pid-" + std::to_string(started_ns) + "-" + std::to_string(::getpid()) + ".jsonl");
+    return directory / ("pid-" + std::to_string(started_ns) + "-" + std::to_string(::getpid()) + ".csv");
 }
 
 class LiveProcessing final {
@@ -490,6 +500,20 @@ public:
     ebc::performance::LiveSnapshot performance() {
         std::lock_guard<std::mutex> guard(performance_mutex_);
         return performance_snapshot_;
+    }
+
+    void submit_epoch(const PPSAssociation &association) {
+        if (!has_scientific_writer() || !association.anchor) return;
+        const auto &anchor = *association.anchor;
+        std::lock_guard<std::mutex> guard(pps_writer_mutex_);
+        if (anchor.segment != pps_writer_segment_ || anchor.camera_us < pps_writer_origin_) {
+            std::cerr << "Associated PPS edge outside the current HDF5 segment origin\n";
+            return;
+        }
+        if (!scientific_writer_->try_pps({anchor.segment, anchor.camera_us, anchor.utc_ns,
+                anchor.uncertainty_ns, association.intervalUs.value_or(0),
+                association.jitterUs.value_or(0), static_cast<std::int64_t>(association.quality)}))
+            record_processing_error(std::runtime_error("scientific writer rejected a PPS anchor"));
     }
 
     void submit_gnss(const GNSSSnapshot &snapshot) noexcept {
@@ -1044,6 +1068,7 @@ private:
                         "scientific writer rejected a timing-segment start: " +
                         scientific_writer_->error());
                 }
+                register_pps_segment(first);
             },
             [this](std::uint64_t segment, std::uint64_t last_source) {
                 if (has_scientific_writer() &&
@@ -1073,6 +1098,12 @@ private:
             });
     }
 
+    void register_pps_segment(const ebc::acquisition::EventBlockRef &block) {
+        std::lock_guard<std::mutex> guard(pps_writer_mutex_);
+        pps_writer_segment_ = block->metadata().segment;
+        pps_writer_origin_ = block->first_camera_us();
+    }
+
     void update_writer_segment(
         const ebc::acquisition::EventBlockRef &block) {
         if (!has_scientific_writer()) {
@@ -1096,6 +1127,7 @@ private:
                     "scientific writer rejected a continuous timing-segment start: " +
                     scientific_writer_->error());
             }
+            register_pps_segment(block);
             direct_writer_segment_ = metadata.segment;
             have_direct_writer_segment_ = true;
         }
@@ -1207,6 +1239,9 @@ private:
     ebc::timing::SessionTimeline timeline_{1'000'000, false};
     std::uint64_t direct_writer_segment_{0};
     std::uint64_t direct_writer_last_source_{0};
+    std::mutex pps_writer_mutex_;
+    std::uint64_t pps_writer_segment_{std::numeric_limits<std::uint64_t>::max()};
+    std::int64_t pps_writer_origin_{0};
     std::int64_t trigger_segment_hint_{-1};
     std::int64_t trigger_segment_origin_us_{0};
     std::int64_t last_external_trigger_us_{-1};
@@ -1257,7 +1292,8 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
                          ebc::bias::Mode biasMode,
                          std::optional<std::filesystem::path> pidLogPath,
                          ebc::profiles::ApplicationSettings settings,
-                         int validationUiDelayMs)
+                         int validationUiDelayMs,
+                         std::optional<std::filesystem::path> ppsEpochFifo)
 {
     this->observingMetadata = std::move(observingMetadata);
     this->rawReserveBytes = rawReserveBytes;
@@ -1374,8 +1410,9 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
                      "camera elapsed time with host monotonic gaps across segment resets"},
                     {"session_time_basis_uncertainty",
                      "transport latency is uncalibrated"},
-                    {"absolute_utc_status",
-                     "unavailable until explicit PPS epoch association; GPSD TPV reports are logged independently"},
+                    {"absolute_utc_status", ppsEpochFifo ?
+                     "explicit receiver epoch FIFO enabled, anchors require valid matches" :
+                     "unavailable without pulse-specific epochs; GPSD TPV reports are logged independently"},
                     {"profile_engine", "timestamp_surface_single_bin"},
                     {"recording_mode", continuousHdf5 ? "continuous_unfiltered"
                                                        : "triggered_unfiltered"}}
@@ -1660,6 +1697,33 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
         });
     }
 
+    std::unique_ptr<ebc::timing::EpochInput> epoch_input;
+    if (ppsEpochFifo) {
+        epoch_input = std::make_unique<ebc::timing::EpochInput>(*ppsEpochFifo,
+            [this, &live_processing](const auto &message) {
+                const auto association = this->ppsSync.associateEpochDetailed(message);
+                if (!association.anchor) {
+                    std::cerr << "PPS epoch rejected status=" << static_cast<int>(association.status) << '\n';
+                    return;
+                }
+                const auto &anchor = *association.anchor;
+                live_processing.submit_epoch(association);
+                ebc::recording::AuditPpsSample sample;
+                sample.segment = anchor.segment;
+                sample.camera_us = anchor.camera_us;
+                sample.receipt_monotonic_ns = message.receipt_monotonic_ns;
+                sample.utc_ns = anchor.utc_ns;
+                sample.uncertainty_ns = anchor.uncertainty_ns;
+                sample.interval_us = association.intervalUs;
+                sample.jitter_us = association.jitterUs;
+                sample.quality = std::string(ebc::timing::to_string(association.quality));
+                sample.association_status = "matched";
+                std::lock_guard<std::mutex> guard(this->recordingAuditMutex);
+                if (this->recordingAudit) this->recordingAudit->try_pps(std::move(sample));
+            },
+            [](const auto &message) { std::cerr << "PPS epoch input " << message << '\n'; });
+    }
+
     // Keep one camera stream alive for the lifetime of the connection. Preview
     // and RAW recording are consumers of this stream and must not reset its
     // timestamp domain when either consumer is toggled.
@@ -1814,6 +1878,7 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
     }
 
     this->exitFlag.store(true);
+    epoch_input.reset();
     this->controlScreen.setRefreshCallback({});
     const bool streamWasRunning = this->camera.is_running();
     const auto quiesced = this->lifecycle.quiesce_for_shutdown();
@@ -2601,7 +2666,7 @@ int main(int argc, char **argv)
                         options.observing_metadata, options.detection_profile,
                         options.hdf5_compression.value_or(1), options.performance,
                         options.validation_stalls, options.bias_calibration, options.bias_mode, options.pid_log,
-                        std::move(settings), options.validation_ui_delay_ms);
+                        std::move(settings), options.validation_ui_delay_ms, options.pps_epoch_fifo);
         return EXIT_SUCCESS;
     }
     catch (const std::exception &error)
