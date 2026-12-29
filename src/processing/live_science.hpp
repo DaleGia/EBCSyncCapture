@@ -2,6 +2,7 @@
 
 #include "acquisition/ring_buffer.hpp"
 #include "detection/spatiotemporal.hpp"
+#include "detection/meteor_tracker.hpp"
 #include "recording/triggered_windows.hpp"
 
 #include <cstdint>
@@ -26,10 +27,12 @@ public:
         std::function<void(const acquisition::EventBlockRef &)>;
     using SegmentEndSink =
         std::function<void(std::uint64_t, std::uint64_t)>;
+    using MeteorSink = std::function<void(const detection::MeteorTrack &)>;
     struct Settings {
         detection::Profile detector;
         std::int64_t pre_us;
         std::int64_t post_us;
+        bool meteor{false};
     };
     using ProfileBoundary = std::function<std::optional<Settings>(
         std::uint64_t, std::int64_t, std::uint64_t, std::int64_t, std::int64_t)>;
@@ -41,7 +44,8 @@ public:
                         CandidateSink candidate_sink = {},
                         WindowSink window_sink = {},
                         SegmentBeginSink segment_begin_sink = {},
-                        SegmentEndSink segment_end_sink = {}, ProfileBoundary profile_boundary = {})
+                        SegmentEndSink segment_end_sink = {}, ProfileBoundary profile_boundary = {},
+                        bool meteor = false, MeteorSink meteor_sink = {})
         : ring_(history_us, maximum_ring_bytes),
           recorder_(ring_, recording::TriggerWindowConfiguration{
                                profile.bin_us, profile.bin_origin_us,
@@ -50,6 +54,11 @@ public:
           window_sink_(std::move(window_sink)),
           segment_begin_sink_(std::move(segment_begin_sink)),
           segment_end_sink_(std::move(segment_end_sink)),
+          meteor_sink_(std::move(meteor_sink)),
+          tracker_(meteor_config_, [this](const auto &track) {
+              if (track.confirmed && meteor_sink_) meteor_sink_(track);
+          }),
+          meteor_enabled_(meteor), stream_windows_(meteor), pre_trigger_us_(pre_trigger_us),
           detector_(std::move(profile), [this](const detection::Candidate &candidate) {
               on_candidate(candidate);
           }, std::nullopt, [this, boundary = std::move(profile_boundary)](
@@ -57,10 +66,14 @@ public:
               if (!boundary) return std::nullopt;
               auto settings = boundary(segment, camera_us, source, event_us, serialized_end_us_);
               if (!settings) return std::nullopt;
+              if (meteor_enabled_) tracker_.flush(detection::TrackTermination::ProfileChange);
+              meteor_enabled_ = settings->meteor;
+              stream_windows_ |= meteor_enabled_;
+              pre_trigger_us_ = settings->pre_us;
               recorder_.configure_future_triggers({settings->detector.bin_us,
                   settings->detector.bin_origin_us, settings->pre_us, settings->post_us});
               return std::move(settings->detector);
-          }) {}
+          }, [this](auto segment, auto bin, auto end) { on_bin(segment, bin, end); }) {}
 
     LiveSciencePipeline(const LiveSciencePipeline &) = delete;
     LiveSciencePipeline &operator=(const LiveSciencePipeline &) = delete;
@@ -78,11 +91,17 @@ public:
             // Finalize the old detector bin while its ring history is still
             // resident. Appending a new segment intentionally evicts that data.
             detector_.flush();
+            tracker_.flush(detection::TrackTermination::SegmentEnd);
             emit(recorder_.terminate_segment(
                 segment_, observed_end_exclusive_us_,
                 recording::WindowTermination::TimestampReset));
             end_segment();
             serialized_end_us_ = 0;
+            finalized_bin_end_us_ = 0;
+        } else if (have_segment_ && meteor_enabled_ &&
+                   (metadata.first_event_index != last_source_index_exclusive_ ||
+                    metadata.sequence != last_sequence_ + 1)) {
+            tracker_.flush(detection::TrackTermination::InputGap);
         }
         if (!have_segment_ || metadata.segment != segment_) {
             if (segment_begin_sink_) {
@@ -97,7 +116,18 @@ public:
         observed_end_exclusive_us_ = exclusive_after(
             metadata.software_coverage_end_us);
         last_source_index_exclusive_ = block->end_event_index();
-        emit(recorder_.complete_through(segment_, observed_end_exclusive_us_));
+        last_sequence_ = metadata.sequence;
+        if (stream_windows_) {
+            const auto bin_us = detector_.profile().bin_us;
+            const auto rounded_pre = pre_trigger_us_ == 0 ? 0 :
+                (1 + (pre_trigger_us_ - 1) / bin_us) * bin_us;
+            const auto lookback = rounded_pre + bin_us *
+                (meteor_enabled_ ? meteor_config_.maximum_confirmation_bins + 1 : 1);
+            const auto safe_end = std::max<std::int64_t>(0, finalized_bin_end_us_ - lookback);
+            emit(recorder_.stream_through(segment_, observed_end_exclusive_us_, safe_end));
+        } else {
+            emit(recorder_.complete_through(segment_, observed_end_exclusive_us_));
+        }
         if (!retained) {
             ++ring_rejected_blocks_seen_;
         }
@@ -113,6 +143,7 @@ public:
         }
         if (have_segment_) {
             detector_.flush();
+            tracker_.flush();
             emit(recorder_.terminate_segment(segment_, observed_end_exclusive_us_,
                                               reason));
             end_segment();
@@ -163,12 +194,34 @@ private:
         }
         const auto id = next_candidate_id_++;
         ++candidate_count_;
+        if (meteor_enabled_) {
+            if (meteor_candidates_.size() >= meteor_config_.maximum_candidates_per_bin)
+                throw std::overflow_error("meteor candidate budget exceeded");
+            meteor_candidates_.push_back(candidate);
+            if (candidate_sink_) candidate_sink_(id, candidate);
+            return;
+        }
         transient_since_sample_ = true;
         // Arm scientific recovery before optional diagnostics. A logging/UI
         // sink failure must not prevent the unfiltered window from being pinned.
         recorder_.trigger(id, candidate.segment, candidate.last_us);
         if (candidate_sink_) {
             candidate_sink_(id, candidate);
+        }
+    }
+
+    void on_bin(std::uint64_t segment, std::int64_t bin, std::int64_t end) {
+        finalized_bin_end_us_ = end;
+        if (!meteor_enabled_) return;
+        auto candidates = std::move(meteor_candidates_);
+        meteor_candidates_.clear();
+        for (const auto &update : tracker_.update(segment, bin, candidates)) {
+            transient_since_sample_ = true;
+            const auto &track = update.track;
+            recorder_.extend_track(detection::meteor_window_contributor(track.id), segment,
+                update.recording_start_us,
+                track.last_camera_us, serialized_end_us_);
+            if (meteor_sink_) meteor_sink_(track);
         }
     }
 
@@ -198,12 +251,21 @@ private:
     WindowSink window_sink_;
     SegmentBeginSink segment_begin_sink_;
     SegmentEndSink segment_end_sink_;
+    MeteorSink meteor_sink_;
+    detection::MeteorTrackerConfig meteor_config_;
+    detection::MeteorTracker tracker_;
+    std::vector<detection::Candidate> meteor_candidates_;
+    bool meteor_enabled_{false};
+    bool stream_windows_{false};
+    std::int64_t pre_trigger_us_{0};
     detection::SpatiotemporalDetector detector_;
     std::uint64_t segment_{0};
     std::int64_t observed_end_exclusive_us_{0};
     std::int64_t serialized_end_us_{0};
+    std::int64_t finalized_bin_end_us_{0};
     std::uint64_t next_candidate_id_{1};
     std::uint64_t last_source_index_exclusive_{0};
+    std::uint64_t last_sequence_{0};
     std::uint64_t candidate_count_{0};
     std::uint64_t completed_window_count_{0};
     std::uint64_t completed_event_count_{0};

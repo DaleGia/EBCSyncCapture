@@ -1,8 +1,11 @@
 #include "recording/scientific_async_writer.hpp"
+#include "profiles/live_profiles.hpp"
 
+#include <chrono>
 #include <cstdlib>
 #include <iostream>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -117,6 +120,76 @@ void replay_windows(const char *output) {
     require_write(writer.close());
 }
 
+void replay_meteors(const char *output) {
+    std::int64_t pre, post;
+    if (!(std::cin >> pre >> post)) throw std::runtime_error("missing meteor fixture configuration");
+    constexpr std::size_t maximum_ring_bytes = 512 * 1024;
+    constexpr std::int64_t history_us = 180'000;
+    auto profile = ebc::profiles::defaults().at(2);
+    profile.pre_trigger_us = pre;
+    profile.post_trigger_us = post;
+    ebc::profiles::LiveProfiles profiles(profile, 1280, 720, history_us);
+    ScientificAsyncWriter writer(output, 1280, 720, 4096, 8 << 20, 1);
+    const auto check = [&](bool accepted) {
+        if (!accepted) throw std::runtime_error("meteor replay writer: " + writer.error());
+    };
+    std::int64_t newest_camera_us = 0, max_decision_lag_us = 0, max_callback_ns = 0;
+    std::int64_t max_confirmation_lag_us = 0;
+    std::set<std::uint64_t> confirmed;
+    ebc::processing::LiveSciencePipeline pipeline(history_us, maximum_ring_bytes,
+        profile.detector, pre, post,
+        [&](auto, const auto &candidate) { check(writer.try_candidate(candidate)); },
+        [&](auto &&window) { check(writer.try_window(std::move(window))); },
+        [&](const auto &first) { check(writer.try_begin_segment(first->metadata().segment,
+            first->first_camera_us(), first->metadata().segment * 100'000'000,
+            first->metadata().first_event_index)); },
+        [&](auto segment, auto end) { check(writer.try_end_segment(segment, end)); },
+        [&](auto segment, auto boundary, auto source, auto time, auto serialized_end) {
+            return profiles.apply_at(segment, boundary, source, time, serialized_end,
+                [&](auto revision) { check(writer.try_profile_revision(std::move(revision))); });
+        }, true, [&](const auto &track) {
+            if (track.termination == ebc::detection::TrackTermination::Active) {
+                max_decision_lag_us = std::max(max_decision_lag_us, newest_camera_us - track.last_camera_us);
+                if (confirmed.insert(track.id).second)
+                    max_confirmation_lag_us = std::max(max_confirmation_lag_us, newest_camera_us - track.first_camera_us);
+            }
+            check(writer.try_meteor_track(track));
+        });
+
+    std::uint64_t source_count = 0;
+    BlockMetadata meta;
+    while (std::cin >> meta.segment >> meta.sequence >> meta.software_coverage_begin_us >>
+           meta.software_coverage_end_us) {
+        std::size_t count;
+        if (!(std::cin >> count) || count == 0 || count > 8192)
+            throw std::runtime_error("invalid meteor fixture block size");
+        meta.first_event_index = source_count;
+        meta.sensor_width = 1280;
+        meta.sensor_height = 720;
+        std::vector<Event> events(count);
+        for (auto &event : events) {
+            unsigned polarity;
+            if (!(std::cin >> event.camera_us >> event.x >> event.y >> polarity) || polarity > 1)
+                throw std::runtime_error("invalid meteor fixture event");
+            event.polarity = static_cast<std::uint8_t>(polarity);
+        }
+        source_count += count;
+        newest_camera_us = events.back().camera_us;
+        const auto start = std::chrono::steady_clock::now();
+        pipeline.consume(std::make_shared<const EventBlock>(meta, std::move(events)));
+        max_callback_ns = std::max(max_callback_ns, static_cast<std::int64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count()));
+    }
+    pipeline.finish();
+    check(writer.close());
+    const auto ring = pipeline.ring_metrics();
+    if (ring.rejected_events) throw std::runtime_error("meteor replay rejected original events");
+    std::cout << "{\"input_events\":" << source_count << ",\"peak_ring_bytes\":" << ring.high_water_bytes
+              << ",\"peak_writer_queue_bytes\":" << writer.metrics().high_water_bytes
+              << ",\"max_callback_ns\":" << max_callback_ns << ",\"max_decision_lag_us\":"
+              << max_decision_lag_us << ",\"max_confirmation_lag_us\":" << max_confirmation_lag_us << "}\n";
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -124,11 +197,15 @@ int main(int argc, char **argv) {
         if (argc < 2 || argc > 3) {
             throw std::runtime_error(
                 "usage: scientific_async_writer_demo OUTPUT "
-                "[--overload|--abort|--continuous|--replay-windows]");
+                "[--overload|--abort|--continuous|--replay-windows|--replay-meteors]");
         }
         const std::string mode = argc == 3 ? argv[2] : "";
         if (mode == "--replay-windows") {
             replay_windows(argv[1]);
+            return EXIT_SUCCESS;
+        }
+        if (mode == "--replay-meteors") {
+            replay_meteors(argv[1]);
             return EXIT_SUCCESS;
         }
         if (!mode.empty() && mode != "--overload" && mode != "--abort" &&

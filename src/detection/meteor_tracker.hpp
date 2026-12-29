@@ -27,6 +27,10 @@ struct MeteorTrackerConfig {
     double maximum_rms_residual_px{2.0};
     std::size_t fit_history{16};
     std::size_t maximum_tracks{128};
+    // Limits startup ambiguity and the age of a still-unconfirmed fit.
+    double bootstrap_gate_px{48.0};
+    std::int64_t maximum_confirmation_bins{8};
+    std::size_t maximum_candidates_per_bin{2048};
 };
 
 enum class TrackTermination : std::uint8_t {
@@ -34,6 +38,8 @@ enum class TrackTermination : std::uint8_t {
     Gap,
     SegmentEnd,
     ObservationEnd,
+    ProfileChange,
+    InputGap,
 };
 
 struct MeteorTrack {
@@ -59,7 +65,16 @@ struct MeteorUpdate {
     MeteorTrack track;
     std::uint64_t recording_trigger_id{0};
     std::int64_t recording_trigger_us{0};
+    std::int64_t recording_start_us{0};
 };
+
+// The lower namespace is reserved for detector candidates. This namespace
+// fits the signed 64-bit HDF5 window-link table and is stable for the track.
+inline std::uint64_t meteor_window_contributor(std::uint64_t track_id) {
+    constexpr auto base = std::uint64_t{1} << 62;
+    if (track_id >= base) throw std::overflow_error("meteor contributor id overflow");
+    return base + track_id;
+}
 
 struct MeteorMetrics {
     std::uint64_t input_candidates{0};
@@ -88,6 +103,8 @@ public:
             (have_bin_ && segment == segment_ && bin_number <= last_bin_)) {
             throw std::invalid_argument("meteor candidate bins must increase");
         }
+        if (candidates.size() > configuration_.maximum_candidates_per_bin)
+            throw std::overflow_error("meteor candidate budget exceeded");
         if (have_bin_ && segment != segment_) {
             terminate_all(TrackTermination::SegmentEnd);
         }
@@ -129,18 +146,20 @@ public:
         };
         std::vector<Edge> edges;
         for (const auto &item : tracks_) {
+            const auto prediction = fit_track(item.second);
+            const auto gate = item.second.observations.size() == 1
+                ? configuration_.bootstrap_gate_px : configuration_.association_gate_px;
             for (std::size_t index = 0; index < candidates.size(); ++index) {
-                const auto candidate_prediction = predict(item.second,
-                                                          candidates[index].last_us);
-                const auto dx = candidate_prediction.first - candidates[index].centroid_x;
-                const auto dy = candidate_prediction.second - candidates[index].centroid_y;
+                const auto dt = static_cast<double>(candidates[index].last_us - item.second.last_camera_us) / 1e6;
+                const auto dx = prediction.x + dt * prediction.vx - candidates[index].centroid_x;
+                const auto dy = prediction.y + dt * prediction.vy - candidates[index].centroid_y;
                 const auto distance = std::hypot(dx, dy);
+                if (distance > gate) continue;
                 auto trial = item.second;
                 add_observation(trial, bin_number, candidates[index]);
                 const auto trial_fit = fit_track(trial);
                 const auto trial_speed = std::hypot(trial_fit.vx, trial_fit.vy);
-                if (distance <= configuration_.association_gate_px &&
-                    trial_speed <= configuration_.maximum_speed_px_per_s &&
+                if (trial_speed <= configuration_.maximum_speed_px_per_s &&
                     trial_fit.rms <= configuration_.maximum_rms_residual_px) {
                     edges.push_back({distance, item.first, index});
                 }
@@ -151,16 +170,16 @@ public:
                    std::tie(right.distance, right.track_id, right.candidate_index);
         });
 
-        std::map<std::uint64_t, bool> assigned_tracks;
+        std::map<std::uint64_t, std::int64_t> assigned_tracks;
         std::vector<bool> assigned_candidates(candidates.size(), false);
         for (const auto &edge : edges) {
-            if (assigned_tracks[edge.track_id] ||
+            if (assigned_tracks.count(edge.track_id) ||
                 assigned_candidates[edge.candidate_index]) {
                 continue;
             }
             auto &track = tracks_.at(edge.track_id);
+            assigned_tracks.emplace(edge.track_id, track.last_camera_us);
             add_observation(track, bin_number, candidates[edge.candidate_index]);
-            assigned_tracks[edge.track_id] = true;
             assigned_candidates[edge.candidate_index] = true;
             ++metrics_.associated_candidates;
         }
@@ -183,7 +202,6 @@ public:
 
         std::vector<MeteorUpdate> updates;
         for (const auto &assignment : assigned_tracks) {
-            if (!assignment.second) continue;
             auto &track = tracks_.at(assignment.first);
             const auto fit = fit_track(track);
             const auto speed = std::hypot(fit.vx, fit.vy);
@@ -192,13 +210,14 @@ public:
                                    speed >= configuration_.minimum_speed_px_per_s &&
                                    speed <= configuration_.maximum_speed_px_per_s &&
                                    fit.rms <= configuration_.maximum_rms_residual_px;
-            if (!confirmed) {
+            if (!confirmed && !track.ever_confirmed) {
                 if (track.observations.size() >= configuration_.minimum_observations &&
                     speed < configuration_.minimum_speed_px_per_s) {
                     ++metrics_.rejected_stationary_updates;
                 }
                 continue;
             }
+            const bool first_confirmation = !track.ever_confirmed;
             track.ever_confirmed = true;
             if (next_recording_trigger_id_ ==
                 std::numeric_limits<std::uint64_t>::max()) {
@@ -208,6 +227,7 @@ public:
             update.track = snapshot(track, fit, TrackTermination::Active);
             update.recording_trigger_id = next_recording_trigger_id_++;
             update.recording_trigger_us = track.observations.back().camera_us;
+            update.recording_start_us = first_confirmation ? track.first_camera_us : assignment.second;
             updates.push_back(std::move(update));
             ++metrics_.confirmed_updates;
         }
@@ -217,7 +237,11 @@ public:
         return updates;
     }
 
-    void flush() { terminate_all(TrackTermination::ObservationEnd); }
+    void flush(TrackTermination reason = TrackTermination::ObservationEnd) {
+        terminate_all(reason);
+        have_bin_ = false;
+        have_camera_time_ = false;
+    }
 
     std::size_t active_track_count() const noexcept { return tracks_.size(); }
     const MeteorMetrics &metrics() const noexcept { return metrics_; }
@@ -237,6 +261,7 @@ private:
         std::uint64_t segment{0};
         std::vector<Observation> observations;
         std::int64_t first_camera_us{0};
+        std::int64_t first_bin{0};
         std::int64_t last_bin{0};
         std::int64_t last_camera_us{0};
         std::size_t total_observations{0};
@@ -264,7 +289,9 @@ private:
             !std::isfinite(configuration_.maximum_rms_residual_px) ||
             configuration_.maximum_rms_residual_px < 0.0 ||
             configuration_.fit_history < configuration_.minimum_observations ||
-            configuration_.maximum_tracks < 1) {
+            configuration_.maximum_tracks < 1 || configuration_.maximum_candidates_per_bin < 1 ||
+            configuration_.maximum_confirmation_bins < 1 ||
+            !std::isfinite(configuration_.bootstrap_gate_px) || configuration_.bootstrap_gate_px <= 0) {
             throw std::invalid_argument("invalid meteor tracker configuration");
         }
     }
@@ -309,18 +336,14 @@ private:
                 std::sqrt(static_cast<double>(squared / count))};
     }
 
-    static std::pair<double, double> predict(const TrackState &track,
-                                             std::int64_t camera_us) {
-        const auto fit = fit_track(track);
-        const auto dt = static_cast<double>(camera_us - track.last_camera_us) / 1e6;
-        return {fit.x + dt * fit.vx, fit.y + dt * fit.vy};
-    }
-
     void add_observation(TrackState &track, std::int64_t bin,
                          const Candidate &candidate) const {
         track.last_bin = bin;
         track.last_camera_us = candidate.last_us;
-        if (track.total_observations == 0) track.first_camera_us = candidate.last_us;
+        if (track.total_observations == 0) {
+            track.first_camera_us = candidate.last_us;
+            track.first_bin = bin;
+        }
         ++track.total_observations;
         track.observations.push_back({bin, candidate.last_us,
                                       candidate.centroid_x, candidate.centroid_y,
@@ -357,7 +380,9 @@ private:
     void terminate_stale(std::int64_t bin) {
         for (auto iterator = tracks_.begin(); iterator != tracks_.end();) {
             if (bin - iterator->second.last_bin >
-                configuration_.maximum_gap_bins + 1) {
+                configuration_.maximum_gap_bins + 1 ||
+                (!iterator->second.ever_confirmed &&
+                 bin - iterator->second.first_bin >= configuration_.maximum_confirmation_bins)) {
                 emit_termination(iterator->second, TrackTermination::Gap);
                 iterator = tracks_.erase(iterator);
             } else {

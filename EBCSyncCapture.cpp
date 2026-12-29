@@ -528,6 +528,10 @@ private:
                         if (scientific_writer_ && !scientific_writer_->try_profile_revision(std::move(revision)))
                             throw std::runtime_error("scientific writer rejected detection configuration history");
                     });
+            }, profile.kind == ebc::profiles::ObservationKind::Meteor,
+            [this](const ebc::detection::MeteorTrack &track) {
+                if (scientific_writer_ && !scientific_writer_->try_meteor_track(track))
+                    throw std::runtime_error("scientific writer rejected meteor fit history");
             });
     }
 

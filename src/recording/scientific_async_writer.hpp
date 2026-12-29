@@ -125,6 +125,14 @@ public:
         return try_push(std::move(command));
     }
 
+    bool try_meteor_track(detection::MeteorTrack track) {
+        Command command;
+        command.type = CommandType::MeteorTrack;
+        command.bytes = sizeof(Command) + track.profile_id.capacity();
+        command.meteor_track = std::move(track);
+        return try_push(std::move(command));
+    }
+
     bool try_window(MaterializedTriggerWindow window) {
         Command command;
         command.type = CommandType::Window;
@@ -251,6 +259,7 @@ private:
         Gnss,
         Pps,
         ProfileRevision,
+        MeteorTrack,
     };
 
     struct Command {
@@ -268,6 +277,7 @@ private:
         std::size_t bytes{0};
         std::optional<detection::Candidate> candidate;
         ProfileRevision profile_revision;
+        std::optional<detection::MeteorTrack> meteor_track;
         MaterializedTriggerWindow window;
         acquisition::EventBlockRef block;
     };
@@ -401,6 +411,9 @@ private:
 
     void process(const Command &command) {
         switch (command.type) {
+        case CommandType::MeteorTrack:
+            writer_->add_meteor_track(*command.meteor_track);
+            break;
         case CommandType::ProfileRevision:
             writer_->add_profile_revision(command.profile_revision);
             break;

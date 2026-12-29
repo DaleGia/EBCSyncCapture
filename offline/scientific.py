@@ -228,6 +228,20 @@ class ScientificRecording:
                            revision=revision, profile=profile)
                 previous = revision
 
+    def meteor_tracks(self):
+        """Return aligned integer track rows and floating-point fit rows."""
+        with self._open() as handle:
+            group = handle["detections"]
+            if "meteor_tracks" not in group and "meteor_fits" not in group:
+                return np.empty((0, 8), dtype="i8"), np.empty((0, 7), dtype="f8")
+            tracks = group["meteor_tracks"][:].astype("i8")
+            fits = group["meteor_fits"][:].astype("f8")
+            if (tracks.shape != (len(fits), 8) or fits.shape != (len(tracks), 7)
+                    or np.any(tracks < 0) or np.any(tracks[:, 3] < tracks[:, 2])
+                    or np.any(~np.isfinite(fits))):
+                raise ValueError("invalid meteor track or fit table")
+            return tracks, fits
+
     @staticmethod
     def _host_time(camera, anchors, host_step_threshold_ns=1_000_000):
         """Interpolate host-system time only between trustworthy receipt pairs."""

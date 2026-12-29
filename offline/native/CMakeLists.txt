@@ -14,6 +14,8 @@ target_include_directories(ebc_stream PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../..
 target_include_directories(ebc_scientific_writer_demo PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../src")
 target_include_directories(ebc_scientific_writer_bench PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../src")
 target_include_directories(ebc_scientific_async_writer_demo PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../src")
+target_include_directories(ebc_scientific_async_writer_demo PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../openeb/utils/cpp/3rdparty/json")
 target_link_libraries(ebc_stream PRIVATE Threads::Threads)
 target_link_libraries(ebc_scientific_writer_demo PRIVATE Threads::Threads)
 target_link_libraries(ebc_scientific_writer_bench PRIVATE Threads::Threads)
@@ -48,6 +50,8 @@ enable_testing()
 add_test(NAME validation COMMAND "${Python_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/validate.py" $<TARGET_FILE:ebc_stream>)
 add_test(NAME scientific_hdf5_roundtrip COMMAND "${Python_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/validate_scientific.py" $<TARGET_FILE:ebc_scientific_writer_demo>)
 add_test(NAME scientific_async_hdf5_roundtrip COMMAND "${Python_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/validate_scientific_async.py" $<TARGET_FILE:ebc_scientific_async_writer_demo>)
+add_test(NAME meteor_scientific_replay COMMAND "${Python_EXECUTABLE}" -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/validate_meteor_replay.py" $<TARGET_FILE:ebc_scientific_async_writer_demo>)
 set_tests_properties(validation PROPERTIES ENVIRONMENT "MPLBACKEND=Agg")
 set_tests_properties(scientific_hdf5_roundtrip PROPERTIES ENVIRONMENT "MPLBACKEND=Agg")
 set_tests_properties(scientific_async_hdf5_roundtrip PROPERTIES ENVIRONMENT "MPLBACKEND=Agg")

@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <optional>
 #include <stdexcept>
 #include <tuple>
@@ -102,12 +103,27 @@ public:
         if (!candidate_ids_.insert(candidate_id).second) {
             throw std::invalid_argument("duplicate detection candidate id");
         }
-        if (camera_us < configuration_.segment_origin_us) {
+        trigger_range(candidate_id, segment, camera_us, camera_us, false, 0);
+    }
+
+    // A track uses one stable contributor ID. The sealed prefix is already
+    // on disk; an extension can only add coverage to its right.
+    void extend_track(std::uint64_t id, std::uint64_t segment, std::int64_t first_us,
+                      std::int64_t last_us, std::int64_t sealed_until) {
+        trigger_range(id, segment, first_us, last_us, true, sealed_until);
+    }
+
+private:
+    void trigger_range(std::uint64_t candidate_id, std::uint64_t segment,
+                       std::int64_t first_us, std::int64_t last_us,
+                       bool track, std::int64_t sealed_until) {
+        if (first_us < configuration_.segment_origin_us || last_us < first_us) {
             throw std::invalid_argument("candidate precedes timing-segment origin");
         }
 
-        const auto bin = (camera_us - configuration_.segment_origin_us) /
+        const auto bin = (first_us - configuration_.segment_origin_us) /
                          configuration_.bin_us;
+        const auto end_bin = (last_us - configuration_.segment_origin_us) / configuration_.bin_us;
         const auto pre_bins = rounded_up_bins(configuration_.pre_trigger_us);
         const auto post_bins = rounded_up_bins(configuration_.post_trigger_us);
         const auto trigger_begin = checked_add(
@@ -116,7 +132,7 @@ public:
         PendingWindow pending;
         pending.segment = segment;
         pending.end_us = checked_add(
-            trigger_begin,
+            checked_add(configuration_.segment_origin_us, checked_multiply(end_bin, configuration_.bin_us)),
             checked_multiply(checked_add(post_bins, 1), configuration_.bin_us));
         const auto available_pre = checked_multiply(pre_bins, configuration_.bin_us);
         if (available_pre > trigger_begin - configuration_.segment_origin_us) {
@@ -125,7 +141,13 @@ public:
         } else {
             pending.begin_us = trigger_begin - available_pre;
         }
+        if (track && sealed_until > pending.begin_us) {
+            pending.begin_us = sealed_until;
+            pending.prehistory_truncated = false;
+        }
+        if (pending.begin_us >= pending.end_us) return;
         pending.candidate_ids.push_back(candidate_id);
+        if (track) pending.track_ranges.emplace(candidate_id, std::make_pair(pending.begin_us, pending.end_us));
         merge_pending(std::move(pending));
         // The detector can report after the triggering bin. Pin all currently
         // available history, then extend the pin at each acquisition watermark.
@@ -148,6 +170,54 @@ public:
             } else if (!history.gaps.empty()) window.pins.push_back(std::move(history));
             break;
         }
+    }
+
+public:
+    // Emit a prefix only when a future confirmed track cannot add earlier
+    // source indices. Move a complete portion to the async writer while
+    // retaining lease ownership for the still-open tail.
+    std::vector<MaterializedTriggerWindow> stream_through(
+        std::uint64_t segment, std::int64_t observed_end, std::int64_t safe_end) {
+        std::vector<MaterializedTriggerWindow> completed;
+        for (auto iterator = pending_.begin(); iterator != pending_.end();) {
+            auto &window = *iterator;
+            if (window.segment != segment) { ++iterator; continue; }
+            pin_through(window, observed_end);
+            const auto end = std::min({window.end_us, observed_end, safe_end});
+            if (end == window.end_us) {
+                completed.push_back(materialize(window, end, WindowTermination::Complete));
+                iterator = pending_.erase(iterator);
+                continue;
+            }
+            if (!window.track_ranges.empty() && end - window.begin_us >= 200'000) {
+                auto prefix = window;
+                prefix.end_us = end;
+                prefix.candidate_ids.erase(std::remove_if(prefix.candidate_ids.begin(), prefix.candidate_ids.end(),
+                    [&](auto id) {
+                        const auto range = window.track_ranges.find(id);
+                        return range != window.track_ranges.end() && range->second.first >= end;
+                    }), prefix.candidate_ids.end());
+                if (prefix.candidate_ids.empty()) { ++iterator; continue; }
+                completed.push_back(materialize(prefix, end, WindowTermination::Complete));
+                window.begin_us = end;
+                window.prehistory_truncated = false;
+                window.pins.erase(std::remove_if(window.pins.begin(), window.pins.end(),
+                    [end](const auto &pin) {
+                        return (pin.blocks.empty() || pin.blocks.back()->metadata().software_coverage_end_us < end) &&
+                            std::none_of(pin.gaps.begin(), pin.gaps.end(),
+                                         [end](const auto &gap) { return gap.last_camera_us >= end; });
+                    }), window.pins.end());
+                for (auto track = window.track_ranges.begin(); track != window.track_ranges.end();) {
+                    if (track->second.second <= end) {
+                        window.candidate_ids.erase(std::remove(window.candidate_ids.begin(),
+                            window.candidate_ids.end(), track->first), window.candidate_ids.end());
+                        track = window.track_ranges.erase(track);
+                    } else ++track;
+                }
+            }
+            ++iterator;
+        }
+        return completed;
     }
 
     std::vector<MaterializedTriggerWindow>
@@ -200,6 +270,7 @@ private:
         std::int64_t begin_us{0};
         std::int64_t end_us{0};
         std::vector<std::uint64_t> candidate_ids;
+        std::map<std::uint64_t, std::pair<std::int64_t, std::int64_t>> track_ranges;
         std::vector<PinnedWindow> pins;
         std::int64_t pinned_through{0};
         std::optional<std::uint64_t> last_pinned_source;
@@ -241,6 +312,13 @@ private:
                 pending.candidate_ids.insert(pending.candidate_ids.end(),
                                              iterator->candidate_ids.begin(),
                                              iterator->candidate_ids.end());
+                for (const auto &[id, range] : iterator->track_ranges) {
+                    auto [found, inserted] = pending.track_ranges.emplace(id, range);
+                    if (!inserted) {
+                        found->second.first = std::min(found->second.first, range.first);
+                        found->second.second = std::max(found->second.second, range.second);
+                    }
+                }
                 for (auto &pin : iterator->pins) {
                     pending.pins.push_back(std::move(pin));
                 }

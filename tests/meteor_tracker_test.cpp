@@ -85,8 +85,9 @@ int main() {
             "slow linear meteor yields an exact fit and namespaced recording extension");
     auto after_gap = tracker.update(0, 4, {point(4, 5, 2)});
     require(after_gap.size() == 1 && after_gap[0].track.id == slow[0].track.id &&
-                after_gap[0].track.observations == 4,
-            "short interruption retains track identity");
+                after_gap[0].track.observations == 4 &&
+                after_gap[0].recording_start_us == 25'000,
+            "short interruption retains identity and extends coverage from the prior observation");
 
     // Two targets cross without exchanging identities because association uses
     // constant-velocity predictions rather than nearest previous positions.

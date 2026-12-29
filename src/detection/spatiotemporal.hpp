@@ -218,12 +218,14 @@ public:
     using Sink = std::function<void(const Candidate &)>;
     using BoundarySink = std::function<std::optional<Profile>(
         std::uint64_t, std::int64_t, std::uint64_t, std::int64_t)>;
+    using BinSink = std::function<void(std::uint64_t, std::int64_t, std::int64_t)>;
 
     explicit SpatiotemporalDetector(Profile profile, Sink sink = {},
                                     std::optional<HotPixelMask> hot_pixels = std::nullopt,
-                                    BoundarySink boundary_sink = {})
+                                    BoundarySink boundary_sink = {}, BinSink bin_sink = {})
         : profile_(std::move(profile)), sink_(std::move(sink)),
-          hot_pixels_(std::move(hot_pixels)), boundary_sink_(std::move(boundary_sink)) {
+          hot_pixels_(std::move(hot_pixels)), boundary_sink_(std::move(boundary_sink)),
+          bin_sink_(std::move(bin_sink)) {
         validate_profile(profile_);
     }
 
@@ -472,12 +474,14 @@ private:
         }
         supported_.clear();
         have_bin_ = false;
+        if (bin_sink_) bin_sink_(segment_, bin_number_, bin_begin(bin_number_) + profile_.bin_us);
     }
 
     Profile profile_;
     Sink sink_;
     std::optional<HotPixelMask> hot_pixels_;
     BoundarySink boundary_sink_;
+    BinSink bin_sink_;
     std::int64_t activation_boundary_us_{0};
     std::optional<TimestampSurface> surface_;
     std::optional<std::pair<std::uint64_t, std::int64_t>> rejected_bin_;

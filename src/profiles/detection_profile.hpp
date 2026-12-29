@@ -132,6 +132,8 @@ inline void validate(const DetectionProfile &profile, std::uint16_t width,
         throw std::invalid_argument("cluster_radius_px must be in 1..64 px");
     if (d.bin_us < 1 || d.bin_us > 60'000'000 || d.bin_origin_us < 0)
         throw std::invalid_argument("bin_us must be in 1..60000000 us and bin_origin_us must be nonnegative");
+    if (profile.kind == ObservationKind::Meteor && (d.bin_us < 1'000 || d.bin_us > 20'000))
+        throw std::invalid_argument("meteor bin_us must be in 1000..20000 us");
     if (d.support_lookback_us < 1 || d.support_lookback_us > 60'000'000)
         throw std::invalid_argument("temporal_radius_us must be in 1..60000000 us");
     if (profile.pre_trigger_us < 0 || profile.pre_trigger_us > available_history_us ||

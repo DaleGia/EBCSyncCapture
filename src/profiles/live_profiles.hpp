@@ -54,7 +54,7 @@ public:
                 std::move(activation->resolved_json)});
         const auto &profile = activation->current;
         return processing::LiveSciencePipeline::Settings{profile.detector,
-            profile.pre_trigger_us, profile.post_trigger_us};
+            profile.pre_trigger_us, profile.post_trigger_us, profile.kind == ObservationKind::Meteor};
     }
 
     std::string status() const {

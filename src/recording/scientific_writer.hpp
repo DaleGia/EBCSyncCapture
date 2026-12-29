@@ -1,5 +1,6 @@
 #pragma once
 #include "recording/profile_revision.hpp"
+#include "detection/meteor_tracker.hpp"
 
 #include "acquisition/event_block.hpp"
 #include "recording/hdf5_stream.hpp"
@@ -103,6 +104,14 @@ public:
                     "segment camera_us first_source_index revision");
         candidates_ = std::make_unique<Table<std::int64_t, 8>>(
             *file_, "detections/candidates", H5T_NATIVE_LLONG, 256);
+        meteor_tracks_ = std::make_unique<Table<std::int64_t, 8>>(
+            *file_, "detections/meteor_tracks", H5T_NATIVE_LLONG, 256);
+        meteor_fits_ = std::make_unique<Table<double, 7>>(
+            *file_, "detections/meteor_fits", H5T_NATIVE_DOUBLE, 256);
+        file_->attr("/detections", "meteor_track_columns",
+                    "track_id segment first_camera_us last_camera_us observations profile_revision termination_code window_contributor");
+        file_->attr("/detections", "meteor_fit_columns",
+                    "x_at_last_px y_at_last_px vx_px_per_s vy_px_per_s speed_px_per_s rms_px score");
         ranges_ = std::make_unique<Table<std::int64_t, 5>>(
             *file_, "detections/event_ranges", H5T_NATIVE_LLONG, 256);
         windows_ = std::make_unique<Table<std::int64_t, 9>>(
@@ -310,6 +319,20 @@ public:
         }
         candidates_->add({to_i64(segment), camera_us, x, y, supported_events,
                           unique_pixels, window_us, profile_revision});
+    }
+
+    void add_meteor_track(const detection::MeteorTrack &track) {
+        ensure_open();
+        const std::array<double, 7> fit{track.x, track.y, track.velocity_x_px_per_s,
+            track.velocity_y_px_per_s, track.speed_px_per_s, track.rms_residual_px, track.score};
+        if (!track.confirmed || !find_segment(track.segment) || track.first_camera_us < 0 ||
+            track.last_camera_us < track.first_camera_us ||
+            !std::all_of(fit.begin(), fit.end(), [](double value) { return std::isfinite(value); }))
+            throw std::invalid_argument("invalid confirmed meteor fit");
+        meteor_tracks_->add({to_i64(track.id), to_i64(track.segment), track.first_camera_us,
+            track.last_camera_us, to_i64(track.observations), to_i64(track.profile_revision),
+            static_cast<std::int64_t>(track.termination), to_i64(detection::meteor_window_contributor(track.id))});
+        meteor_fits_->add(fit);
     }
 
     void add_event_range(std::uint64_t segment, std::int64_t begin_camera_us,
@@ -578,6 +601,8 @@ private:
     }
 
     void close_tables() {
+        meteor_fits_->close();
+        meteor_tracks_->close();
         profile_boundaries_->close();
         missing_coverage_->close();
         window_candidates_->close();
@@ -622,6 +647,8 @@ private:
     std::unique_ptr<Table<std::int64_t, 2>> filter_configurations_;
     std::unique_ptr<Table<std::int64_t, 4>> profile_boundaries_;
     std::unique_ptr<Table<std::int64_t, 8>> candidates_;
+    std::unique_ptr<Table<std::int64_t, 8>> meteor_tracks_;
+    std::unique_ptr<Table<double, 7>> meteor_fits_;
     std::unique_ptr<Table<std::int64_t, 5>> ranges_;
     std::unique_ptr<Table<std::int64_t, 9>> windows_;
     std::unique_ptr<Table<std::int64_t, 2>> window_candidates_;
