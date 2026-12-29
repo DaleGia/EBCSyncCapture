@@ -222,10 +222,16 @@ if(EBC_BUILD_APP)
         ${HDF5_LIBRARIES})
     target_include_directories(EBCSyncCapture PRIVATE ${HDF5_INCLUDE_DIRS})
 
+    add_executable(ebc_profile_replay tools/profile_replay.cpp)
+    target_link_libraries(ebc_profile_replay PRIVATE ebc_acquisition ebc_json
+        Threads::Threads MetavisionSDK::driver ${HDF5_HL_LIBRARIES} ${HDF5_LIBRARIES})
+    target_include_directories(ebc_profile_replay PRIVATE ${HDF5_INCLUDE_DIRS})
+    target_compile_options(ebc_profile_replay PRIVATE -Wall -Wextra -Wpedantic)
+
 endif()
 
 if(EBC_BUILD_APP)
-    install(TARGETS EBCSyncCapture RUNTIME DESTINATION bin)
+    install(TARGETS EBCSyncCapture ebc_profile_replay RUNTIME DESTINATION bin)
 endif()
 if(EBC_BUILD_CAMERA_TOOLS)
     install(TARGETS ebc_camera_info ebc_camera_recording_test ebc_camera_bias_sweep ebc_raw_replay ebc_validate_raw

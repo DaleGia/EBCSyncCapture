@@ -38,6 +38,7 @@
 #include <vector>
 
 #include "EBCSyncCapture.hpp"
+#include "GUIProfilesWindow.hpp"
 #include "PPSSync.hpp"
 #include "GNSS.hpp"
 #include "acquisition/bounded_queue.hpp"
@@ -45,29 +46,11 @@
 #include "acquisition/ring_buffer.hpp"
 #include "performance/monitor.hpp"
 #include "processing/live_science.hpp"
+#include "profiles/live_profiles.hpp"
 #include "recording/scientific_async_writer.hpp"
 #include "recording/raw_validation.hpp"
 
 namespace {
-
-ebc::detection::Profile live_detection_profile() {
-    ebc::detection::Profile profile;
-    profile.id = "lunar-night-live";
-    profile.revision = 1;
-    return profile;
-}
-
-std::string live_detection_configuration(bool enabled) {
-    const auto p = live_detection_profile();
-    return nlohmann::json{{"enabled", enabled}, {"profile_id", p.id}, {"revision", p.revision},
-        {"support_radius_px", p.support_radius_px}, {"support_lookback_us", p.support_lookback_us},
-        {"minimum_neighbours", p.minimum_neighbours}, {"cluster_radius_px", p.cluster_radius_px},
-        {"minimum_unique_pixels", p.minimum_unique_pixels}, {"minimum_cluster_events", p.minimum_cluster_events},
-        {"bin_us", p.bin_us}, {"bin_origin_us", p.bin_origin_us}, {"polarity", static_cast<int>(p.polarity)},
-        {"maximum_supported_events_per_bin", p.maximum_supported_events_per_bin},
-        {"pre_trigger_us", 100'000}, {"post_trigger_us", 250'000},
-        {"hot_pixel_mask", "empty"}, {"adaptive_threshold", false}}.dump();
-}
 
 struct ApplicationOptions {
     std::chrono::milliseconds auto_exit{0};
@@ -79,6 +62,7 @@ struct ApplicationOptions {
     std::uintmax_t raw_reserve_bytes{1ULL << 30};
     std::chrono::milliseconds raw_cycle{0};
     ebc::recording::ObservationMetadata observing_metadata;
+    std::optional<std::filesystem::path> detection_profile;
 };
 
 ApplicationOptions parse_options(int argc, char **argv) {
@@ -86,6 +70,13 @@ ApplicationOptions parse_options(int argc, char **argv) {
     bool have_auto_exit = false;
     for (int index = 1; index < argc; ++index) {
         const std::string argument = argv[index];
+        if (argument == "--detection-profile") {
+            if (options.detection_profile || index + 1 >= argc)
+                throw std::invalid_argument("--detection-profile requires one JSON file");
+            options.detection_profile = argv[++index];
+            options.start_detection = true;
+            continue;
+        }
         if (argument == "--target" || argument == "--telescope" || argument == "--filter") {
             if (index + 1 >= argc) throw std::invalid_argument("missing observing metadata value");
             const std::string value = argv[++index];
@@ -166,6 +157,7 @@ ApplicationOptions parse_options(int argc, char **argv) {
         if (argument != "--auto-exit-ms" || have_auto_exit || index + 1 >= argc) {
             throw std::invalid_argument(
                 "usage: EBCSyncCapture [--start-preview] [--start-detection] "
+                "[--detection-profile PROFILE.json] "
                 "[--scientific-hdf5 UNIQUE_OUTPUT.h5] "
                 "[--continuous-hdf5 UNIQUE_OUTPUT.h5] "
                 "[--raw-recording-root EXISTING_DIRECTORY] "
@@ -206,7 +198,9 @@ public:
                        scientific_metadata,
                    std::function<void(std::uint64_t)> timing_segment_sink,
                    std::function<void(const ebc::acquisition::EventBlockRef &)>
-                       observation_audit_sink)
+                       observation_audit_sink,
+                   ebc::profiles::LiveProfiles &profiles,
+                   std::function<void(const ebc::recording::ProfileRevision &)> profile_audit_sink)
         : frame_generator_(frame_generator), preview_enabled_(preview_enabled),
           preview_queue_(256, preview_queue_bytes),
           science_queue_(4096, science_queue_bytes),
@@ -214,6 +208,7 @@ public:
           scientific_continuous_(scientific_continuous),
           timing_segment_sink_(std::move(timing_segment_sink)),
           observation_audit_sink_(std::move(observation_audit_sink)),
+          profiles_(profiles), profile_audit_sink_(std::move(profile_audit_sink)),
           scientific_writer_(scientific_output
                                  ? std::make_unique<ebc::recording::ScientificAsyncWriter>(
                                        *scientific_output, width, height, 4096,
@@ -470,9 +465,9 @@ private:
 
     std::unique_ptr<ebc::processing::LiveSciencePipeline>
     make_science_pipeline() {
-        auto profile = live_detection_profile();
+        const auto &profile = profiles_.initial();
         return std::make_unique<ebc::processing::LiveSciencePipeline>(
-            required_history_us, ring_bytes, std::move(profile), 100'000, 250'000,
+            required_history_us, ring_bytes, profile.detector, profile.pre_trigger_us, profile.post_trigger_us,
             [this](std::uint64_t, const ebc::detection::Candidate &candidate) {
                 if (scientific_writer_ &&
                     !scientific_writer_->try_candidate(candidate)) {
@@ -526,6 +521,13 @@ private:
                         "scientific writer rejected a timing-segment end: " +
                         scientific_writer_->error());
                 }
+            }, [this](auto segment, auto boundary, auto source, auto event_time, auto serialized_end) {
+                return profiles_.apply_at(segment, boundary, source, event_time, serialized_end,
+                    [this](ebc::recording::ProfileRevision revision) {
+                        profile_audit_sink_(revision);
+                        if (scientific_writer_ && !scientific_writer_->try_profile_revision(std::move(revision)))
+                            throw std::runtime_error("scientific writer rejected detection configuration history");
+                    });
             });
     }
 
@@ -635,6 +637,8 @@ private:
     std::function<void(std::uint64_t)> timing_segment_sink_;
     std::function<void(const ebc::acquisition::EventBlockRef &)>
         observation_audit_sink_;
+    ebc::profiles::LiveProfiles &profiles_;
+    std::function<void(const ebc::recording::ProfileRevision &)> profile_audit_sink_;
     std::unique_ptr<ebc::recording::ScientificAsyncWriter> scientific_writer_;
     std::unique_ptr<ebc::processing::LiveSciencePipeline> science_pipeline_;
     ebc::performance::Monitor monitor_;
@@ -693,10 +697,10 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
                          bool continuousHdf5,
                          const std::optional<std::filesystem::path> &rawRecordingRoot,
                          std::uintmax_t rawReserveBytes, std::chrono::milliseconds rawCycle,
-                         ebc::recording::ObservationMetadata observingMetadata)
+                         ebc::recording::ObservationMetadata observingMetadata,
+                         std::optional<std::filesystem::path> detectionProfile)
 {
     this->observingMetadata = std::move(observingMetadata);
-    this->detectionConfiguration = live_detection_configuration(startDetection);
     this->rawReserveBytes = rawReserveBytes;
     this->rawCycle = rawCycle;
     // GPSD updates only the thread-safe model. NanoGUI widgets are refreshed by
@@ -731,6 +735,24 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
     {
         throw std::runtime_error("camera geometry cannot be represented by the event transport");
     }
+    const auto width = static_cast<std::uint16_t>(camera.geometry().width());
+    const auto height = static_cast<std::uint16_t>(camera.geometry().height());
+    const auto history = LiveProcessing::required_history_us;
+    const auto initial = detectionProfile ? ebc::profiles::load(*detectionProfile, width, height, history)
+                                          : ebc::profiles::defaults().front();
+    const bool detectionEnabled = startDetection || (scientificOutput && !continuousHdf5);
+    ebc::profiles::LiveProfiles profiles(initial, width, height, history);
+    auto *profile_window = new GUIProfilesWindow(this->controlScreen, profiles, width, height,
+                                                 history, detectionEnabled);
+    auto *profile_button = new nanogui::Button(this->controlScreen.capture, "Detection profiles");
+    profile_button->setCallback([profile_window] { profile_window->open(); });
+    this->controlScreen.controlScreen->performLayout();
+    this->controlScreen.setRefreshCallback([this, profile_window] {
+        this->updateTimingGUI();
+        if (profile_window->visible()) profile_window->refresh();
+    });
+    this->detectionConfiguration = nlohmann::json{{"enabled", detectionEnabled},
+        {"profile", ebc::profiles::to_json(profiles.initial())}}.dump();
     LiveProcessing live_processing(
         static_cast<std::uint16_t>(camera.geometry().width()),
         static_cast<std::uint16_t>(camera.geometry().height()), frame_gen,
@@ -746,12 +768,7 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
                                {"sensor_width", camera.geometry().width()},
                                {"sensor_height", camera.geometry().height()}}
                     .dump();
-            metadata.filter_configuration_json =
-                nlohmann::json{{"profile_id", "lunar-night-live"},
-                               {"profile_revision", 1},
-                               {"pre_trigger_us", 100'000},
-                               {"post_trigger_us", 250'000}}
-                    .dump();
+            metadata.filter_configuration_json = this->detectionConfiguration;
             metadata.observation_json =
                 nlohmann::json{
                     {"session_time_basis",
@@ -760,6 +777,7 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
                      "transport latency is uncalibrated"},
                     {"absolute_utc_status",
                      "unavailable until explicit PPS epoch association; GPSD TPV reports are logged independently"},
+                    {"profile_engine", "timestamp_surface_single_bin"},
                     {"recording_mode", continuousHdf5 ? "continuous_unfiltered"
                                                        : "triggered_unfiltered"}}
                     .dump();
@@ -768,6 +786,12 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
         [this](std::uint64_t segment) { this->ppsSync.startSegment(segment); },
         [this](const ebc::acquisition::EventBlockRef &block) {
             this->auditBlock(block);
+        }, profiles, [this](const ebc::recording::ProfileRevision &revision) {
+            std::lock_guard<std::mutex> guard(this->recordingAuditMutex);
+            this->currentDetectionRevision = revision;
+            this->detectionConfiguration = revision.json;
+            if (this->rawWriter && this->recordingAudit)
+                this->recordingAudit->try_profile_revision(revision);
         });
     CameraStopGuard camera_stop_guard{this->camera};
     GnssStopGuard gnss_stop_guard{this->gnss};
@@ -1376,6 +1400,9 @@ bool EBCSyncCapture::start_recording(const std::string &path)
         writer->add_metadata_map_from_camera(this->camera);
         std::lock_guard<std::mutex> guard(this->recordingAuditMutex);
         this->rawPayloadBytes = 0;
+        if (this->recordingAudit && this->currentDetectionRevision &&
+            this->rawInitialDetectionConfiguration != this->detectionConfiguration)
+            this->recordingAudit->try_profile_revision(*this->currentDetectionRevision);
         this->rawWriter = std::move(writer);
         return true;
     }
@@ -1620,7 +1647,11 @@ bool EBCSyncCapture::createRecordingDirectory()
         metadata.target = this->observingMetadata.target;
         metadata.telescope = this->observingMetadata.telescope;
         metadata.filter = this->observingMetadata.filter;
-        metadata.detection_configuration_json = this->detectionConfiguration;
+        {
+            std::lock_guard<std::mutex> guard(this->recordingAuditMutex);
+            this->rawInitialDetectionConfiguration = this->detectionConfiguration;
+            metadata.detection_configuration_json = this->rawInitialDetectionConfiguration;
+        }
         metadata.camera_serial = configuration.serial_number;
         metadata.camera_firmware = configuration.firmware_version;
         metadata.event_encoding = configuration.data_encoding_format;
@@ -1716,7 +1747,7 @@ int main(int argc, char **argv)
                         options.start_detection, options.scientific_hdf5,
                         options.continuous_hdf5,
                         options.raw_recording_root, options.raw_reserve_bytes, options.raw_cycle,
-                        options.observing_metadata);
+                        options.observing_metadata, options.detection_profile);
         return EXIT_SUCCESS;
     }
     catch (const std::exception &error)

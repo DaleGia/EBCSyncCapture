@@ -270,6 +270,8 @@ int main() {
                     4, 11, 103, 1'160'000'000, 1'800'000'000'162'000'000LL,
                     {{61'000, 3, 4, 0}})),
                 "sub-interval final block is retained at reset");
+        require(audit.try_profile_revision({4, 60'000, 102, 2, "{\"configuration_revision\":2}"}),
+                "RAW audit accepts a resolved profile revision with its source boundary");
         require(audit.try_gnss({1'160'000'000, std::nullopt, std::nullopt,
                                 1, std::nullopt, std::nullopt, std::nullopt,
                                 false, false}),
@@ -292,7 +294,7 @@ int main() {
                     digest.first_camera == 50'000 && digest.last_camera == 17,
                 "audit fingerprint covers original sequence and source bounds");
         const auto metrics = audit.metrics();
-        require(metrics.accepted_commands == 7 && metrics.rejected_commands == 0 &&
+        require(metrics.accepted_commands == 8 && metrics.rejected_commands == 0 &&
                     metrics.closed && !metrics.failed,
                 "audit queue publishes explicit integrity metrics");
         audited.finalize(start + 1'000);
@@ -300,6 +302,11 @@ int main() {
     const auto segments = read_file(audited_final / "timing_segments.csv");
     require(read_file(audited_final / "detection_configuration.json") ==
                 "{\"enabled\":false}\n", "complete detection snapshot is retained");
+    require(read_file(audited_final / "detection_revision_2.json") ==
+                "{\"configuration_revision\":2}\n" &&
+                read_file(audited_final / "detection_configuration.csv").find(
+                    "4,60000,102,2,detection_revision_2.json") != std::string::npos,
+            "RAW audit persists the revision document and precise activation boundary");
     require(read_file(audited_final / "diagnostics.csv").find("pending_raw_replay") !=
                 std::string::npos, "diagnostics explicitly await RAW verification");
     require(segments.find("4,50000,0,100,104") != std::string::npos &&

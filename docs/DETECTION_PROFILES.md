@@ -28,6 +28,20 @@ new identity and clears its runtime revision.
 
 ## Validation and persistence
 
+Open **Detection profiles** on the Capture panel. Select a field, enter its
+value, and click **Set field** to update the draft. Use plain text for names and
+enumerated values, and JSON for booleans, numbers and arrays. Click **Apply at
+next bin** to validate the entire draft and queue it. The panel identifies the
+active revision and any pending profile. Detection must be enabled with
+`--start-detection`, `--detection-profile FILE.json` or triggered HDF5 recording
+to apply live changes. The editor can manage files with detection disabled.
+
+**Load / Import** replaces the draft only. **Save** updates the loaded custom
+file. **Save As / Export** creates a new file. **New**, **Duplicate**, and
+**Restore default** provide editable starting points. **Delete file** confirms
+the path, validates that the file is custom, and leaves the active settings in
+memory. Restart with `--detection-profile FILE.json` to select a saved profile.
+
 Loading is strict. Missing or unknown keys, wrong JSON types, unsupported
 schema/version/kind/polarity, invalid units or ranges, unsorted/duplicate
 integration windows, impossible geometry, and pre-trigger time exceeding the
@@ -45,25 +59,65 @@ when the document is marked built-in.
 ## Atomic activation and recording history
 
 `AtomicProfile::stage()` validates a complete candidate without changing the
-active profile. The processing worker calls `activate_at(segment, bin)` only at
-an agreed bin boundary. Activation assigns a monotonically increasing runtime
-revision and returns previous/current resolved profiles, segment, bin, and
-canonical resolved JSON. The caller must append that change to the scientific
-recording's filter-configuration history before processing the new bin.
+active profile. The processing worker completes the old bin, assigns the next
+revision, and logs the old bin's exclusive camera-time boundary and the first
+source index processed with the new profile. This works inside a callback
+block. Timestamp support restarts at activation. When the requested new grid
+straddles that boundary, the first detection bin begins at the activation
+boundary and ends on the new grid. Subsequent bins follow the requested grid.
+Already-triggered windows retain their requested intervals. A change to a
+longer pre-trigger duration can wait for a later boundary so new windows do not
+require writing earlier source indices after already serialized windows.
 
 This separation is intentional: GUI editing, disk I/O, and JSON parsing do not
 run in the acquisition callback and cannot partially change an in-flight bin.
-Activation rejects backwards segments and non-advancing bins in one segment.
+Activation rejects backwards segments and non-advancing boundary timestamps in
+one segment. The active engine applies the timestamp surface, cluster, polarity,
+bin and recording settings. Multi-window integration, adaptive thresholds and
+automatic hot-pixel policy are editable and retained in the resolved document
+for their processing stages. The live single-bin engine does not execute those
+three policies.
 
-## Tests and remaining GUI work
+## Recording and replay
+
+HDF5 stores resolved JSON per revision under `/processing/filter_configuration`,
+an ordered history, and a boundary table with segment, camera microseconds,
+first source index, and revision. Read it with
+`ScientificRecording.detection_profile_history()`. Candidate records retain the
+applied revision. Native RAW observations store a starting snapshot in
+`detection_configuration.json` and subsequent revisions as JSON indexed by
+`detection_configuration.csv`.
+
+Replay one profile with `ebc_profile_replay INPUT.raw PROFILE.json OUTPUT.h5`.
+That tool uses unshifted RAW camera timestamps and the same detector, trigger
+window and HDF5 path as the live application. Use `--save-copy FILE.json` to
+save the resolved input, or `--change CAMERA_US PROFILE.json` to stage a
+second profile during replay. Timing is replay-relative, with no absolute UTC
+association. To check save/reload, overrides and rejection on the same RAW input:
+
+```sh
+python offline/validate_profile_replay.py build-app/ebc_profile_replay \
+    INPUT.raw detection_configuration.json CAMERA_US_INSIDE_FILE
+```
+
+Use the configured OpenEB/plugin environment. The script requires a RAW input
+with detectable activity, creates temporary outputs, and uses a permissive
+test configuration. Its detector performance is not an optical calibration.
+
+## Tests
 
 `tests/detection_profile_test.cpp` covers all defaults, exact save/load,
 identical replay candidates, Save As collision, explicit overwrite, duplicate,
 custom deletion, built-in deletion refusal, unsupported version, unknown
 fields, insufficient history, preservation of last-known-good state, and
-revisioned boundary activation.
+revisioned boundary activation. The integration case switches polarity and bin
+length midway through a decoded callback, verifies unchanged unfiltered
+recovery, and reproduces the resolved override from the recorded revision.
 
-The GUI still needs profile browsing/editing, friendly field-level error
-display, import/export dialogs, and persistence of the selected profile. The
-scientific writer already has revisioned filter-configuration storage, but the
-live processing worker must connect the `Activation` record to it.
+On the connected covered IMX636, a preserved-timestamp RAW recording replayed
+to 17,096 identical candidates and 2,514,613 identical stored event rows before
+and after Save As and reload. Changing polarity, temporal radius and post-trigger
+duration produced a second revision at camera time 1,010,000 µs and source index
+1,412,008. Replay recovered that exact JSON from HDF5 and saw candidates for both
+revisions. A malformed file, an unsupported version and an impossible history
+request each produced an actionable error and the unchanged baseline output.

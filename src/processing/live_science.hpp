@@ -26,6 +26,13 @@ public:
         std::function<void(const acquisition::EventBlockRef &)>;
     using SegmentEndSink =
         std::function<void(std::uint64_t, std::uint64_t)>;
+    struct Settings {
+        detection::Profile detector;
+        std::int64_t pre_us;
+        std::int64_t post_us;
+    };
+    using ProfileBoundary = std::function<std::optional<Settings>(
+        std::uint64_t, std::int64_t, std::uint64_t, std::int64_t, std::int64_t)>;
 
     LiveSciencePipeline(std::int64_t history_us, std::size_t maximum_ring_bytes,
                         detection::Profile profile,
@@ -34,7 +41,7 @@ public:
                         CandidateSink candidate_sink = {},
                         WindowSink window_sink = {},
                         SegmentBeginSink segment_begin_sink = {},
-                        SegmentEndSink segment_end_sink = {})
+                        SegmentEndSink segment_end_sink = {}, ProfileBoundary profile_boundary = {})
         : ring_(history_us, maximum_ring_bytes),
           recorder_(ring_, recording::TriggerWindowConfiguration{
                                profile.bin_us, profile.bin_origin_us,
@@ -45,6 +52,14 @@ public:
           segment_end_sink_(std::move(segment_end_sink)),
           detector_(std::move(profile), [this](const detection::Candidate &candidate) {
               on_candidate(candidate);
+          }, std::nullopt, [this, boundary = std::move(profile_boundary)](
+              auto segment, auto camera_us, auto source, auto event_us) -> std::optional<detection::Profile> {
+              if (!boundary) return std::nullopt;
+              auto settings = boundary(segment, camera_us, source, event_us, serialized_end_us_);
+              if (!settings) return std::nullopt;
+              recorder_.configure_future_triggers({settings->detector.bin_us,
+                  settings->detector.bin_origin_us, settings->pre_us, settings->post_us});
+              return std::move(settings->detector);
           }) {}
 
     LiveSciencePipeline(const LiveSciencePipeline &) = delete;
@@ -67,6 +82,7 @@ public:
                 segment_, observed_end_exclusive_us_,
                 recording::WindowTermination::TimestampReset));
             end_segment();
+            serialized_end_us_ = 0;
         }
         if (!have_segment_ || metadata.segment != segment_) {
             if (segment_begin_sink_) {
@@ -158,6 +174,7 @@ private:
 
     void emit(std::vector<recording::MaterializedTriggerWindow> windows) {
         for (auto &window : windows) {
+            serialized_end_us_ = std::max(serialized_end_us_, window.available_end_camera_us_exclusive);
             ++completed_window_count_;
             completed_event_count_ += window.event_count();
             if (!window.software_coverage_complete) {
@@ -184,6 +201,7 @@ private:
     detection::SpatiotemporalDetector detector_;
     std::uint64_t segment_{0};
     std::int64_t observed_end_exclusive_us_{0};
+    std::int64_t serialized_end_us_{0};
     std::uint64_t next_candidate_id_{1};
     std::uint64_t last_source_index_exclusive_{0};
     std::uint64_t candidate_count_{0};

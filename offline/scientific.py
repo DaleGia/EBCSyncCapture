@@ -1,6 +1,7 @@
 """Reader for EBC-scientific-1 files. All time arithmetic is integer."""
 
 from pathlib import Path
+import json
 
 import h5py
 import numpy as np
@@ -205,6 +206,27 @@ class ScientificRecording:
                     raise ValueError("invalid missing coverage bounds")
                 result[name] = rows
             return result
+
+    def detection_profile_history(self):
+        """Yield resolved profiles and their camera/source activation boundary."""
+        with self._open() as handle:
+            group = handle["processing/filter_configuration"]
+            if "boundaries" not in group:
+                return
+            rows = group["boundaries"][:]
+            if rows.ndim != 2 or rows.shape[1] != 4:
+                raise ValueError("invalid detection profile boundary table")
+            previous = -1
+            for segment, camera, source, revision in rows:
+                segment, camera, source, revision = map(int, (segment, camera, source, revision))
+                if min(segment, camera, source) < 0 or revision <= previous:
+                    raise ValueError("invalid detection profile revision")
+                profile = json.loads(_attribute_text(group.attrs[f"revision_{revision}_json"]))
+                if profile.get("configuration_revision") != revision:
+                    raise ValueError("detection profile revision disagrees with boundary")
+                yield dict(segment=segment, camera_us=camera, source_index=source,
+                           revision=revision, profile=profile)
+                previous = revision
 
     @staticmethod
     def _host_time(camera, anchors, host_step_threshold_ns=1_000_000):

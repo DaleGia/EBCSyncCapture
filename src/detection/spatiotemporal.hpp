@@ -216,11 +216,14 @@ struct Metrics {
 class SpatiotemporalDetector final {
 public:
     using Sink = std::function<void(const Candidate &)>;
+    using BoundarySink = std::function<std::optional<Profile>(
+        std::uint64_t, std::int64_t, std::uint64_t, std::int64_t)>;
 
     explicit SpatiotemporalDetector(Profile profile, Sink sink = {},
-                                    std::optional<HotPixelMask> hot_pixels = std::nullopt)
+                                    std::optional<HotPixelMask> hot_pixels = std::nullopt,
+                                    BoundarySink boundary_sink = {})
         : profile_(std::move(profile)), sink_(std::move(sink)),
-          hot_pixels_(std::move(hot_pixels)) {
+          hot_pixels_(std::move(hot_pixels)), boundary_sink_(std::move(boundary_sink)) {
         validate_profile(profile_);
     }
 
@@ -255,6 +258,7 @@ public:
         }
         if (!have_block_ || metadata.segment != segment_) {
             segment_ = metadata.segment;
+            activation_boundary_us_ = 0;
         }
         have_block_ = true;
         if (metadata.sequence == std::numeric_limits<std::uint64_t>::max()) {
@@ -267,14 +271,8 @@ public:
 
         for (std::size_t index = 0; index < block->events().size(); ++index) {
             const auto &event = block->events()[index];
-            if (event.camera_us < profile_.bin_origin_us) {
-                throw std::invalid_argument("event precedes detection bin origin");
-            }
-            const auto bin = (event.camera_us - profile_.bin_origin_us) / profile_.bin_us;
-            if (bin >= (std::numeric_limits<std::int64_t>::max() - profile_.bin_origin_us) /
-                           profile_.bin_us) {
-                throw std::overflow_error("exclusive detection bin endpoint is unrepresentable");
-            }
+            if (event.camera_us < profile_.bin_origin_us) continue;
+            auto bin = bin_for(event.camera_us);
             if (rejected_bin_ && rejected_bin_->first == segment_) {
                 if (bin <= rejected_bin_->second) continue;
                 rejected_bin_.reset();
@@ -285,7 +283,19 @@ public:
                 if (have_bin_ && bin < bin_number_) {
                     throw std::invalid_argument("detection bin moved backwards");
                 }
+                const auto boundary = have_bin_ ? bin_begin(bin_number_) + profile_.bin_us : bin_begin(bin);
                 finalize_bin(false);
+                if (boundary_sink_) {
+                    auto next = boundary_sink_(segment_, boundary, metadata.first_event_index + index,
+                                               event.camera_us);
+                    if (next) {
+                        TimestampSurface replacement(width_, height_, *next, hot_pixels_ ? &*hot_pixels_ : nullptr);
+                        profile_ = std::move(*next);
+                        surface_ = std::move(replacement);
+                        activation_boundary_us_ = boundary;
+                        bin = bin_for(event.camera_us);
+                    }
+                }
                 bin_number_ = bin;
                 have_bin_ = true;
             }
@@ -312,6 +322,18 @@ public:
     const Profile &profile() const noexcept { return profile_; }
 
 private:
+    std::int64_t bin_begin(std::int64_t bin) const {
+        return profile_.bin_origin_us + bin * profile_.bin_us;
+    }
+
+    std::int64_t bin_for(std::int64_t camera_us) const {
+        if (camera_us < profile_.bin_origin_us)
+            throw std::invalid_argument("profile origin follows the first active event");
+        const auto bin = (camera_us - profile_.bin_origin_us) / profile_.bin_us;
+        if (bin >= (std::numeric_limits<std::int64_t>::max() - profile_.bin_origin_us) / profile_.bin_us)
+            throw std::overflow_error("exclusive detection bin endpoint is unrepresentable");
+        return bin;
+    }
     struct Supported {
         acquisition::Event event;
         std::uint64_t source_index;
@@ -427,8 +449,8 @@ private:
                 Candidate candidate;
                 candidate.segment = segment_;
                 candidate.bin_number = bin_number_;
-                candidate.bin_begin_us = profile_.bin_origin_us + bin_number_ * profile_.bin_us;
-                candidate.bin_end_us = candidate.bin_begin_us + profile_.bin_us;
+                candidate.bin_begin_us = std::max(activation_boundary_us_, bin_begin(bin_number_));
+                candidate.bin_end_us = bin_begin(bin_number_) + profile_.bin_us;
                 candidate.onset_us = onset;
                 candidate.last_us = last;
                 candidate.first_source_index = first_source;
@@ -455,6 +477,8 @@ private:
     Profile profile_;
     Sink sink_;
     std::optional<HotPixelMask> hot_pixels_;
+    BoundarySink boundary_sink_;
+    std::int64_t activation_boundary_us_{0};
     std::optional<TimestampSurface> surface_;
     std::optional<std::pair<std::uint64_t, std::int64_t>> rejected_bin_;
     std::vector<Supported> supported_;

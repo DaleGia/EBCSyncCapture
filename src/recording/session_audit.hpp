@@ -107,6 +107,13 @@ public:
         return try_push(std::move(command));
     }
 
+    bool try_profile_revision(ProfileRevision sample) noexcept {
+        Command command;
+        command.type = CommandType::ProfileRevision;
+        command.profile_revision = std::move(sample);
+        return try_push(std::move(command));
+    }
+
     bool close() noexcept {
         {
             std::lock_guard<std::mutex> guard(mutex_);
@@ -137,7 +144,7 @@ public:
     }
 
 private:
-    enum class CommandType { Block, Gnss, Pps };
+    enum class CommandType { Block, Gnss, Pps, ProfileRevision };
     struct Command {
         CommandType type{CommandType::Block};
         std::uint64_t segment{0};
@@ -149,6 +156,7 @@ private:
         std::int64_t receipt_utc_ns{-1};
         AuditGnssSample gnss;
         AuditPpsSample pps;
+        ProfileRevision profile_revision;
         acquisition::EventBlockRef block;
     };
 
@@ -162,7 +170,7 @@ private:
 
     bool try_push(Command command) noexcept {
         std::lock_guard<std::mutex> guard(mutex_);
-        const auto bytes = command.block ? command.block->storage_bytes() : 0;
+        const auto bytes = command.block ? command.block->storage_bytes() : command.profile_revision.json.size();
         if (closed_ || failed_ || queue_.size() >= maximum_commands_ ||
             bytes > maximum_block_bytes_ - queued_block_bytes_) {
             ++rejected_commands_;
@@ -212,7 +220,7 @@ private:
                     }
                     command = std::move(queue_.front());
                     queue_.pop_front();
-                    if (command.block) queued_block_bytes_ -= command.block->storage_bytes();
+                    queued_block_bytes_ -= command.block ? command.block->storage_bytes() : command.profile_revision.json.size();
                 }
                 process(command);
             }
@@ -228,6 +236,9 @@ private:
 
     void process(const Command &command) {
         switch (command.type) {
+        case CommandType::ProfileRevision:
+            session_.append_detection_revision(command.profile_revision);
+            break;
         case CommandType::Block:
             process_block(command);
             break;

@@ -1,4 +1,5 @@
 #pragma once
+#include "recording/profile_revision.hpp"
 
 #include <cerrno>
 #include <chrono>
@@ -88,7 +89,7 @@ public:
                 config << metadata_.detection_configuration_json << '\n';
                 config.close();
                 sync_file(config_path);
-                append_log("detection_configuration", "-1,-1,lunar-night-live,1,,detection_configuration.json");
+                append_log("detection_configuration", ",,,,detection_configuration.json");
             }
             write_status("active", -1, {});
         } catch (...) {
@@ -242,6 +243,21 @@ public:
         }
         write_status("failed", end_utc_ns, reason);
         active_ = false;
+    }
+
+    void append_detection_revision(const ProfileRevision &change) {
+        if (!active_) throw std::logic_error("inactive detection configuration session");
+        const auto filename = "detection_revision_" + std::to_string(change.revision) + ".json";
+        const auto path = partial_path_ / filename;
+        std::ofstream output(path, std::ios::binary);
+        output.exceptions(std::ios::failbit | std::ios::badbit);
+        output << change.json << '\n';
+        output.close();
+        sync_file(path);
+        std::ostringstream row;
+        row << change.segment << ',' << change.boundary_us << ',' << change.first_source
+            << ',' << change.revision << ',' << filename;
+        append_log("detection_configuration", row.str());
     }
 
     void append_raw_diagnostics(std::int64_t receipt_ns, std::uint64_t segment,
@@ -455,7 +471,7 @@ private:
         create_log("bias_history",
                    "camera_us,receipt_monotonic_ns,bias_name,requested_value,readback_value,mode,reason");
         create_log("detection_configuration",
-                   "camera_us,receipt_monotonic_ns,profile_name,profile_revision,json_sha256,configuration_file");
+                   "segment,camera_us,first_source_index,profile_revision,configuration_file");
         create_log("diagnostics",
                    "receipt_monotonic_ns,segment,latest_camera_us,incoming_ev_s,processed_ev_s,written_ev_s,processing_lag_us,recording_lag_us,queue_fill,software_dropped_events,transport_dropped_events,transport_loss_known,recording_integrity");
     }

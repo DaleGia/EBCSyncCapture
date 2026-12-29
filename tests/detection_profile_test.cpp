@@ -1,4 +1,4 @@
-#include "profiles/detection_profile.hpp"
+#include "profiles/live_profiles.hpp"
 
 #include <chrono>
 #include <filesystem>
@@ -173,6 +173,68 @@ int main() {
                 second->current.id == "my-night" &&
                 second->current.detector.revision == 2,
             "profile changes retain previous and current configurations with revisions");
+
+    auto old = custom;
+    old.detector.bin_us = 100;
+    old.detector.minimum_neighbours = 1;
+    old.detector.minimum_unique_pixels = 2;
+    old.detector.minimum_cluster_events = 2;
+    old.pre_trigger_us = 0;
+    old.post_trigger_us = 100;
+    auto next = old;
+    next.detector.polarity = ebc::detection::Polarity::Off;
+    next.detector.bin_us = 80;
+    ebc::profiles::LiveProfiles live(old, 8, 8, history_us);
+    std::vector<ebc::recording::ProfileRevision> changes;
+    std::vector<ebc::detection::Candidate> candidates;
+    std::vector<ebc::recording::MaterializedTriggerWindow> windows;
+    ebc::processing::LiveSciencePipeline pipeline(history_us, 1 << 20,
+        old.detector, old.pre_trigger_us, old.post_trigger_us,
+        [&](auto, const auto &candidate) { candidates.push_back(candidate); },
+        [&](auto &&window) { windows.push_back(std::move(window)); }, {}, {},
+        [&](auto segment, auto boundary, auto source, auto time, auto serialized_end) {
+            return live.apply_at(segment, boundary, source, time, serialized_end,
+                [&](auto change) { changes.push_back(std::move(change)); });
+        });
+    const auto feed = [&](auto sequence, auto source, auto begin, auto end,
+                          std::vector<ebc::acquisition::Event> events) {
+        pipeline.consume(std::make_shared<const ebc::acquisition::EventBlock>(
+            ebc::acquisition::BlockMetadata{0, sequence, source, begin, end, 0, 8, 8},
+            std::move(events)));
+    };
+    feed(0U, 0U, 0, 60, {{0, 1, 1, 1}, {1, 1, 2, 1}, {2, 2, 2, 1}});
+    live.stage(next);
+    auto invalid_draft = next;
+    invalid_draft.pre_trigger_us = history_us + 1;
+    bool rejected_edit = false;
+    try { live.stage(invalid_draft); }
+    catch (const std::invalid_argument &) { rejected_edit = true; }
+    feed(1U, 3U, 60, 300, {{70, 2, 1, 1}, {100, 1, 1, 0}, {101, 1, 2, 0},
+                             {102, 2, 2, 0}, {200, 7, 7, 1}, {300, 7, 7, 1}});
+    pipeline.finish();
+    require(rejected_edit && changes.size() == 2 && changes[1].boundary_us == 100 &&
+                changes[1].first_source == 4 && changes[1].revision == 2,
+            "invalid edit preserves the valid pending change and exact in-block boundary");
+    require(candidates.size() == 2 && candidates[0].profile_revision == 1 &&
+                candidates[0].on_events == 3 && candidates[0].bin_end_us == 100 &&
+                candidates[1].profile_revision == 2 && candidates[1].off_events == 2 &&
+                candidates[1].bin_begin_us == 100 && candidates[1].bin_end_us == 160,
+            "old and new events use separate resolved settings in one callback");
+    auto recorded = ebc::profiles::from_json(nlohmann::json::parse(changes[1].json));
+    next.detector.revision = 2;
+    require(recorded == next && windows.size() == 1 && windows[0].event_count() == 9 &&
+                windows[0].end_camera_us_exclusive == 320,
+            "recorded overrides round-trip and merged trigger window retains original events");
+
+    auto long_history = next;
+    long_history.pre_trigger_us = 160;
+    live.stage(long_history);
+    const auto log = [&](auto change) { changes.push_back(std::move(change)); };
+    require(!live.apply_at(0, 320, 9, 320, 320, log) && changes.size() == 2,
+            "a longer pre-trigger window waits while it would precede emitted data");
+    require(live.apply_at(0, 480, 20, 480, 320, log).has_value() &&
+                changes.back().revision == 3 && changes.back().boundary_us == 480,
+            "deferred activation applies at the first tested safe boundary");
 
     return 0;
 }

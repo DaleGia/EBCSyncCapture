@@ -125,6 +125,21 @@ inline detection::Polarity parse_polarity(const std::string &value) {
 
 inline void validate(const DetectionProfile &profile, std::uint16_t width,
                      std::uint16_t height, std::int64_t available_history_us) {
+    const auto &d = profile.detector;
+    if (d.support_radius_px < 1 || d.support_radius_px > 64)
+        throw std::invalid_argument("spatial_radius_px must be in 1..64 px");
+    if (d.cluster_radius_px < 1 || d.cluster_radius_px > 64)
+        throw std::invalid_argument("cluster_radius_px must be in 1..64 px");
+    if (d.bin_us < 1 || d.bin_us > 60'000'000 || d.bin_origin_us < 0)
+        throw std::invalid_argument("bin_us must be in 1..60000000 us and bin_origin_us must be nonnegative");
+    if (d.support_lookback_us < 1 || d.support_lookback_us > 60'000'000)
+        throw std::invalid_argument("temporal_radius_us must be in 1..60000000 us");
+    if (profile.pre_trigger_us < 0 || profile.pre_trigger_us > available_history_us ||
+        (profile.pre_trigger_us > 0 && profile.detector.bin_us > 0 &&
+         1 + (profile.pre_trigger_us - 1) / profile.detector.bin_us >
+             available_history_us / profile.detector.bin_us))
+        throw std::invalid_argument("pre_trigger_us rounded to whole bins exceeds retained history budget (" +
+                                    std::to_string(available_history_us) + " us)");
     if (profile.id.empty() || profile.id.size() > 128 || profile.name.empty() ||
         profile.name.size() > 256 || profile.detector.id != profile.id ||
         profile.pre_trigger_us < 0 || profile.post_trigger_us < 0 ||
@@ -145,7 +160,7 @@ inline void validate(const DetectionProfile &profile, std::uint16_t width,
         profile.detector.maximum_supported_events_per_bin > 100'000'000 ||
         profile.detector.minimum_cluster_events >
             profile.detector.maximum_supported_events_per_bin) {
-        throw std::invalid_argument("invalid detection profile values or pre-trigger history");
+        throw std::invalid_argument("check profile identity, post_trigger_us, detector budget, and optional threshold policies");
     }
     detection::validate_profile(profile.detector);
     if (width == 0 || height == 0 ||
@@ -489,6 +504,7 @@ public:
     }
 
     bool has_pending() const noexcept { return pending_.has_value(); }
+    const std::optional<DetectionProfile> &pending() const noexcept { return pending_; }
     const std::optional<DetectionProfile> &active() const noexcept { return active_; }
 
     std::optional<Activation> activate_at(std::uint64_t segment,

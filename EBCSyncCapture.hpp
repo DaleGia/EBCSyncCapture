@@ -54,7 +54,8 @@ public:
              const std::optional<std::filesystem::path> &rawRecordingRoot =
              std::nullopt, std::uintmax_t rawReserveBytes = 1ULL << 30,
              std::chrono::milliseconds rawCycle = std::chrono::milliseconds{0},
-             ebc::recording::ObservationMetadata observingMetadata = {});
+             ebc::recording::ObservationMetadata observingMetadata = {},
+             std::optional<std::filesystem::path> detectionProfile = std::nullopt);
 
 private:
     // Metavision::Camera cam; // create the camera
@@ -86,6 +87,8 @@ private:
     std::uintmax_t rawReserveBytes{1ULL << 30};
     ebc::recording::ObservationMetadata observingMetadata;
     std::string detectionConfiguration;
+    std::string rawInitialDetectionConfiguration;
+    std::optional<ebc::recording::ProfileRevision> currentDetectionRevision;
     std::chrono::milliseconds rawCycle{0};
     std::chrono::steady_clock::time_point nextRawCycle{};
     std::future<std::pair<bool, std::string>> recordingCompletion;

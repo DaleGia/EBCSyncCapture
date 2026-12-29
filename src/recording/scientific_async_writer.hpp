@@ -117,6 +117,14 @@ public:
         return try_push(std::move(command));
     }
 
+    bool try_profile_revision(ProfileRevision revision) {
+        Command command;
+        command.type = CommandType::ProfileRevision;
+        command.bytes = sizeof(Command) + revision.json.capacity();
+        command.profile_revision = std::move(revision);
+        return try_push(std::move(command));
+    }
+
     bool try_window(MaterializedTriggerWindow window) {
         Command command;
         command.type = CommandType::Window;
@@ -242,6 +250,7 @@ private:
         SystemReceipt,
         Gnss,
         Pps,
+        ProfileRevision,
     };
 
     struct Command {
@@ -258,6 +267,7 @@ private:
         ScientificPpsAnchor pps;
         std::size_t bytes{0};
         std::optional<detection::Candidate> candidate;
+        ProfileRevision profile_revision;
         MaterializedTriggerWindow window;
         acquisition::EventBlockRef block;
     };
@@ -391,6 +401,9 @@ private:
 
     void process(const Command &command) {
         switch (command.type) {
+        case CommandType::ProfileRevision:
+            writer_->add_profile_revision(command.profile_revision);
+            break;
         case CommandType::BeginSegment:
             writer_->begin_segment(command.segment, command.first_time,
                                    command.second_time, command.first_source);

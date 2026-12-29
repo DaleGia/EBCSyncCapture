@@ -87,11 +87,14 @@ class TriggeredWindowRecorder final {
 public:
     TriggeredWindowRecorder(UnfilteredRingBuffer &ring,
                             TriggerWindowConfiguration configuration)
-        : ring_(ring), configuration_(configuration) {
-        if (configuration_.bin_us <= 0 || configuration_.segment_origin_us < 0 ||
-            configuration_.pre_trigger_us < 0 || configuration_.post_trigger_us < 0) {
+        : ring_(ring) { configure_future_triggers(configuration); }
+
+    void configure_future_triggers(TriggerWindowConfiguration configuration) {
+        if (configuration.bin_us <= 0 || configuration.segment_origin_us < 0 ||
+            configuration.pre_trigger_us < 0 || configuration.post_trigger_us < 0) {
             throw std::invalid_argument("invalid triggered recording configuration");
         }
+        configuration_ = configuration;
     }
 
     void trigger(std::uint64_t candidate_id, std::uint64_t segment,

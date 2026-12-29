@@ -1,4 +1,5 @@
 #pragma once
+#include "recording/profile_revision.hpp"
 
 #include "acquisition/event_block.hpp"
 #include "recording/hdf5_stream.hpp"
@@ -96,6 +97,10 @@ public:
             *file_, "processing/statistics", H5T_NATIVE_LLONG, 256);
         filter_configurations_ = std::make_unique<Table<std::int64_t, 2>>(
             *file_, "processing/filter_configuration/history", H5T_NATIVE_LLONG, 64);
+        profile_boundaries_ = std::make_unique<Table<std::int64_t, 4>>(
+            *file_, "processing/filter_configuration/boundaries", H5T_NATIVE_LLONG, 64);
+        file_->attr("/processing/filter_configuration", "boundary_columns",
+                    "segment camera_us first_source_index revision");
         candidates_ = std::make_unique<Table<std::int64_t, 8>>(
             *file_, "detections/candidates", H5T_NATIVE_LLONG, 256);
         ranges_ = std::make_unique<Table<std::int64_t, 5>>(
@@ -385,6 +390,19 @@ public:
                           json);
     }
 
+    void add_profile_revision(const ProfileRevision &change) {
+        const auto *segment = find_segment(change.segment);
+        if (!segment || change.boundary_us < 0 || change.first_source < segment->first_source)
+            throw std::invalid_argument("invalid profile boundary");
+        const auto delta = std::max<std::int64_t>(0, change.boundary_us - segment->origin_camera_us);
+        if (delta > std::numeric_limits<std::int64_t>::max() - segment->session_start_us)
+            throw std::overflow_error("profile boundary session timestamp overflow");
+        add_filter_configuration(segment->session_start_us + delta, to_i64(change.revision), change.json);
+        set_filter_configuration(change.json);
+        profile_boundaries_->add({to_i64(change.segment), change.boundary_us,
+                                  to_i64(change.first_source), to_i64(change.revision)});
+    }
+
     void append_empty_coverage(std::uint64_t segment, std::uint64_t source_index,
                                std::int64_t coverage_begin_us,
                                std::int64_t coverage_end_us) {
@@ -560,6 +578,7 @@ private:
     }
 
     void close_tables() {
+        profile_boundaries_->close();
         missing_coverage_->close();
         window_candidates_->close();
         windows_->close();
@@ -601,6 +620,7 @@ private:
     std::unique_ptr<Table<std::int64_t, 2>> camera_configurations_;
     std::unique_ptr<Table<std::int64_t, 8>> statistics_;
     std::unique_ptr<Table<std::int64_t, 2>> filter_configurations_;
+    std::unique_ptr<Table<std::int64_t, 4>> profile_boundaries_;
     std::unique_ptr<Table<std::int64_t, 8>> candidates_;
     std::unique_ptr<Table<std::int64_t, 5>> ranges_;
     std::unique_ptr<Table<std::int64_t, 9>> windows_;
