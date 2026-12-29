@@ -4,6 +4,7 @@
 #include "detection/spatiotemporal.hpp"
 #include "detection/meteor_tracker.hpp"
 #include "recording/triggered_windows.hpp"
+#include "performance/overload.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -27,6 +28,7 @@ public:
         std::function<void(const acquisition::EventBlockRef &)>;
     using SegmentEndSink =
         std::function<void(std::uint64_t, std::uint64_t)>;
+    using GapSink = std::function<void(const performance::DetectionGap &)>;
     using MeteorSink = std::function<void(const detection::MeteorTrack &)>;
     struct Settings {
         detection::Profile detector;
@@ -45,7 +47,7 @@ public:
                         WindowSink window_sink = {},
                         SegmentBeginSink segment_begin_sink = {},
                         SegmentEndSink segment_end_sink = {}, ProfileBoundary profile_boundary = {},
-                        bool meteor = false, MeteorSink meteor_sink = {})
+                        bool meteor = false, MeteorSink meteor_sink = {}, GapSink gap_sink = {})
         : ring_(history_us, maximum_ring_bytes),
           recorder_(ring_, recording::TriggerWindowConfiguration{
                                profile.bin_us, profile.bin_origin_us,
@@ -54,7 +56,7 @@ public:
           window_sink_(std::move(window_sink)),
           segment_begin_sink_(std::move(segment_begin_sink)),
           segment_end_sink_(std::move(segment_end_sink)),
-          meteor_sink_(std::move(meteor_sink)),
+          meteor_sink_(std::move(meteor_sink)), gap_sink_(std::move(gap_sink)),
           tracker_(meteor_config_, [this](const auto &track) {
               if (track.confirmed && meteor_sink_) meteor_sink_(track);
           }),
@@ -78,7 +80,7 @@ public:
     LiveSciencePipeline(const LiveSciencePipeline &) = delete;
     LiveSciencePipeline &operator=(const LiveSciencePipeline &) = delete;
 
-    void consume(const acquisition::EventBlockRef &block) {
+    void consume(const acquisition::EventBlockRef &block, bool skip_detection = false) {
         if (finished_ || !block) {
             throw std::logic_error(finished_ ? "science pipeline is finished" :
                                                 "null science block");
@@ -90,6 +92,7 @@ public:
             }
             // Finalize the old detector bin while its ring history is still
             // resident. Appending a new segment intentionally evicts that data.
+            flush_detection_gap();
             detector_.flush();
             tracker_.flush(detection::TrackTermination::SegmentEnd);
             emit(recorder_.terminate_segment(
@@ -112,7 +115,14 @@ public:
         segment_ = metadata.segment;
         have_segment_ = true;
         const bool retained = ring_.append(block);
-        detector_.consume(block);
+        if (skip_detection || continuous_fallback_) {
+            if (!pending_detection_gap_ && meteor_enabled_)
+                tracker_.flush(detection::TrackTermination::InputGap);
+            record_detection_skip(block);
+        } else {
+            flush_detection_gap();
+            detector_.consume(block);
+        }
         observed_end_exclusive_us_ = exclusive_after(
             metadata.software_coverage_end_us);
         last_source_index_exclusive_ = block->end_event_index();
@@ -141,6 +151,7 @@ public:
         if (reason == recording::WindowTermination::Complete) {
             throw std::invalid_argument("finish requires a terminal reason");
         }
+        flush_detection_gap();
         if (have_segment_) {
             detector_.flush();
             tracker_.flush();
@@ -150,6 +161,21 @@ public:
         }
         finished_ = true;
     }
+
+    void enable_continuous_fallback() {
+        if (continuous_fallback_) return;
+        // Keep the timing segment open. Finish already selected event slices
+        // before the caller begins copying whole subsequent source blocks.
+        if (have_segment_) {
+            detector_.flush();
+            tracker_.flush(detection::TrackTermination::InputGap);
+            emit(recorder_.terminate_segment(segment_, observed_end_exclusive_us_,
+                                              recording::WindowTermination::OverloadFallback));
+        }
+        continuous_fallback_ = true;
+    }
+
+    std::uint64_t skipped_detection_bins() const noexcept { return skipped_detection_bins_; }
 
     const detection::Metrics &detection_metrics() const noexcept {
         return detector_.metrics();
@@ -180,6 +206,38 @@ public:
     }
 
 private:
+    void record_detection_skip(const acquisition::EventBlockRef &block) {
+        const auto range = detector_.skip(block);
+        const auto &metadata = block->metadata();
+        if (pending_detection_gap_ &&
+            (pending_detection_gap_->segment != metadata.segment ||
+             pending_detection_gap_->end_source != metadata.first_event_index ||
+             (range && range->first > pending_detection_gap_->end_us))) {
+            flush_detection_gap();
+        }
+        if (range) {
+            const auto count = static_cast<std::uint64_t>(
+                (range->second - range->first) / detector_.profile().bin_us);
+            skipped_detection_bins_ += count;
+            if (!pending_detection_gap_) {
+                pending_detection_gap_ = performance::DetectionGap{metadata.segment,
+                    range->first, range->second, metadata.first_event_index,
+                    block->end_event_index(), count};
+            } else {
+                pending_detection_gap_->end_us = range->second;
+                pending_detection_gap_->bins += count;
+            }
+        }
+        if (pending_detection_gap_)
+            pending_detection_gap_->end_source = block->end_event_index();
+    }
+
+    void flush_detection_gap() {
+        if (!pending_detection_gap_) return;
+        if (gap_sink_) gap_sink_(*pending_detection_gap_);
+        pending_detection_gap_.reset();
+    }
+
     static std::int64_t exclusive_after(std::int64_t inclusive) {
         if (inclusive < 0 || inclusive == std::numeric_limits<std::int64_t>::max()) {
             throw std::overflow_error("invalid science coverage endpoint");
@@ -254,6 +312,10 @@ private:
     SegmentBeginSink segment_begin_sink_;
     SegmentEndSink segment_end_sink_;
     MeteorSink meteor_sink_;
+    GapSink gap_sink_;
+    std::optional<performance::DetectionGap> pending_detection_gap_;
+    std::uint64_t skipped_detection_bins_{0};
+    bool continuous_fallback_{false};
     detection::MeteorTrackerConfig meteor_config_;
     detection::MeteorTracker tracker_;
     std::vector<detection::Candidate> meteor_candidates_;

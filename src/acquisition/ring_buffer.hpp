@@ -238,8 +238,12 @@ public:
         std::int64_t history = 0;
         if (!blocks_.empty() && blocks_.front()->metadata().segment ==
                                     blocks_.back()->metadata().segment) {
-            history = blocks_.back()->metadata().software_coverage_end_us -
-                      blocks_.front()->metadata().software_coverage_begin_us;
+            const auto &first = blocks_.front()->metadata();
+            const auto last = blocks_.back()->metadata().software_coverage_end_us;
+            auto contiguous_begin = first.software_coverage_begin_us;
+            if (!gaps_.empty() && gaps_.back().segment == first.segment)
+                contiguous_begin = std::max(contiguous_begin, gaps_.back().last_camera_us);
+            history = std::max<std::int64_t>(0, last - contiguous_begin);
         }
         return {blocks_.size(), retained_bytes_, pin_usage.first, pin_usage.second,
                 retained_bytes_ + pin_usage.second, high_water_bytes_, history,
@@ -319,15 +323,16 @@ private:
                 block->metadata().first_event_index < previous_end_event_index_) {
                 throw std::invalid_argument("out-of-order event block segment");
             }
+            while (!blocks_.empty()) {
+                evict_front_locked();
+            }
+            gaps_.clear();
             if (block->metadata().first_event_index > previous_end_event_index_) {
                 remember_gap({block->metadata().segment,
                                  previous_end_event_index_,
                                  block->metadata().first_event_index - previous_end_event_index_,
                                  block->first_camera_us(),
                                  block->first_camera_us()});
-            }
-            while (!blocks_.empty()) {
-                evict_front_locked();
             }
             return;
         }

@@ -13,12 +13,15 @@ import numpy as np
 from scientific import ScientificRecording
 
 
-def bounded_run(args):
+def bounded_run(args, *, include_stderr=False):
     def limit_file_size():
         resource.setrlimit(resource.RLIMIT_FSIZE, (128 << 20, 128 << 20))
 
-    return subprocess.run(args, check=True, text=True, capture_output=True,
-                          timeout=30, preexec_fn=limit_file_size).stdout
+    result = subprocess.run(args, text=True, capture_output=True,
+                            timeout=30, preexec_fn=limit_file_size)
+    if result.returncode:
+        raise RuntimeError(f"{args[0]} exited with {result.returncode}\n{result.stderr}\n{result.stdout}")
+    return result.stdout + result.stderr if include_stderr else result.stdout
 
 
 def events(path):
@@ -40,6 +43,19 @@ def check_raw(root, benchmark):
     return path, proof, directory / "detection_configuration.json"
 
 
+def write_validation_profile(base, profile_path):
+    raw_profile = json.loads(base.read_text())
+    profile = raw_profile.get("profile", raw_profile)
+    profile.update(id="mode-validation", name="Mode validation", builtin=False)
+    # The independent RAW writer starts after streaming. Delay detection
+    # until the RAW and HDF5 writers are both active.
+    profile["detection"].update(bin_origin_us=250_000, bin_us=20_000, spatial_radius_px=8,
+        cluster_radius_px=8, temporal_radius_us=50_000, minimum_neighbours=1, minimum_unique_pixels=2,
+        minimum_cluster_events=2, polarity="both")
+    profile["recording"].update(pre_trigger_us=0, post_trigger_us=0)
+    profile_path.write_text(json.dumps(profile))
+
+
 def run(app, bench, parent):
     with tempfile.TemporaryDirectory(dir=parent, prefix="ebc-modes-") as temporary:
         root = Path(temporary)
@@ -58,17 +74,8 @@ def run(app, bench, parent):
         _, proof, base = check_raw(raw_only, bench)
         print(f"RAW only: {proof['events']} tuples independently replayed", flush=True)
 
-        raw_profile = json.loads(base.read_text())
-        profile = raw_profile.get("profile", raw_profile)
-        profile.update(id="mode-validation", name="Mode validation", builtin=False)
-        # The independent RAW writer starts after streaming. Delay detection
-        # until the RAW and HDF5 writers are both active.
-        profile["detection"].update(bin_origin_us=250_000, bin_us=20_000, spatial_radius_px=8,
-            cluster_radius_px=8, temporal_radius_us=50_000, minimum_neighbours=1, minimum_unique_pixels=2,
-            minimum_cluster_events=2, polarity="both")
-        profile["recording"].update(pre_trigger_us=0, post_trigger_us=0)
         profile_path = root / "mode-profile.json"
-        profile_path.write_text(json.dumps(profile))
+        write_validation_profile(base, profile_path)
 
         continuous = root / "continuous.h5"
         status = capture("--continuous-hdf5", continuous, "--hdf5-compression", "6")

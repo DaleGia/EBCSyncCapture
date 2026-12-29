@@ -1,0 +1,145 @@
+# Acquisition performance and overload
+
+The Capture window shows a persistent status strip with warning level,
+recording integrity, input rate, same-segment processing lag and software
+drops. The Performance window adds processed and written rates, recording
+lag, queue age and peak usage, available history, process CPU and resident
+RAM, output throughput, disk space and estimated duration, skipped detection
+bins and missed PPS. The strip and the failure state remain visible with
+preview disabled. In simultaneous recording, the written event rate and
+recording lag refer to HDF5. Disk throughput combines the two outputs and
+uses file growth and payload writes to the operating system as an estimate.
+Storage time remaining is estimated from the current rate and available space.
+The transport loss status is unknown on the current camera interface.
+
+Performance sampling and actuation run every 200 ms on a worker independent
+of NanoGUI rendering. Warning and rate samples have bounded storage. Processing
+lag uses the latest received minus the latest processed camera timestamp
+within a timing segment. Recording lag is only meaningful while recording
+data continuously. In triggered mode, gaps between written windows are
+expected, so warnings use the age of queued and in-flight writes. An SDK RAW
+buffer heartbeat distinguishes no recent input from a quiet CD stream with
+no detector backlog. Missed PPS reflects the timing model's observed pulse
+gaps for the current segment. It is unavailable as a physical validation on
+the current setup.
+
+## Configuration
+
+Pass `--performance-config FILE.json` when launching EBCSyncCapture.
+This example gives the defaults.
+
+```json
+{
+  "policy": "preserve",
+  "lag_threshold_us": [50000, 250000, 1000000],
+  "queue_threshold": [0.50, 0.75, 0.90],
+  "recovery_samples": 3
+}
+```
+
+Warnings use the worst threshold reached by stage lag, queue age, queue
+bytes, command counts or pool usage. A threatened history, stalled input,
+software rejection, low disk space or writer failure can raise a higher
+warning. Recovery needs the configured number of lower-pressure samples.
+Preview generation is suspended under pressure and resumes after recovery.
+The optional detail panel refreshes more slowly while preview is suspended.
+Scientific diagnostic and integrity counters continue during shedding.
+
+- **Preserve** keeps detection enabled while shedding preview. When science
+  backlog remains critical and the triggered HDF5 writer has space and queue
+  headroom, it finalizes pending triggered windows and appends all subsequent
+  original source blocks continuously within the existing timing segment.
+  This mode change lasts for the rest of the observation. A low-space or
+  slow-disk condition alone does not start continuous fallback.
+- **Realtime** bypasses detection for the oldest backlogged blocks while
+  continuing to maintain the unfiltered ring and any already selected event
+  windows. It discards touched detector bins and suppresses repeated
+  timestamps in a skipped bin after resumption. Skipped bins and incomplete
+  coverage are recorded explicitly. Continuous recording still receives
+  every original block that reaches the worker.
+- **Adaptive bias** has a separate controller gate. It accepts an explicitly
+  enabled overload target only in Auto Track and caps the target at the
+  observer's requested rate. Manual, Auto Tune and Locked do not use the
+  override. The controller was verified with simulated hardware. Connecting
+  it to live overload control awaits the calibrated live Auto Track path in
+  issue #13. The live performance policies do not change camera bias settings.
+
+Failed HDF5 outputs stay under their partial name. After a terminal write
+failure, the detector and acquisition workers can continue without feeding
+the failed output. Native RAW continues through its separate writer.
+Preview or detection shedding is tracked independently of measured loss on
+the acquisition path.
+
+## HDF5 audit
+
+`ScientificRecording.overload_audit()` reads two optional tables. Older
+files without these tables remain readable.
+
+- `performance/overload_changes` stores timing segment, camera timestamp,
+  source index, receipt monotonic time, policy, action and cause.
+  Policy codes 0 and 1 are preserve and realtime. Action codes 0, 1 and 2
+  are resume detection, skip detection and switch to continuous. Cause
+  code 1 identifies a science backlog. Action codes apply from the recorded
+  source index onward. Ordinary warning and preview transitions are logged
+  to the application's diagnostic stream.
+- `performance/detection_gaps` stores segment, half-open camera-time bin
+  range, half-open intentionally bypassed source-index range and unique bin
+  count. Time endpoints include whole affected bins. A skipped detection
+  range is independent of which original events are stored. A prior trigger
+  can include the events in a skipped bin.
+- Trigger-window termination code 4 identifies a pending window finalized
+  when continuous fallback started. Full-sensor events following the
+  fallback boundary are recorded directly in the event stream. The
+  observation metadata records the selected policy and thresholds.
+
+## Validation
+
+The deterministic tests use production queue, detector, clock and policy
+classes with simulated CPU pressure, writer age, a missing PPS edge,
+reset-separated timestamps, slow consumers and depleted history. They
+compare skipped ranges across repeated timestamps and resets, verify that
+already selected windows retain the original events during detection shedding,
+and verify that continuous fallback switches at a source boundary without
+reopening the timing segment. Controller tests verify opt-in, the override
+ceiling, and zero writes in Manual and Locked modes. The transport-only
+deterministic rate benchmark is in [Event transport](EVENT_TRANSPORT.md).
+
+The separately invoked camera validation uses a deliberately permissive
+profile, shortened 20/50/150 ms warning thresholds, and the covered-sensor rate. The test script limits every
+file to 128 MiB and uses a temporary directory. The optional fault flags
+require a bounded application run. They apply one delay on the requested
+worker and are recorded in the HDF5 observation metadata.
+
+```sh
+python offline/validate_live_overload.py \
+  BUILD/EBCSyncCapture BUILD/ebc_storage_bench --temp-parent BUILD
+```
+
+For the full-disk variant, use a private mount namespace containing an
+empty 4 MiB tmpfs and pass its mount path as `--enospc-mount PATH`. The
+test waits for the live HDF5 partial file and fills the filesystem with
+a competing allocation. The covered-camera run reported a failure transition
+with preview disabled, exited with an error and retained the partial output.
+A separate live RAW run on the same private volume also reported failure
+with preview disabled and retained a partial observation without a verification
+certificate. Run regular and full-disk camera checks sequentially.
+
+| Covered-camera test | Peak sampled processing lag | Peak occupied event pool | Exact HDF5 recovery |
+| --- | ---: | ---: | --- |
+| Preserve, 900 ms science stall, preview enabled | 708 ms | 20.19 MB | 734,315 tuples against simultaneous RAW |
+| Realtime, 900 ms science stall, preview disabled | 708 ms | 20.02 MB | 322,116 tuples against simultaneous RAW |
+| Continuous, 700 ms write stall, preview disabled | 0 ms | Measured by the run summary | 708,598 contiguous source indices |
+
+Preserve recorded 116 skipped detector bins in one range during
+continuous fallback. Realtime recorded 52 skipped bins in eight ranges and
+recovered without changing mode. The two simultaneous RAW tests matched
+every event tuple and source index against the independent decoded reference
+using HDF5 window and overload metadata to derive the expected selection.
+Both science stalls recovered with no source-pool or science-queue rejects,
+and at least two seconds of contiguous history were retained at shutdown.
+The callback p99 was in the ≤32 µs bucket in both runs. The write stall
+raised a warning while the science worker remained caught up. These are
+covered-camera and fault-injection measurements.
+
+Final automated checks passed 23/23 in Release, 7/7 under focused
+ASan/UBSan and 3/3 under focused TSan.

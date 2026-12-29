@@ -142,5 +142,51 @@ int main() {
                                                    "end:1:5"}),
             "segment lifecycle brackets reset windows in writer order");
 
+    {
+        std::vector<ebc::performance::DetectionGap> gaps;
+        std::vector<MaterializedTriggerWindow> selected;
+        LiveSciencePipeline skip(
+            2'000, 1 << 20, profile(), 0, 200, {},
+            [&](auto &&window) { selected.push_back(std::move(window)); },
+            {}, {}, {}, false, {}, [&](const auto &gap) { gaps.push_back(gap); });
+        skip.consume(block(0, 0, 0, 0, 50,
+            {{10, 0, 0, 1}, {11, 1, 0, 1}, {12, 0, 1, 1}, {13, 1, 1, 1}}));
+        skip.consume(block(0, 1, 4, 50, 210, {{100, 7, 7, 0}, {205, 6, 6, 0}}), true);
+        skip.consume(block(0, 2, 6, 210, 280, {{220, 6, 7, 0}}), true);
+        skip.consume(block(0, 3, 7, 280, 310, {{280, 7, 5, 0}, {310, 7, 7, 0}}));
+        require(gaps.size() == 1 && gaps[0].begin_us == 100 && gaps[0].end_us == 300 &&
+                    gaps[0].first_source == 4 && gaps[0].end_source == 7 &&
+                    gaps[0].bins == 2 && skip.skipped_detection_bins() == 2,
+                "skipped bin ranges merge across callbacks without counting a bin twice");
+        require(selected.size() == 1 && selected[0].software_coverage_complete &&
+                    selected[0].event_count() == 8,
+                "active trigger recovers original events inside detection coverage gaps");
+        skip.consume(block(1, 0, 9, 0, 99, {{1, 0, 0, 0}}), true);
+        skip.finish();
+        require(gaps.size() == 2 && gaps[1].segment == 1 && gaps[1].begin_us == 0 &&
+                    gaps[1].end_us == 100 && gaps[1].first_source == 9,
+                "detector shedding resets the bin range across timestamp segments");
+    }
+
+    {
+        std::vector<MaterializedTriggerWindow> selected;
+        std::vector<std::uint64_t> ended;
+        LiveSciencePipeline fallback(
+            2'000, 1 << 20, profile(), 0, 200, {},
+            [&](auto &&window) { selected.push_back(std::move(window)); }, {},
+            [&](auto, auto last) { ended.push_back(last); });
+        fallback.consume(block(0, 0, 0, 100, 199,
+            {{100, 0, 0, 1}, {101, 1, 0, 1}, {102, 0, 1, 1}, {103, 1, 1, 1}}));
+        fallback.enable_continuous_fallback();
+        require(selected.size() == 1 && selected[0].last_source_index_exclusive == 4 &&
+                    selected[0].termination == WindowTermination::OverloadFallback && ended.empty(),
+                "fallback flushes existing windows without reopening or ending the timing segment");
+        fallback.consume(block(0, 1, 4, 199, 210, {{200, 0, 0, 1}}));
+        fallback.finish();
+        require(selected.size() == 1 && ended == std::vector<std::uint64_t>{5} &&
+                    fallback.skipped_detection_bins() == 1,
+                "fallback advances the source range with no new triggered windows");
+    }
+
     return EXIT_SUCCESS;
 }

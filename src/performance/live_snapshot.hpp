@@ -1,0 +1,40 @@
+#pragma once
+
+#include "acquisition/bounded_queue.hpp"
+#include "acquisition/event_block_pool.hpp"
+#include "acquisition/ring_buffer.hpp"
+#include "performance/overload.hpp"
+
+#include <chrono>
+
+namespace ebc::performance {
+
+struct LiveConfig {
+    Config monitor;
+    OverloadPolicy policy{OverloadPolicy::Preserve};
+};
+
+struct ValidationStalls {
+    std::chrono::milliseconds science{0};
+    std::chrono::milliseconds writer{0};
+};
+
+struct LiveSnapshot {
+    Snapshot metrics;
+    acquisition::PoolMetrics pool;
+    acquisition::RingMetrics history;
+    acquisition::QueueMetrics preview;
+    acquisition::QueueMetrics science;
+    QueueSample hdf5;
+    QueueSample raw;
+    double process_cpu_percent{0};
+    std::uint64_t rss_bytes{0};
+    double disk_bytes_per_second{0};
+    std::optional<std::uintmax_t> disk_available;
+    std::optional<double> seconds_remaining;
+    bool preview_shed{false};
+    bool realtime_skip{false};
+    bool continuous_fallback{false};
+};
+
+} // namespace ebc::performance

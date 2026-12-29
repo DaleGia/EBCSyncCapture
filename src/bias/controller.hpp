@@ -109,6 +109,7 @@ struct Config {
     std::size_t minimum_robust_samples{3};
     std::size_t autotune_stable_updates{5};
     std::size_t unreachable_updates{8};
+    bool allow_overload_target{false};
 };
 
 struct Sample {
@@ -188,16 +189,18 @@ public:
         output.mode = mode_;
         output.automatic_eligible = eligible_;
         output.requested_total_target_eps = config_.total_target_eps;
-        output.effective_total_target_eps =
-            sample.overload_target_active ? sample.overload_total_target_eps
-                                          : config_.total_target_eps;
-
-        if (sample.overload_target_active &&
+        output.effective_total_target_eps = config_.total_target_eps;
+        const bool adapt_to_overload = config_.allow_overload_target &&
+            mode_ == Mode::AutoTrack && sample.overload_target_active;
+        if (adapt_to_overload &&
             (!std::isfinite(sample.overload_total_target_eps) ||
              sample.overload_total_target_eps <= 0.0)) {
             inhibit(output, "invalid_overload_target");
             return output;
         }
+
+        if (adapt_to_overload) output.effective_total_target_eps =
+            std::min(config_.total_target_eps, sample.overload_total_target_eps);
 
         if (sample.monotonic_ns <= 0 || !std::isfinite(sample.interval_s) ||
             sample.interval_s <= 0.0 || sample.interval_s > config_.stale_after_s) {

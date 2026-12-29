@@ -1,5 +1,6 @@
 #include "PPSSync.hpp"
 #include "acquisition/lifecycle.hpp"
+#include "performance/monitor.hpp"
 
 #include <cstdlib>
 #include <set>
@@ -92,6 +93,12 @@ int main() {
 
     const auto duplicate = sync.observeRisingEdge(8'000'007, 13'100'000'000LL);
     require(!duplicate.edgeAccepted && duplicate.duplicateEdge, "duplicate camera edge rejected");
+
+    const auto missed = sync.observeRisingEdge(10'000'011, 15'000'000'000LL);
+    ebc::performance::Monitor dashboard;
+    dashboard.set_integrity_counters(0, 0, missed.missedPulses);
+    require(missed.edgeAccepted && dashboard.sample(15'000'000'000LL).missed_pps_pulses == 1,
+            "a missing physical edge is counted in the simulated live monitor");
 
     sync.startSegment(8);
     const auto reset = sync.latest();

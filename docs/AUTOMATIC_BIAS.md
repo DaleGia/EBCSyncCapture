@@ -56,7 +56,10 @@ Every due iteration returns a diagnostic record containing raw and robust
 rates, requested and effective targets, errors, P/I/D terms, requested values,
 hardware readbacks, inhibition, saturation, rollback, and unreachable-target
 state. An overload policy may supply a temporary effective total target, which
-is recorded separately from the observer's requested target.
+is recorded separately from the observer's requested target. The override
+requires `allow_overload_target` in the controller configuration and Auto
+Track mode. It can lower the effective target to the supplied rate. The
+live overload monitor awaits the calibrated live Auto Track connection.
 
 Writes are bounded to the recommended ranges. Both values are read before a
 paired update and every write is immediately read back. If either write or

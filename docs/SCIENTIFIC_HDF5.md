@@ -182,6 +182,11 @@ for block in ScientificRecording("observation.h5").blocks():
     valid = block["utc_valid"]
 ```
 
+The optional `performance` group records overload mode boundaries and
+skipped detection-bin ranges. The Python method `overload_audit()` exposes
+both tables. See [Performance and overload](PERFORMANCE.md) for the field
+definitions and fallback validation.
+
 The reader rejects an unknown schema, a non-complete file, and a missing
 required hierarchy. A final name that is absent while its `.partial` name is
 present is reported as an incomplete recording.

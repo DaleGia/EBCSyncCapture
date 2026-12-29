@@ -4,7 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
+
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -43,12 +43,16 @@ struct QueueSample {
     std::size_t capacity_bytes{0};
     std::size_t high_water_bytes{0};
     std::optional<std::int64_t> oldest_receipt_monotonic_ns;
+    std::size_t commands{0};
+    std::size_t command_capacity{0};
+    std::size_t high_water_commands{0};
 };
 
 struct Snapshot {
     double incoming_events_per_second{0.0};
     double processed_events_per_second{0.0};
     double written_events_per_second{0.0};
+    std::optional<StageSample> latest_received;
     std::optional<std::int64_t> processing_lag_us;
     std::optional<std::int64_t> recording_lag_us;
     std::optional<std::int64_t> oldest_queue_age_ns;
@@ -73,6 +77,7 @@ public:
         if (config_.lag_threshold_us[0] <= 0 ||
             config_.lag_threshold_us[0] >= config_.lag_threshold_us[1] ||
             config_.lag_threshold_us[1] >= config_.lag_threshold_us[2] ||
+            config_.lag_threshold_us[2] > std::numeric_limits<std::int64_t>::max() / 1000 ||
             config_.queue_threshold[0] <= 0.0 ||
             config_.queue_threshold[0] >= config_.queue_threshold[1] ||
             config_.queue_threshold[1] >= config_.queue_threshold[2] ||
@@ -98,16 +103,19 @@ public:
             }
         }
         state.latest = sample;
-        state.window.push_back({sample.monotonic_ns, sample.total_events});
-        while (state.window.size() > 2 &&
-               state.window[1].monotonic_ns <= sample.monotonic_ns - config_.rate_window_ns) {
-            state.window.pop_front();
+        const auto period = std::max<std::int64_t>(1, config_.rate_window_ns / 100);
+        if (!state.size || sample.monotonic_ns - state.window[state.head].monotonic_ns >= period) {
+            state.head = (state.head + 1) % state.window.size();
+            state.window[state.head] = {sample.monotonic_ns, sample.total_events};
+            state.size = std::min(state.size + 1, state.window.size());
         }
     }
 
     void set_queue(std::size_t queue_index, QueueSample sample) {
         if (queue_index >= queues_.size() || sample.capacity_bytes == 0 ||
             sample.used_bytes > sample.capacity_bytes ||
+            sample.commands > sample.high_water_commands ||
+            sample.high_water_commands > sample.command_capacity ||
             sample.high_water_bytes < sample.used_bytes ||
             sample.high_water_bytes > sample.capacity_bytes ||
             (sample.oldest_receipt_monotonic_ns &&
@@ -141,9 +149,24 @@ public:
         transport_dropped_events_ = dropped_events;
     }
 
+    void set_stream_heartbeat(std::int64_t monotonic_ns) {
+        std::lock_guard<std::mutex> guard(mutex_);
+        stream_heartbeat_ = monotonic_ns;
+    }
+
     void set_stream_expected(bool expected) {
         std::lock_guard<std::mutex> guard(mutex_);
         stream_expected_ = expected;
+    }
+
+    void reset_written() {
+        std::lock_guard<std::mutex> guard(mutex_);
+        stages_[index(Stage::Written)] = {};
+    }
+
+    void set_low_storage(bool low) {
+        std::lock_guard<std::mutex> guard(mutex_);
+        low_storage_ = low;
     }
 
     void set_recording_state(bool active, bool writer_failed) {
@@ -158,9 +181,9 @@ public:
         }
         std::lock_guard<std::mutex> guard(mutex_);
         Snapshot result;
-        result.incoming_events_per_second = rate_locked(stages_[index(Stage::Received)]);
-        result.processed_events_per_second = rate_locked(stages_[index(Stage::Processed)]);
-        result.written_events_per_second = rate_locked(stages_[index(Stage::Written)]);
+        result.incoming_events_per_second = rate_locked(stages_[index(Stage::Received)], now_monotonic_ns);
+        result.processed_events_per_second = rate_locked(stages_[index(Stage::Processed)], now_monotonic_ns);
+        result.written_events_per_second = rate_locked(stages_[index(Stage::Written)], now_monotonic_ns);
         result.processing_lag_us = lag_locked(Stage::Received, Stage::Processed);
         result.recording_lag_us = lag_locked(Stage::Received, Stage::Written);
         for (const auto &queue : queues_) {
@@ -170,6 +193,9 @@ public:
             result.maximum_queue_fill =
                 std::max(result.maximum_queue_fill,
                          static_cast<double>(queue->used_bytes) / queue->capacity_bytes);
+            if (queue->command_capacity)
+                result.maximum_queue_fill = std::max(result.maximum_queue_fill,
+                    static_cast<double>(queue->commands) / queue->command_capacity);
             if (queue->oldest_receipt_monotonic_ns) {
                 const auto age = std::max<std::int64_t>(
                     0, now_monotonic_ns - *queue->oldest_receipt_monotonic_ns);
@@ -192,15 +218,16 @@ public:
                                            : TransportLossStatus::LossReported);
 
         const auto &received = stages_[index(Stage::Received)].latest;
-        result.stream_stalled =
-            stream_expected_ &&
-            (!received || now_monotonic_ns - received->monotonic_ns > config_.stream_stall_ns);
+        const auto heartbeat = std::max(stream_heartbeat_,
+            received ? received->monotonic_ns : std::int64_t{-1});
+        result.stream_stalled = stream_expected_ &&
+            (heartbeat < 0 || now_monotonic_ns - heartbeat > config_.stream_stall_ns);
+        result.latest_received = received;
         const auto &processed = stages_[index(Stage::Processed)].latest;
         result.detector_idle = !result.stream_stalled && received && processed &&
                                received->segment == processed->segment &&
                                received->camera_us == processed->camera_us &&
-                               received->total_events == processed->total_events &&
-                               queues_idle_locked();
+                               (!queues_[1] || queues_[1]->used_bytes == 0);
 
         const auto requested_warning = requested_warning_locked(result);
         result.warning = update_warning_locked(requested_warning);
@@ -215,24 +242,28 @@ private:
     };
     struct StageState {
         std::optional<StageSample> latest;
-        std::deque<RatePoint> window;
+        std::array<RatePoint, 102> window{};
+        std::size_t head{0};
+        std::size_t size{0};
     };
 
     static constexpr std::size_t index(Stage stage) {
         return static_cast<std::size_t>(stage);
     }
 
-    double rate_locked(const StageState &state) const {
-        if (state.window.size() < 2) {
+    double rate_locked(const StageState &state, std::int64_t now) const {
+        if (!state.size || !state.latest || now - state.latest->monotonic_ns >= config_.rate_window_ns)
             return 0.0;
+        const auto cutoff = now - config_.rate_window_ns;
+        auto position = state.head;
+        for (std::size_t seen = 1; seen < state.size &&
+             state.window[position].monotonic_ns > cutoff; ++seen) {
+            position = (position + state.window.size() - 1) % state.window.size();
         }
-        const auto elapsed = state.window.back().monotonic_ns -
-                             state.window.front().monotonic_ns;
-        if (elapsed <= 0) {
-            return 0.0;
-        }
-        return static_cast<double>(state.window.back().total_events -
-                                   state.window.front().total_events) *
+        const auto &first = state.window[position];
+        const auto elapsed = std::max(state.latest->monotonic_ns, now) - first.monotonic_ns;
+        if (elapsed <= 0) return 0.0;
+        return static_cast<double>(state.latest->total_events - first.total_events) *
                1'000'000'000.0 / static_cast<double>(elapsed);
     }
 
@@ -243,12 +274,6 @@ private:
             return std::nullopt;
         }
         return std::max<std::int64_t>(0, a->camera_us - b->camera_us);
-    }
-
-    bool queues_idle_locked() const {
-        return std::all_of(queues_.begin(), queues_.end(), [](const auto &queue) {
-            return !queue || queue->used_bytes == 0;
-        });
     }
 
     WarningLevel requested_warning_locked(const Snapshot &snapshot) const {
@@ -264,7 +289,8 @@ private:
             }
         };
         consider_lag(snapshot.processing_lag_us);
-        consider_lag(snapshot.recording_lag_us);
+        // Triggered recordings intentionally have unwritten time intervals.
+        // The age of commands in the writer queue measures disk pressure.
         if (snapshot.oldest_queue_age_ns) {
             for (std::size_t threshold = 0; threshold < 3; ++threshold) {
                 if (*snapshot.oldest_queue_age_ns >=
@@ -278,7 +304,7 @@ private:
                 level = std::max(level, static_cast<int>(threshold + 1));
             }
         }
-        if (snapshot.history_threatened || snapshot.stream_stalled || writer_failed_ ||
+        if (snapshot.history_threatened || snapshot.stream_stalled || writer_failed_ || low_storage_ ||
             software_dropped_events_ > 0 ||
             snapshot.transport_loss == TransportLossStatus::LossReported) {
             level = static_cast<int>(WarningLevel::Critical);
@@ -316,7 +342,7 @@ private:
     Config config_;
     mutable std::mutex mutex_;
     std::array<StageState, 3> stages_;
-    std::array<std::optional<QueueSample>, 3> queues_;
+    std::array<std::optional<QueueSample>, 5> queues_;
     std::int64_t retained_history_us_{0};
     std::int64_t required_history_us_{0};
     std::uint64_t software_dropped_events_{0};
@@ -324,8 +350,10 @@ private:
     std::uint64_t missed_pps_pulses_{0};
     std::optional<std::uint64_t> transport_dropped_events_;
     bool stream_expected_{false};
+    std::int64_t stream_heartbeat_{-1};
     bool recording_active_{false};
     bool writer_failed_{false};
+    bool low_storage_{false};
     WarningLevel warning_{WarningLevel::Normal};
     std::size_t recovery_count_{0};
 };

@@ -254,6 +254,7 @@ int main() {
         MockHardware hardware(50);
         auto config = fast_config();
         config.minimum_robust_samples = 1;
+        config.allow_overload_target = true;
         Controller controller(hardware, config);
         controller.set_mode(Mode::AutoTrack);
         auto disconnected = make_sample(100'000'001, 2'000'000.0);
@@ -267,6 +268,31 @@ int main() {
                     overload_diagnostic.requested_total_target_eps == 1'000'000.0 &&
                     overload_diagnostic.effective_total_target_eps == 500'000.0,
                 "disconnect inhibits control and overload targets remain auditable");
+    }
+
+    {
+        MockHardware hardware(50);
+        auto config = fast_config();
+        config.minimum_robust_samples = 1;
+        auto sample = make_sample(100'000'001, 1'000'000.0);
+        sample.overload_target_active = true;
+        sample.overload_total_target_eps = 500'000.0;
+        Controller ordinary(hardware, config);
+        ordinary.set_mode(Mode::AutoTrack);
+        require(ordinary.update(sample).effective_total_target_eps == 1'000'000.0 &&
+                    hardware.writes == 0, "automatic mode requires overload opt-in");
+        config.allow_overload_target = true;
+        Controller opted_in(hardware, config);
+        opted_in.set_mode(Mode::Locked);
+        require(opted_in.update(sample).effective_total_target_eps == 1'000'000.0 &&
+                    hardware.writes == 0, "overload cannot alter locked bias settings");
+        opted_in.set_mode(Mode::Manual);
+        require(opted_in.update(sample).effective_total_target_eps == 1'000'000.0 &&
+                    hardware.writes == 0, "overload cannot alter manual bias settings");
+        opted_in.set_mode(Mode::AutoTrack);
+        sample.overload_total_target_eps = 2'000'000.0;
+        require(opted_in.update(sample).effective_total_target_eps == 1'000'000.0 &&
+                    hardware.writes == 0, "overload cannot raise the requested event-rate target");
     }
 
     {

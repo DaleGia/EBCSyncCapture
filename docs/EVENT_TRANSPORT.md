@@ -48,7 +48,7 @@ On the covered IDS UE-39B0XCP with preview active, the six-second live run
 received 402,420 events in 1,982 callbacks. Mean measured CD callback duration
 was 10.4 µs, the 99th percentile fell in the ≤32 µs bucket, and the maximum
 was 33.3 µs. Peak occupied event pool storage was 7.38 MB. At shutdown the ring
-held 2,003,990 µs; there were no pool, preview, science or history rejections.
+held 2,003,990 µs with no pool, preview, science or history rejections.
 The hardware did not supply an independent sensor or USB loss counter.
 
 `offline/validate_recording_modes.py` checked all five recording modes and

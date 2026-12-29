@@ -5,6 +5,9 @@
 #include "recording/triggered_windows.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -36,6 +39,9 @@ struct ScientificWriterMetrics {
     bool closed{false};
     bool failed{false};
     bool finalized{false};
+    std::optional<std::int64_t> oldest_monotonic_ns;
+    std::optional<performance::StageSample> last_written;
+    std::size_t in_flight_bytes{0};
 };
 
 struct ScientificWriterInitialMetadata {
@@ -74,8 +80,10 @@ public:
     ScientificAsyncWriter(const std::filesystem::path &path, std::uint16_t width,
                           std::uint16_t height, std::size_t maximum_commands,
                           std::size_t maximum_bytes, int compression = 1,
-                          ScientificWriterInitialMetadata metadata = {})
+                          ScientificWriterInitialMetadata metadata = {},
+                          std::chrono::milliseconds writer_test_stall = {})
         : maximum_commands_(maximum_commands), maximum_bytes_(maximum_bytes),
+          writer_test_stall_(writer_test_stall),
           writer_(make_writer(path, width, height, maximum_commands,
                               maximum_bytes, compression, std::move(metadata))) {
         worker_ = std::thread([this] { worker_loop(); });
@@ -94,6 +102,22 @@ public:
             abort("scientific writer destroyed without explicit close");
         }
         close();
+    }
+
+    bool try_detection_gap(const performance::DetectionGap &gap) {
+        Command command;
+        command.type = CommandType::DetectionGap;
+        command.detection_gap = gap;
+        command.bytes = sizeof(Command);
+        return try_push(std::move(command));
+    }
+
+    bool try_overload_change(std::array<std::int64_t, 7> fields) {
+        Command command;
+        command.type = CommandType::OverloadChange;
+        command.overload_change = fields;
+        command.bytes = sizeof(Command);
+        return try_push(std::move(command));
     }
 
     bool try_begin_segment(std::uint64_t segment, std::int64_t origin_camera_us,
@@ -245,11 +269,14 @@ public:
         condition_.notify_all();
     }
 
+    bool failed() const noexcept { return failed_.load(std::memory_order_acquire); }
+
     ScientificWriterMetrics metrics() const {
         std::lock_guard<std::mutex> guard(mutex_);
         return {queue_.size(), bytes_, high_water_commands_, high_water_bytes_,
                 accepted_commands_, rejected_commands_, accepted_events_,
-                rejected_events_, written_events_, closed_, failed_, finalized_};
+                rejected_events_, written_events_, closed_, failed_, finalized_,
+                oldest_locked(), last_written_, in_flight_bytes_};
     }
 
     std::string error() const {
@@ -259,6 +286,8 @@ public:
 
 private:
     enum class CommandType {
+        DetectionGap,
+        OverloadChange,
         BeginSegment,
         Candidate,
         Window,
@@ -274,6 +303,9 @@ private:
     };
 
     struct Command {
+        std::int64_t queued_ns{0};
+        performance::DetectionGap detection_gap{};
+        std::array<std::int64_t, 7> overload_change{};
         CommandType type{CommandType::BeginSegment};
         std::uint64_t segment{0};
         std::int64_t first_time{0};
@@ -339,6 +371,17 @@ private:
         return bytes;
     }
 
+    static std::int64_t steady_ns() {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
+    std::optional<std::int64_t> oldest_locked() const {
+        if (in_flight_ns_) return in_flight_ns_;
+        if (!queue_.empty()) return queue_.front().queued_ns;
+        return std::nullopt;
+    }
+
     bool try_push(Command command) {
         std::lock_guard<std::mutex> guard(mutex_);
         if (closed_) {
@@ -358,6 +401,7 @@ private:
             condition_.notify_all();
             return false;
         }
+        command.queued_ns = steady_ns();
         bytes_ += command.bytes;
         accepted_events_ += command.event_count;
         ++accepted_commands_;
@@ -396,8 +440,18 @@ private:
                     command = std::move(queue_.front());
                     queue_.pop_front();
                     bytes_ -= command.bytes;
+                    in_flight_bytes_ = command.bytes;
+                    in_flight_ns_ = command.queued_ns;
+                }
+                if (writer_test_stall_.count() &&
+                    (command.type == CommandType::ContinuousBlock || command.type == CommandType::Window)) {
+                    std::this_thread::sleep_for(writer_test_stall_);
+                    writer_test_stall_ = {};
                 }
                 process(command);
+                std::lock_guard<std::mutex> guard(mutex_);
+                in_flight_bytes_ = 0;
+                in_flight_ns_.reset();
             }
             {
                 std::lock_guard<std::mutex> guard(mutex_);
@@ -411,6 +465,8 @@ private:
         } catch (const std::exception &failure) {
             std::lock_guard<std::mutex> guard(mutex_);
             failed_ = true;
+            in_flight_bytes_ = 0;
+            in_flight_ns_.reset();
             error_ = failure.what();
             for (const auto &command : queue_) {
                 ++rejected_commands_;
@@ -423,6 +479,12 @@ private:
 
     void process(const Command &command) {
         switch (command.type) {
+        case CommandType::DetectionGap:
+            writer_->add_detection_gap(command.detection_gap);
+            break;
+        case CommandType::OverloadChange:
+            writer_->add_overload_change(command.overload_change);
+            break;
         case CommandType::ExternalTrigger:
             writer_->add_external_trigger(command.trigger[0], command.trigger[1], command.trigger[2],
                                           command.trigger[3], command.trigger[4]);
@@ -467,6 +529,8 @@ private:
             {
                 std::lock_guard<std::mutex> guard(mutex_);
                 written_events_ += command.event_count;
+                last_written_ = performance::StageSample{command.block->metadata().segment,
+                    command.block->last_camera_us(), steady_ns(), written_events_};
             }
             break;
         case CommandType::EndSegment:
@@ -564,11 +628,17 @@ private:
         if (include_events) {
             std::lock_guard<std::mutex> guard(mutex_);
             written_events_ += window.event_count();
+            if (!window.slices.empty()) {
+                const auto &slice = window.slices.back();
+                last_written_ = performance::StageSample{window.segment,
+                    slice.block->events()[slice.end_offset - 1].camera_us, steady_ns(), written_events_};
+            }
         }
     }
 
     const std::size_t maximum_commands_;
     const std::size_t maximum_bytes_;
+    std::chrono::milliseconds writer_test_stall_;
     std::unique_ptr<scientific::Writer> writer_;
     mutable std::mutex mutex_;
     std::condition_variable condition_;
@@ -582,8 +652,11 @@ private:
     std::uint64_t accepted_events_{0};
     std::uint64_t rejected_events_{0};
     std::uint64_t written_events_{0};
+    std::size_t in_flight_bytes_{0};
+    std::optional<std::int64_t> in_flight_ns_;
+    std::optional<performance::StageSample> last_written_;
     bool closed_{false};
-    bool failed_{false};
+    std::atomic<bool> failed_{false};
     bool finalized_{false};
     std::string error_;
 };

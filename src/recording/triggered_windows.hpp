@@ -33,6 +33,7 @@ enum class WindowTermination : std::uint8_t {
     ObservationStop,
     TimestampReset,
     AcquisitionFailure,
+    OverloadFallback,
 };
 
 struct EventSlice {

@@ -1,5 +1,6 @@
 #pragma once
 #include "recording/profile_revision.hpp"
+#include "performance/overload.hpp"
 #include "detection/meteor_tracker.hpp"
 
 #include "acquisition/event_block.hpp"
@@ -93,6 +94,7 @@ public:
         create_group("processing");
         create_group("processing/filter_configuration");
         create_group("detections");
+        create_group("performance");
         create_group("observation");
         file_->attr("schema", "EBC-scientific-1");
         file_->attr("complete", "no");
@@ -154,6 +156,14 @@ public:
                     "segment camera_us first_source_index revision");
         candidates_ = std::make_unique<Table<std::int64_t, 8>>(
             *file_, "detections/candidates", H5T_NATIVE_LLONG, 256);
+        detection_gaps_ = std::make_unique<Table<std::int64_t, 6>>(
+            *file_, "performance/detection_gaps", H5T_NATIVE_LLONG, 256);
+        overload_changes_ = std::make_unique<Table<std::int64_t, 7>>(
+            *file_, "performance/overload_changes", H5T_NATIVE_LLONG, 256);
+        file_->attr("/performance", "detection_gap_columns",
+            "segment begin_camera_us end_camera_us_exclusive first_source end_source_exclusive bins");
+        file_->attr("/performance", "overload_change_columns",
+            "segment camera_us source_index receipt_monotonic_ns policy action cause");
         meteor_tracks_ = std::make_unique<Table<std::int64_t, 8>>(
             *file_, "detections/meteor_tracks", H5T_NATIVE_LLONG, 256);
         meteor_fits_ = std::make_unique<Table<double, 7>>(
@@ -383,6 +393,19 @@ public:
         }
         candidates_->add({to_i64(segment), camera_us, x, y, supported_events,
                           unique_pixels, window_us, profile_revision});
+    }
+
+    void add_detection_gap(const performance::DetectionGap &gap) {
+        ensure_open();
+        require_write_space(48);
+        detection_gaps_->add({to_i64(gap.segment), gap.begin_us, gap.end_us,
+            to_i64(gap.first_source), to_i64(gap.end_source), to_i64(gap.bins)});
+    }
+
+    void add_overload_change(const std::array<std::int64_t, 7> &change) {
+        ensure_open();
+        require_write_space(56);
+        overload_changes_->add(change);
     }
 
     void add_meteor_track(const detection::MeteorTrack &track) {
@@ -681,6 +704,8 @@ private:
     void close_tables() {
         external_triggers_->close();
         meteor_fits_->close();
+        detection_gaps_->close();
+        overload_changes_->close();
         meteor_tracks_->close();
         profile_boundaries_->close();
         missing_coverage_->close();
@@ -727,6 +752,8 @@ private:
     std::unique_ptr<Table<std::int64_t, 2>> filter_configurations_;
     std::unique_ptr<Table<std::int64_t, 4>> profile_boundaries_;
     std::unique_ptr<Table<std::int64_t, 8>> candidates_;
+    std::unique_ptr<Table<std::int64_t, 6>> detection_gaps_;
+    std::unique_ptr<Table<std::int64_t, 7>> overload_changes_;
     std::unique_ptr<Table<std::int64_t, 8>> meteor_tracks_;
     std::unique_ptr<Table<double, 7>> meteor_fits_;
     std::unique_ptr<Table<std::int64_t, 5>> ranges_;

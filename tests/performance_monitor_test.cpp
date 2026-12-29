@@ -1,4 +1,4 @@
-#include "performance/monitor.hpp"
+#include "performance/overload.hpp"
 
 #include <cmath>
 #include <cstdlib>
@@ -101,5 +101,39 @@ int main() {
     snapshot = monitor.sample(4'100'000'003);
     require(snapshot.recording_integrity == RecordingIntegrity::Failed,
             "writer failure cannot appear healthy");
+    {
+        Monitor pressure;
+        pressure.set_stream_expected(true);
+        pressure.set_stream_heartbeat(3'000'000'000);
+        pressure.observe(Stage::Received, {0, 10, 1'000'000'000, 100});
+        pressure.observe(Stage::Processed, {0, 10, 1'000'000'000, 100});
+        auto idle = pressure.sample(3'100'000'000);
+        require(idle.detector_idle && !idle.stream_stalled && idle.incoming_events_per_second == 0.0,
+                "transport heartbeat separates a quiet sensor from a stream stall");
+        pressure.set_recording_state(true, false);
+        pressure.set_queue(2, {1, 1024, 1, 2'000'000'000, 1, 64, 1});
+        const auto slow_disk = pressure.sample(3'100'000'000);
+        require(slow_disk.warning == WarningLevel::Critical && slow_disk.detector_idle,
+                "in-flight disk age raises warning independently of detector progress");
+        const auto disk_action = choose_actions(OverloadPolicy::Preserve, slow_disk, false, false);
+        require(disk_action.shed_preview && !disk_action.continuous_fallback &&
+                    !disk_action.skip_detection,
+                "disk stalls shed preview without creating additional writes or detection gaps");
+        pressure.set_queue(2, {0, 1024, 1, std::nullopt, 0, 64, 1});
+        pressure.set_queue(1, {1, 1024, 1, 2'500'000'000, 9, 10, 9});
+        pressure.observe(Stage::Received, {0, 600'000, 3'050'000'000, 1000});
+        const auto cpu_stall = pressure.sample(3'100'000'000);
+        require(cpu_stall.maximum_queue_fill == 0.9 && cpu_stall.processing_lag_us == 599'990,
+                "bounded command pressure and camera lag detect CPU stalls");
+        require(choose_actions(OverloadPolicy::Preserve, cpu_stall, true, true).continuous_fallback &&
+                    !choose_actions(OverloadPolicy::Preserve, cpu_stall, true, false).continuous_fallback &&
+                    choose_actions(OverloadPolicy::Realtime, cpu_stall, true, true).skip_detection,
+                "each overload policy uses its authorized action");
+        pressure.set_recording_state(true, true);
+        const auto failed = pressure.sample(3'100'000'000);
+        require(!choose_actions(OverloadPolicy::Preserve, failed, true, true).continuous_fallback &&
+                    !choose_actions(OverloadPolicy::Realtime, failed, true, true).skip_detection,
+                "a failed writer suppresses fallback and optional detection shedding");
+    }
     return EXIT_SUCCESS;
 }

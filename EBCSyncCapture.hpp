@@ -27,6 +27,7 @@
 #include "GUIControl.hpp"
 #include <metavision/sdk/driver/camera.h>
 #include "recording/raw_async_writer.hpp"
+#include "performance/live_snapshot.hpp"
 
 /*****************************************************************************/
 /*MACROS                                                             */
@@ -56,7 +57,8 @@ public:
              std::chrono::milliseconds rawCycle = std::chrono::milliseconds{0},
              ebc::recording::ObservationMetadata observingMetadata = {},
              std::optional<std::filesystem::path> detectionProfile = std::nullopt,
-             int hdf5Compression = 1);
+             int hdf5Compression = 1, ebc::performance::LiveConfig performanceConfig = {},
+             ebc::performance::ValidationStalls validationStalls = {});
 
 private:
     // Metavision::Camera cam; // create the camera
@@ -66,6 +68,7 @@ private:
     std::atomic<bool> exitFlag = false;
     std::atomic<bool> isTransmissionEnabled = false;
     std::atomic<bool> isRecordingEnabled = false;
+    std::atomic<bool> rawRecordingFailed = false;
 
     uint64_t receivedPacketsCount = 0;
     uint64_t savedPacketsCount = 0;
@@ -76,6 +79,7 @@ private:
     std::shared_ptr<ebc::recording::ObservationAuditWriter> recordingAudit;
     std::shared_ptr<ebc::recording::RawAsyncWriter> rawWriter;
     std::uint64_t rawPayloadBytes{0};
+    std::uint64_t rawWriterGeneration{0};
     std::vector<ebc::acquisition::EventBlockRef> pendingRawBlocks;
     std::size_t pendingRawBytes{0};
     bool pendingRawOverflow{false};

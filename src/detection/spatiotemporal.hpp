@@ -235,41 +235,9 @@ public:
     SpatiotemporalDetector &operator=(SpatiotemporalDetector &&) = delete;
 
     void consume(const acquisition::EventBlockRef &block) {
-        if (!block) {
-            throw std::invalid_argument("null detection block");
-        }
+        skipping_ = false;
+        observe_block(block);
         const auto &metadata = block->metadata();
-        ensure_geometry(metadata.sensor_width, metadata.sensor_height);
-        if (have_block_) {
-            if (metadata.segment < segment_) {
-                throw std::invalid_argument("detection timing segment moved backwards");
-            }
-            if (metadata.segment == segment_ &&
-                (metadata.sequence != expected_sequence_ ||
-                 metadata.first_event_index != expected_source_index_)) {
-                ++metrics_.input_gaps;
-                discard_partial_bin();
-                surface_->reset();
-            } else if (metadata.segment != segment_) {
-                finalize_bin(true);
-                surface_->reset();
-                if (metadata.first_event_index != expected_source_index_) {
-                    ++metrics_.input_gaps;
-                }
-            }
-        }
-        if (!have_block_ || metadata.segment != segment_) {
-            segment_ = metadata.segment;
-            activation_boundary_us_ = 0;
-        }
-        have_block_ = true;
-        if (metadata.sequence == std::numeric_limits<std::uint64_t>::max()) {
-            throw std::overflow_error("detection block sequence overflow");
-        }
-        expected_sequence_ = metadata.sequence + 1;
-        expected_source_index_ = block->end_event_index();
-        ++metrics_.input_blocks;
-        metrics_.input_events += block->events().size();
 
         for (std::size_t index = 0; index < block->events().size(); ++index) {
             const auto &event = block->events()[index];
@@ -318,12 +286,71 @@ public:
         }
     }
 
+    // Invalidate any touched bin, including a partial prefix accumulated
+    // before the skip. The next normal block may start at the same camera
+    // timestamp, so retain the rejected bin across callback boundaries.
+    std::optional<std::pair<std::int64_t, std::int64_t>>
+    skip(const acquisition::EventBlockRef &block) {
+        observe_block(block);
+        if (block->last_camera_us() < profile_.bin_origin_us) return std::nullopt;
+        auto first = bin_for(std::max(block->first_camera_us(), profile_.bin_origin_us));
+        const auto last = bin_for(block->last_camera_us());
+        if (have_bin_ && bin_number_ < first) finalize_bin(false);
+        discard_partial_bin();
+        if (!skipping_) surface_->reset();
+        skipping_ = true;
+        if (rejected_bin_ && rejected_bin_->first == segment_)
+            first = std::max(first, rejected_bin_->second + 1);
+        rejected_bin_ = std::make_pair(segment_, last);
+        if (first > last) return std::nullopt;
+        return std::make_pair(bin_begin(first), bin_begin(last) + profile_.bin_us);
+    }
+
     void flush() { finalize_bin(true); }
 
     const Metrics &metrics() const noexcept { return metrics_; }
     const Profile &profile() const noexcept { return profile_; }
 
 private:
+    void observe_block(const acquisition::EventBlockRef &block) {
+        if (!block) {
+            throw std::invalid_argument("null detection block");
+        }
+        const auto &metadata = block->metadata();
+        ensure_geometry(metadata.sensor_width, metadata.sensor_height);
+        if (have_block_) {
+            if (metadata.segment < segment_) {
+                throw std::invalid_argument("detection timing segment moved backwards");
+            }
+            if (metadata.segment == segment_ &&
+                (metadata.sequence != expected_sequence_ ||
+                 metadata.first_event_index != expected_source_index_)) {
+                ++metrics_.input_gaps;
+                discard_partial_bin();
+                surface_->reset();
+            } else if (metadata.segment != segment_) {
+                finalize_bin(true);
+                surface_->reset();
+                if (metadata.first_event_index != expected_source_index_) {
+                    ++metrics_.input_gaps;
+                }
+            }
+        }
+        if (!have_block_ || metadata.segment != segment_) {
+            segment_ = metadata.segment;
+            activation_boundary_us_ = 0;
+        }
+        have_block_ = true;
+        if (metadata.sequence == std::numeric_limits<std::uint64_t>::max()) {
+            throw std::overflow_error("detection block sequence overflow");
+        }
+        expected_sequence_ = metadata.sequence + 1;
+        expected_source_index_ = block->end_event_index();
+        ++metrics_.input_blocks;
+        metrics_.input_events += block->events().size();
+
+    }
+
     std::int64_t bin_begin(std::int64_t bin) const {
         return profile_.bin_origin_us + bin * profile_.bin_us;
     }
@@ -484,6 +511,7 @@ private:
     BinSink bin_sink_;
     std::int64_t activation_boundary_us_{0};
     std::optional<TimestampSurface> surface_;
+    bool skipping_{false};
     std::optional<std::pair<std::uint64_t, std::int64_t>> rejected_bin_;
     std::vector<Supported> supported_;
     Metrics metrics_;

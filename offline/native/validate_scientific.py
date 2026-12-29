@@ -29,6 +29,7 @@ class ScientificWriterTests(unittest.TestCase):
             "timing",
             "camera",
             "processing",
+            "performance",
             "detections",
             "observation",
         }
@@ -36,6 +37,8 @@ class ScientificWriterTests(unittest.TestCase):
             self.assertEqual(handle.attrs["schema"], b"EBC-scientific-1")
             self.assertEqual(handle.attrs["complete"], b"yes")
             self.assertEqual(set(handle), expected_groups)
+            self.assertEqual(handle["performance/detection_gaps"][:].shape, (0, 6))
+            self.assertEqual(handle["performance/overload_changes"][:].shape, (0, 7))
             blocks = handle["events/blocks"][:].astype("i8")
             packed = handle["events/data"][:].astype("i8")
             self.assertEqual(packed[:4, 2].tolist(), [0, 0, 65535, 0])

@@ -166,6 +166,27 @@ class ScientificRecording:
             if expected_offset != data.shape[0]:
                 raise ValueError("unindexed event data")
 
+    def overload_audit(self):
+        """Return policy boundary and skipped detection-bin tables, when present.
+
+        See the group column attributes and docs/PERFORMANCE.md for definitions.
+        A missing table is None, while a recorded empty table has zero rows.
+        """
+        with self._open() as handle:
+            result = {}
+            for name, columns in (("overload_changes", 7), ("detection_gaps", 6)):
+                path = "performance/" + name
+                rows = handle[path][:].astype("i8") if path in handle else None
+                if rows is not None and (rows.ndim != 2 or rows.shape[1] != columns):
+                    raise ValueError("invalid " + name + " table")
+                if name == "detection_gaps" and rows is not None:
+                    if np.any(rows < 0) or np.any(rows[:, 1] >= rows[:, 2]) or np.any(
+                        rows[:, 3] >= rows[:, 4]
+                    ) or np.any(rows[:, 5] == 0):
+                        raise ValueError("invalid detection gap row")
+                result[name] = rows
+            return result
+
     def trigger_windows(self):
         """Return audited trigger-window rows; older version-1 files may omit them."""
         with self._open() as handle:
