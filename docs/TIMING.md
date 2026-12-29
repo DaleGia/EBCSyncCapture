@@ -63,11 +63,19 @@ PPS and GNSS rows. The decoded-event producer uses the same queue for segment
 bounds and sparse paired monotonic/system-clock anchors. Any rejection or disk
 failure prevents a complete observation manifest.
 
-The application intentionally has no generic GPSD-to-PPS shortcut. A future
-receiver-specific adapter must provide an explicit `PpsEpochMessage`, for
-example from a pulse-numbered TIM-TP message or another demonstrably
-unambiguous receiver output. Its serial latency and epoch semantics must be
-measured before enabling absolute UTC in production.
+A receiver-specific adapter may submit a pulse-specific epoch through
+`--pps-epoch-fifo PATH`. The input is an existing local FIFO owned by the
+observer with mode 0600. Each newline-terminated message has fields
+`EBC-PPS-1 seconds nanoseconds host_monotonic_receipt_ns uncertainty_ns`.
+Use the monotonic receipt timestamp from the same host when the receiver
+report arrived. The receiver must identify the exact pulse and establish
+its epoch and receipt latency independently. A pulse-numbered TIM-TP
+adapter is one possible source. Generic GPSD TPV is excluded from this
+input. The association window is 0–900 ms after the camera rising-edge
+callback. The application rejects malformed, stale, duplicate, out-of-window
+or ambiguous input. Matched epochs only go into the scientific anchor table
+when their acquisition segment is open. Close and reopen the bridge without
+restarting acquisition by keeping the configured FIFO in place.
 
 ## Validation status
 
@@ -125,5 +133,17 @@ retains correct assignments through a missing edge, and ages from lock to
 holdover and expiry when the stream of pulses ends. An epoch rejected by the
 clock no longer consumes the candidate edge. Absolute UTC with the attached
 receiver still requires a verified pulse-specific receiver epoch adapter and
-physical PPS validation. Native RAW sidecars continue to use sparse receipt
-anchors. The event-level receipt check applies to scientific HDF5.
+physical PPS validation. Native RAW sidecars keep the sparse anchor CSV
+for compatibility and add a compact `block_receipts.bin` sidecar
+with every accepted acquisition block. It uses the ASCII header
+`EBC-RAW-RECEIPTS-1` followed by a newline and fixed 56-byte little-endian
+records. The fields are segment, first source index, count, last camera
+timestamp, monotonic receipt, system UTC receipt, and a host-step flag.
+The RAW reader uses source index to resolve repeated timestamps across a
+host step. Older observations fall back to sparse anchor reconstruction.
+RAW session time bridges resets using the preceding segment's final
+camera-mapped time plus the monotonic receipt gap. The binary sidecar
+is synced before the observation is published.
+
+RAW GNSS reconstruction uses explicit matched PPS anchors with uncertainty.
+Unassociated edge estimates and ordinary GNSS reports are excluded.

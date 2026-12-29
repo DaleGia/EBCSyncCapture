@@ -8,6 +8,7 @@ import tempfile
 import numpy as np
 
 from scientific import ScientificRecording
+from raw_timing import RawTimingAudit
 from validate_recording_modes import bounded_run, check_raw, events
 
 
@@ -51,6 +52,17 @@ def run(app, storage_bench, pid_replay, parent):
             assert {block["segment"] for block in blocks} == {0}
             assert all(np.all(block["host_valid"]) for block in blocks)
             assert not any(np.any(block["utc_valid"]) for block in blocks)
+
+            audit = RawTimingAudit(raw.parent)
+            host = np.concatenate([block["host_ns"] for block in blocks])
+            session = np.concatenate([block["session_us"] for block in blocks])
+            session_offset = None
+            for file_index in (0, len(original) // 2, len(original) - 1):
+                clocks = audit.raw_event_time(file_index, int(original[file_index, 0]))
+                assert clocks["host_utc_ns"] == host[start + file_index], clocks
+                difference = session[start + file_index] - clocks["session_us"]
+                assert session_offset is None or session_offset == difference
+                session_offset = difference
 
             rows = [json.loads(line) for line in pid_log.read_text().splitlines()[1:]]
             iterations = [row for row in rows if row["type"] == "iteration"]

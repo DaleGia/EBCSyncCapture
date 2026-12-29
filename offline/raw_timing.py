@@ -7,7 +7,13 @@ source indices. Host receipt interpolation is not a measurement of UTC accuracy.
 import bisect
 import csv
 import json
+import mmap
+import struct
 from pathlib import Path
+
+
+_RECEIPT_MAGIC = b"EBC-RAW-RECEIPTS-1\n"
+_RECEIPT = struct.Struct("<QQQqqqQ")
 
 
 class RawTimingAudit:
@@ -52,6 +58,67 @@ class RawTimingAudit:
         self.indices = {sid: [row[0] for row in rows]
                         for sid, rows in self.anchors.items()}
 
+        self.pps = {sid: [] for sid in self.segments}
+        pps_path = directory / "pps.csv"
+        if pps_path.exists():
+            with pps_path.open(newline="") as handle:
+                for row in csv.DictReader(handle):
+                    if row.get("association_status") != "matched" or row.get("quality") not in (
+                        "ACQUIRING", "LOCKED", "HOLDOVER"
+                    ):
+                        continue
+                    try:
+                        sid, camera, utc, uncertainty = (int(row[name]) for name in (
+                            "segment", "camera_us", "utc_ns", "uncertainty_ns"))
+                    except (KeyError, ValueError, TypeError) as error:
+                        raise ValueError("invalid matched PPS anchor in RAW audit") from error
+                    if min(sid, camera, utc, uncertainty) < 0:
+                        raise ValueError("invalid matched PPS anchor in RAW audit")
+                    if sid in self.pps:
+                        self.pps[sid].append((camera, utc, uncertainty, row["quality"]))
+        for anchors in self.pps.values():
+            anchors.sort(key=lambda anchor: anchor[0])
+            for (c0, u0, *_), (c1, u1, *_) in zip(anchors, anchors[1:]):
+                if c0 >= c1 or u0 >= u1:
+                    raise ValueError("ambiguous PPS anchors in RAW audit")
+        self.pps_times = {sid: [row[0] for row in rows] for sid, rows in self.pps.items()}
+
+        self._receipts = None
+        self._cached_receipt = None
+        receipt_path = directory / "block_receipts.bin"
+        if receipt_path.exists():
+            with receipt_path.open("rb") as stream:
+                if stream.read(len(_RECEIPT_MAGIC)) != _RECEIPT_MAGIC:
+                    raise ValueError("invalid RAW receipt header")
+                self._receipts = mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ)
+            extent = len(self._receipts) - len(_RECEIPT_MAGIC)
+            exact, remainder = divmod(extent, _RECEIPT.size)
+            if remainder or (self.segments and not exact):
+                raise ValueError("truncated RAW receipt table")
+            self._receipt_count = exact
+
+    def _block_receipt(self, source):
+        if self._receipts is None:
+            return None
+        cached = self._cached_receipt
+        if cached and cached[1] <= source < cached[1] + cached[2]:
+            return cached
+        lo, hi = 0, self._receipt_count
+        while lo < hi:
+            middle = (lo + hi) // 2
+            row = _RECEIPT.unpack_from(self._receipts, len(_RECEIPT_MAGIC) + middle * _RECEIPT.size)
+            segment, first, count, camera_us, monotonic_ns, utc_ns, host_step = row
+            if not count or min(camera_us, monotonic_ns) < 0 or utc_ns < -1 or host_step not in (0, 1):
+                raise ValueError("invalid RAW block receipt")
+            if source < first:
+                hi = middle
+            elif source >= first + count:
+                lo = middle + 1
+            else:
+                self._cached_receipt = row
+                return row
+        raise ValueError("RAW event index lacks its block receipt")
+
     @staticmethod
     def _rows(path):
         with path.open(newline="") as handle:
@@ -61,22 +128,50 @@ class RawTimingAudit:
                 except (ValueError, TypeError) as error:
                     raise ValueError(f"invalid integer timing row in {path.name}") from error
 
+    def _gnss_time(self, segment, camera_us):
+        anchors = self.pps[segment]
+        at = bisect.bisect_left(self.pps_times[segment], camera_us)
+        if at < len(anchors) and anchors[at][0] == camera_us:
+            _, utc, uncertainty, quality = anchors[at]
+            return utc, uncertainty, quality
+        if 0 < at < len(anchors):
+            c0, u0, err0, _ = anchors[at - 1]
+            c1, u1, err1, _ = anchors[at]
+            seconds, fraction = divmod(u1 - u0, 1_000_000_000)
+            if seconds > 0 and not fraction and abs(c1 - c0 - seconds * 1_000_000) <= seconds * 1000:
+                span = c1 - c0
+                return (u0 + ((camera_us - c0) * (u1 - u0) + span // 2) // span,
+                        max(err0, err1), "RETROSPECTIVE")
+        return None, None, "UNAVAILABLE"
+
     def event_time(self, segment, source_index, camera_us):
         """Map one verified event; unavailable absolute clocks are None.
 
         Source indices are acquisition-global, not automatically RAW-file-local.
         The SDK writer and sidecar start boundaries must be aligned externally.
-        This version intentionally does not infer PPS UTC from generic GNSS rows.
+        PPS times use only explicit matched anchors.
         """
         if any(type(value) is not int for value in (segment, source_index, camera_us)):
             raise ValueError("segment, source index and camera time must be integers")
         origin, start, first, end = self.segments[segment]
         if not first <= source_index < end or camera_us < origin:
             raise ValueError("event is outside audited segment")
+        utc, uncertainty, quality = self._gnss_time(segment, camera_us)
         result = dict(camera_us=camera_us, session_us=start + camera_us - origin,
                       host_utc_ns=None, host_uncertainty_ns=None,
-                      gnss_utc_ns=None, gnss_uncertainty_ns=None,
+                      gnss_utc_ns=utc, gnss_uncertainty_ns=uncertainty, gnss_quality=quality,
                       timing_quality="UNAVAILABLE")
+        receipt = self._block_receipt(source_index)
+        if receipt is not None:
+            sid, _, _, last_us, monotonic_ns, utc_ns, host_step = receipt
+            if sid != segment or last_us < camera_us:
+                raise ValueError("camera timestamp disagrees with its RAW block receipt")
+            result.update(receipt_monotonic_ns=monotonic_ns, host_step_before_block=bool(host_step))
+            if utc_ns >= 0:
+                estimate = utc_ns - 1000 * (last_us - camera_us)
+                if estimate >= 0:
+                    result.update(host_utc_ns=estimate, timing_quality="HOST_RECEIPT")
+            return result
         rows = self.anchors[segment]
         at = bisect.bisect_left(self.indices[segment], source_index)
         if at < len(rows) and rows[at][0] == source_index:

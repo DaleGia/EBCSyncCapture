@@ -310,8 +310,14 @@ int main() {
     require(read_file(audited_final / "diagnostics.csv").find("pending_raw_replay") !=
                 std::string::npos, "diagnostics explicitly await RAW verification");
     require(segments.find("4,50000,0,100,104") != std::string::npos &&
-                segments.find("5,7,200000,104,106") != std::string::npos,
+                segments.find("5,7,51000,104,106") != std::string::npos,
             "timing segments preserve observation-relative time and source bounds");
+    const auto receipts = read_file(audited_final / "block_receipts.bin");
+    const std::string receipt_header = "EBC-RAW-RECEIPTS-1\n";
+    require(receipts.compare(0, receipt_header.size(), receipt_header) == 0 &&
+                receipts.size() == receipt_header.size() + 5 * 56 &&
+                receipts[receipt_header.size() + 2 * 56 + 48] == 1,
+            "each original callback receipt is recorded, including the host step");
     const auto system_clock = read_file(audited_final / "system_clock.csv");
     require(system_clock.find("4,101,50010,1000000000,1800000000000000000,0") !=
                     std::string::npos &&

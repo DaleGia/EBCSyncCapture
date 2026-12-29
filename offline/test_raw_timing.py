@@ -3,7 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from raw_timing import RawTimingAudit
+from raw_timing import RawTimingAudit, _RECEIPT, _RECEIPT_MAGIC
 
 
 class RawTimingTests(unittest.TestCase):
@@ -36,6 +36,35 @@ class RawTimingTests(unittest.TestCase):
         self.assertEqual(audit.event_time(5, 1011, 6)["session_us"], 1001)
         self.assertEqual(audit.event_time(4, 1001, 100)["host_utc_ns"],
                          audit.event_time(4, 1000, 100)["host_utc_ns"])
+
+    def test_exact_block_receipts_disambiguate_host_step(self):
+        path = self.root / "block_receipts.bin"
+        rows = ((4, 1000, 5, 150, 1_010_000, 1_800_000_000_000_000_001, 0),
+                (4, 1005, 5, 200, 1_020_000, 1_799_999_999_990_000_000, 1),
+                (5, 1010, 2, 6, 2_000_000, -1, 0))
+        path.write_bytes(_RECEIPT_MAGIC + b"".join(_RECEIPT.pack(*row) for row in rows))
+        audit = RawTimingAudit(self.root)
+        left = audit.event_time(4, 1004, 150)
+        right = audit.event_time(4, 1005, 150)
+        self.assertEqual(left["host_utc_ns"], rows[0][5])
+        self.assertEqual(right["host_utc_ns"], rows[1][5] - 50_000)
+        self.assertTrue(right["host_step_before_block"])
+        self.assertFalse(left["host_step_before_block"])
+        self.assertIsNone(audit.event_time(5, 1011, 6)["host_utc_ns"])
+
+    def test_dated_pps_anchors_ignore_edge_only_estimates(self):
+        (self.root / "pps.csv").write_text(
+            "segment,camera_us,receipt_monotonic_ns,utc_ns,uncertainty_ns,interval_us,jitter_us,quality,association_status\n"
+            "4,100,100000,1800000000000000123,5000,,,ACQUIRING,matched\n"
+            "4,150,110000,1800000000000099999,9999,,,LOCKED,accepted_unassociated\n"
+            "4,1000100,200000,1800000001000000123,6000,1000000,0,LOCKED,matched\n")
+        audit = RawTimingAudit(self.root)
+        result = audit.event_time(4, 1005, 150)
+        self.assertEqual(result["gnss_utc_ns"], 1800000000000050123)
+        self.assertEqual(result["gnss_uncertainty_ns"], 6000)
+        self.assertEqual(result["gnss_quality"], "RETROSPECTIVE")
+        self.assertEqual(audit.event_time(4, 1000, 100)["gnss_quality"], "ACQUIRING")
+        self.assertEqual(audit.event_time(5, 1010, 5)["gnss_quality"], "UNAVAILABLE")
 
     def test_no_extrapolation_or_implicit_raw_index_alignment(self):
         self.write_anchors(self.rows.replace("4,1000,100,", "4,1001,100,"))

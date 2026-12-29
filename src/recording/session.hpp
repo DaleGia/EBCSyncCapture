@@ -274,6 +274,12 @@ public:
         append_log("diagnostics", row.str());
     }
 
+    std::filesystem::path block_receipts_path() const {
+        return partial_path_ / "block_receipts.bin";
+    }
+
+    void seal_block_receipts() const { sync_file(block_receipts_path()); }
+
     void write_raw_verification(std::uint64_t events, std::uint64_t hash,
                                 std::uint64_t first_source, std::int64_t first_camera,
                                 std::int64_t last_camera, std::uint64_t payload_bytes) {

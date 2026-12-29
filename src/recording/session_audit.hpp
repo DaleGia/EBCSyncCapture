@@ -3,6 +3,7 @@
 #include "acquisition/event_block.hpp"
 #include "recording/session.hpp"
 #include "recording/event_digest.hpp"
+#include "timing/clock_model.hpp"
 
 #include <algorithm>
 #include <array>
@@ -68,6 +69,9 @@ public:
         if (maximum_commands_ == 0 || system_anchor_interval_ns_ <= 0) {
             throw std::invalid_argument("invalid observation audit queue limits");
         }
+        block_receipts_.exceptions(std::ios::failbit | std::ios::badbit);
+        block_receipts_.open(session_.block_receipts_path(), std::ios::binary);
+        block_receipts_ << "EBC-RAW-RECEIPTS-1\n";
         worker_ = std::thread([this] { worker_loop(); });
     }
 
@@ -227,6 +231,8 @@ private:
             std::lock_guard<std::mutex> guard(mutex_);
             if (!failed_) {
                 finish_segment();
+                block_receipts_.close();
+                session_.seal_block_receipts();
             }
         } catch (const std::exception &failure) {
             std::lock_guard<std::mutex> guard(mutex_);
@@ -267,19 +273,19 @@ private:
             throw std::runtime_error("noncontiguous RAW audit event indices");
         for (const auto &event : command.block->events())
             digest_.add(event.camera_us, event.x, event.y, event.polarity);
-        if (!have_segment_ || current_segment_ != command.segment) {
+        const bool new_segment = !have_segment_ || current_segment_ != command.segment;
+        const auto timing = timeline_.observe_block(command.source_index,
+            command.end_source_index - command.source_index, command.origin_camera_us,
+            command.camera_us, command.receipt_monotonic_ns, command.receipt_utc_ns, new_segment);
+        write_block_receipt(command, timing.host_clock_step);
+        if (new_segment) {
             finish_segment();
             have_segment_ = true;
             current_segment_ = command.segment;
             segment_origin_camera_us_ = command.origin_camera_us;
             segment_start_source_index_ = command.source_index;
             segment_end_source_index_ = command.end_source_index;
-            if (!have_first_receipt_) {
-                first_receipt_monotonic_ns_ = command.receipt_monotonic_ns;
-                have_first_receipt_ = true;
-            }
-            segment_start_us_ =
-                (command.receipt_monotonic_ns - first_receipt_monotonic_ns_) / 1'000;
+            segment_start_us_ = timing.first_session_us;
             have_system_anchor_ = false;
         } else {
             segment_end_source_index_ = command.end_source_index;
@@ -309,6 +315,19 @@ private:
         last_diagnostic_receipt_ns_ = command.receipt_monotonic_ns;
         last_diagnostic_count_ = digest_.count;
         write_system_anchor(command);
+    }
+
+    void write_block_receipt(const Command &command, bool host_step) {
+        const std::array<std::uint64_t, 7> values{command.segment, command.source_index,
+            command.end_source_index - command.source_index,
+            static_cast<std::uint64_t>(command.camera_us),
+            static_cast<std::uint64_t>(command.receipt_monotonic_ns),
+            static_cast<std::uint64_t>(command.receipt_utc_ns), host_step ? 1ULL : 0ULL};
+        std::array<char, 56> row{};
+        for (std::size_t field = 0; field < values.size(); ++field)
+            for (std::size_t byte = 0; byte < 8; ++byte)
+                row[field * 8 + byte] = static_cast<char>((values[field] >> (byte * 8)) & 0xff);
+        block_receipts_.write(row.data(), row.size());
     }
 
     void write_system_anchor(const Command &command) {
@@ -365,8 +384,8 @@ private:
     bool failed_{false};
     std::array<char, 512> error_{};
 
-    bool have_first_receipt_{false};
-    std::int64_t first_receipt_monotonic_ns_{0};
+    timing::SessionTimeline timeline_{1'000'000, false};
+    std::ofstream block_receipts_;
     bool have_segment_{false};
     std::uint64_t current_segment_{0};
     std::int64_t segment_origin_camera_us_{0};

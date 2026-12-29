@@ -407,13 +407,13 @@ public:
                               std::int64_t receipt_monotonic_ns, std::int64_t receipt_system_utc_ns,
                               bool explicit_reset = false) {
         if (count == 0 || first_camera_us < 0 || last_camera_us < first_camera_us ||
-            receipt_monotonic_ns < 0 || receipt_system_utc_ns < 0 ||
+            receipt_monotonic_ns < 0 || receipt_system_utc_ns < -1 ||
             (previous_receipt_monotonic_ns_ && receipt_monotonic_ns < *previous_receipt_monotonic_ns_)) {
             throw std::invalid_argument("invalid block timing");
         }
 
         bool host_step = false;
-        if (previous_receipt_monotonic_ns_ && previous_receipt_system_utc_ns_) {
+        if (previous_receipt_monotonic_ns_ && previous_receipt_system_utc_ns_ && receipt_system_utc_ns >= 0) {
             host_step = std::abs((receipt_system_utc_ns - *previous_receipt_system_utc_ns_) -
                                  (receipt_monotonic_ns - *previous_receipt_monotonic_ns_)) >
                         host_step_threshold_ns_;
@@ -449,7 +449,8 @@ public:
         previous_last_camera_us_ = last_camera_us;
         previous_last_session_us_ = last_session;
         previous_receipt_monotonic_ns_ = receipt_monotonic_ns;
-        previous_receipt_system_utc_ns_ = receipt_system_utc_ns;
+        previous_receipt_system_utc_ns_ = receipt_system_utc_ns >= 0
+            ? std::optional<std::int64_t>(receipt_system_utc_ns) : std::nullopt;
         return {segment.id, reset, host_step, first_session, last_session};
     }
 
@@ -466,7 +467,7 @@ public:
 
     std::optional<std::int64_t> estimate_host_utc_ns(const ReceiptAnchor &receipt,
                                                       std::int64_t camera_us) const {
-        if (camera_us > receipt.last_camera_us) {
+        if (camera_us < 0 || camera_us > receipt.last_camera_us || receipt.receipt_system_utc_ns < 0) {
             return std::nullopt;
         }
         const long double value = static_cast<long double>(receipt.receipt_system_utc_ns) +
