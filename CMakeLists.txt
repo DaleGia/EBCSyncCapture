@@ -4,7 +4,8 @@ project(EBCSyncCapture VERSION 0.2.0 LANGUAGES C CXX)
 
 include(CTest)
 
-option(EBC_BUILD_APP "Build the NanoGUI camera application" ON)
+option(EBC_BUILD_APP "Build the camera application" ON)
+option(EBC_BUILD_DESKTOP "Enable the Qt 6 Widgets desktop frontend" ON)
 option(EBC_BUILD_CAMERA_TOOLS "Build headless camera diagnostics" ON)
 option(EBC_BUILD_OFFLINE "Build hardware-independent processing and recording tests" ON)
 
@@ -22,7 +23,7 @@ target_include_directories(ebc_acquisition INTERFACE "${CMAKE_CURRENT_SOURCE_DIR
 add_library(ebc_json INTERFACE)
 target_compile_features(ebc_json INTERFACE cxx_std_17)
 find_package(nlohmann_json 3.10 QUIET CONFIG)
-set(EBC_OPENEB_JSON_DIR "${CMAKE_CURRENT_SOURCE_DIR}/openeb/utils/cpp/3rdparty/json")
+set(EBC_OPENEB_JSON_DIR "${CMAKE_CURRENT_SOURCE_DIR}/openeb/utils/cpp/3rdparty/json" CACHE PATH "Fallback directory for nlohmann JSON")
 if(TARGET nlohmann_json::nlohmann_json)
     target_link_libraries(ebc_json INTERFACE nlohmann_json::nlohmann_json)
 elseif(EXISTS "${EBC_OPENEB_JSON_DIR}/nlohmann/json.hpp")
@@ -135,35 +136,14 @@ if(EBC_BUILD_APP)
     find_package(OpenCV REQUIRED COMPONENTS core imgproc)
     find_package(HDF5 REQUIRED COMPONENTS C HL)
 
-    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/nanogui/CMakeLists.txt")
-        message(FATAL_ERROR
-            "NanoGUI is missing. Run: git submodule update --init --recursive")
-    endif()
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-        find_library(EBC_XF86VM_LIBRARY NAMES Xxf86vm)
-        if(NOT EBC_XF86VM_LIBRARY)
-            message(FATAL_ERROR "NanoGUI requires the Xxf86vm library. Install libxxf86vm-dev.")
-        endif()
+    if(EBC_BUILD_DESKTOP)
+        find_package(Qt6 6.2 REQUIRED COMPONENTS Widgets)
     endif()
 
-    set(NANOGUI_BUILD_EXAMPLE OFF CACHE BOOL "" FORCE)
-    set(NANOGUI_BUILD_PYTHON OFF CACHE BOOL "" FORCE)
-    set(NANOGUI_INSTALL OFF CACHE BOOL "" FORCE)
-    set(NANOGUI_USE_GLAD OFF CACHE BOOL "" FORCE)
-    # NanoGUI and its bundled dependencies predate CMake 4. CMake 4 accepts
-    # their policies when this compatibility floor is set by the parent.
-    set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
-    # NanoGUI defines its bundled glfw target. Configure it before importing
-    # Metavision UI, whose glfw3 dependency reuses an existing target. Doing
-    # this in the opposite order creates a target-name collision.
-    add_subdirectory(nanogui EXCLUDE_FROM_ALL)
-endif()
-
-if(EBC_BUILD_APP)
     # OpenEB 4.6 generates a SamePatchVersion package configuration, so a
     # two-component request (4.6) is rejected even by 4.6.2. Keep this exact
     # version aligned with the pinned OpenEB submodule and IDS HAL ABI.
-    find_package(MetavisionSDK 4.6.2 EXACT REQUIRED COMPONENTS core driver ui)
+    find_package(MetavisionSDK 4.6.2 EXACT REQUIRED COMPONENTS core driver)
 endif()
 
 if(EBC_BUILD_CAMERA_TOOLS)
@@ -211,16 +191,15 @@ if(EBC_BUILD_APP)
     endif()
     add_executable(EBCSyncCapture
         EBCSyncCapture.cpp
-        GUIControl.cpp
         PPSSync.cpp
         GNSS.cpp)
     target_compile_features(EBCSyncCapture PRIVATE cxx_std_17)
     target_compile_options(EBCSyncCapture PRIVATE -Wall -Wextra -Wpedantic)
-    target_include_directories(EBCSyncCapture PRIVATE
-        "${CMAKE_CURRENT_SOURCE_DIR}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/nanogui/include"
-        ${NANOGUI_EXTRA_INCS})
-    target_compile_definitions(EBCSyncCapture PRIVATE ${NANOGUI_EXTRA_DEFS})
+    if(EBC_BUILD_DESKTOP)
+        target_sources(EBCSyncCapture PRIVATE src/desktop/qt_observation.cpp)
+        target_link_libraries(EBCSyncCapture PRIVATE Qt6::Widgets)
+        target_compile_definitions(EBCSyncCapture PRIVATE EBC_BUILD_DESKTOP=1 QT_NO_KEYWORDS)
+    endif()
     target_compile_definitions(EBCSyncCapture PRIVATE
         EBC_GIT_COMMIT="${EBC_GIT_COMMIT}")
     target_link_libraries(EBCSyncCapture PRIVATE
@@ -231,9 +210,6 @@ if(EBC_BUILD_APP)
         GPSD::GPSD
         MetavisionSDK::core
         MetavisionSDK::driver
-        MetavisionSDK::ui
-        nanogui
-        ${NANOGUI_EXTRA_LIBS}
         opencv_core
         opencv_imgproc
         ${HDF5_HL_LIBRARIES}
@@ -250,6 +226,20 @@ if(EBC_BUILD_APP)
         MetavisionSDK::driver ${HDF5_HL_LIBRARIES} ${HDF5_LIBRARIES})
     target_include_directories(ebc_storage_bench PRIVATE ${HDF5_INCLUDE_DIRS})
     target_compile_options(ebc_storage_bench PRIVATE -Wall -Wextra -Wpedantic)
+
+    if(BUILD_TESTING AND EBC_BUILD_DESKTOP AND EBC_BUILD_OFFLINE)
+        find_package(Python REQUIRED COMPONENTS Interpreter)
+        foreach(validation IN ITEMS modes rearm reconnect pps replay)
+            add_test(NAME desktop_${validation} COMMAND "${Python_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/offline/validate_hdf5_rearm.py"
+                $<TARGET_FILE:EBCSyncCapture> $<TARGET_FILE:ebc_storage_bench>
+                --offline-source --case "${validation}" --delay 200
+                --pid-replay $<TARGET_FILE:ebc_replay_bias_log>)
+            set_tests_properties(desktop_${validation} PROPERTIES TIMEOUT 60
+                RESOURCE_LOCK desktop_replay
+                ENVIRONMENT "QT_QPA_PLATFORM=offscreen;OPENBLAS_NUM_THREADS=1")
+        endforeach()
+    endif()
 
 endif()
 

@@ -26,7 +26,7 @@ git submodule update --init --recursive
 
 Install `g++`, `cmake`, `libhdf5-dev`, `hdf5-tools`,
 `nlohmann-json3-dev`, `python3-dev` and `python3-venv` on a clean Ubuntu
-system. Neither OpenEB nor NanoGUI is needed for these builds. When OpenEB is
+system. Neither OpenEB nor Qt is needed for these builds. When OpenEB is
 already checked out, CMake can also use its pinned bundled JSON headers.
 
 ```sh
@@ -116,7 +116,7 @@ each recording. Use a temporary directory with adequate free space; a bright
 or moving scene can produce substantially more data than the audit run.
 
 For a bounded live GUI smoke test, `EBCSyncCapture --auto-exit-ms 5000` uses
-NanoGUI's normal leave path after five seconds. Add `--start-preview` to enable
+Qt's normal shutdown path after five seconds. Add `--start-preview` to enable
 preview immediately and exercise the preview worker without UI interaction.
 Add `--start-detection` to run the default night timestamp-surface detector and
 exact full-sensor triggered-window coordinator on the science worker. Add
@@ -173,10 +173,36 @@ for mode in Debug Release; do
 done
 ```
 
+The desktop build uses Qt 6 Widgets and opens a single window with six views
+and an integrated event preview. Choose a recording directory in Capture.
+Start RAW and either HDF5 mode independently while the camera continues
+streaming. Use Settings to save a launch mode and arm it at startup with
+`--record-from-settings`. The same settings file and detection profile format
+are used by the desktop and command line.
+
+To build the acquisition executable without Qt or a windowing dependency,
+configure with `-DEBC_BUILD_DESKTOP=OFF`. A desktop build can also run with
+`--headless`, for example:
+
+```sh
+./build/Release/EBCSyncCapture --headless --continuous-hdf5 /observations/unique.h5
+```
+
+The camera and recording controls run on the observation control thread, which
+is the Qt thread for desktop runs. Acquisition, preview generation, timing
+inputs, detection, PID and disk I/O continue on their existing workers. The
+preview worker publishes a single latest BGR frame. The Qt thread paints only
+the latest available frame and caps repaint frequency independently of the
+camera and the duration accumulated in each frame. Disabling preview leaves
+the connection, recording status, timing quality and loss warnings visible.
+
+See [AppImage packaging](APPIMAGE.md) for the Linux desktop distribution
+prototype and host camera requirements.
+
 The old `install.sh` entry point now installs dependencies only. It no longer
 copies repository files into `/etc` or restarts services.
 
-## Clean build verification
+## Baseline verification before the Qt migration
 
 | Ubuntu Base release | GCC | System CMake | OpenCV | GPSD headers | HDF5 | Zenity |
 | --- | --- | --- | --- | --- | --- | --- |

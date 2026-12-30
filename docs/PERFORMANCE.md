@@ -13,7 +13,7 @@ Storage time remaining is estimated from the current rate and available space.
 The transport loss status is unknown on the current camera interface.
 
 Performance sampling and actuation run every 200 ms on a worker independent
-of NanoGUI rendering. Warning and rate samples have bounded storage. Processing
+of Qt rendering. Warning and rate samples have bounded storage. Processing
 lag uses the latest received minus the latest processed camera timestamp
 within a timing segment. Recording lag is only meaningful while recording
 data continuously. In triggered mode, gaps between written windows are

@@ -64,12 +64,13 @@ def write_validation_profile(base, profile_path):
     profile_path.write_text(json.dumps(profile))
 
 
-def run(app, bench, parent):
+def run(app, bench, parent, source=None):
     with tempfile.TemporaryDirectory(dir=parent, prefix="ebc-modes-") as temporary:
         root = Path(temporary)
 
         def capture(*options):
-            return bounded_run([app, "--auto-exit-ms", "1000", *options])
+            fixture = ("--validation-camera-raw", source) if source else ()
+            return bounded_run([app, *fixture, "--auto-exit-ms", "1000", *options])
 
         status = capture("--start-preview")
         assert "scientific_hdf5_enabled=0" in status and "RAW verified" not in status
@@ -137,5 +138,6 @@ if __name__ == "__main__":
     parser.add_argument("app", type=Path)
     parser.add_argument("benchmark", type=Path)
     parser.add_argument("--temp-parent", type=Path, default=None)
+    parser.add_argument("--offline-source", type=Path)
     args = parser.parse_args()
-    run(args.app.resolve(), args.benchmark.resolve(), args.temp_parent)
+    run(args.app.resolve(), args.benchmark.resolve(), args.temp_parent, args.offline_source)

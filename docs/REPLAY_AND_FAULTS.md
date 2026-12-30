@@ -115,3 +115,23 @@ and neither path reported a software rejection. Synthetic replay verifies
 external-trigger segment association. A physical PPS-bearing RAW remains
 pending because the connected receiver has no sky view; that is timing/field
 validation rather than a replay-path implementation gap.
+
+
+## Desktop validation without a camera
+
+A Qt build with the offline suite runs five additional CTest cases through
+Qt's offscreen platform. They exercise acquisition and recording with generated
+EVT3 RAW through OpenEB, including all recording modes, repeated HDF5 arming,
+an injected transport disconnect and reconnect, simulated PPS and exact
+desktop/headless parity. The replay source never discovers USB devices or
+connects to GPSD. Test recordings go in temporary directories.
+
+```sh
+ctest --test-dir build/Release -R '^desktop_' --output-on-failure
+```
+
+The `--validation-camera-raw` fixture runs the normal capture lifecycle against
+an immutable, bounded RAW file. It can exercise runtime recording transitions
+and reconnect logic. `--validation-replay` instead assigns deterministic
+receipt clocks and simulated bias capabilities for exact comparison across
+rendering speeds. Neither command supplies field calibration.

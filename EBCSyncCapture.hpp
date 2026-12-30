@@ -24,7 +24,7 @@
 #include "acquisition/lifecycle.hpp"
 #include "recording/session.hpp"
 #include "recording/session_audit.hpp"
-#include "GUIControl.hpp"
+#include "desktop/observation_controls.hpp"
 #include <metavision/sdk/driver/camera.h>
 #include "recording/raw_async_writer.hpp"
 #include "performance/live_snapshot.hpp"
@@ -69,11 +69,13 @@ public:
              std::optional<std::filesystem::path> ppsEpochFifo = std::nullopt,
              std::chrono::milliseconds validationHdf5Cycle = std::chrono::milliseconds{0},
              bool validationReconnect = false, bool validationPps = false,
-             std::optional<std::chrono::milliseconds> rawGap = std::nullopt);
+             std::optional<std::chrono::milliseconds> rawGap = std::nullopt,
+             ebc::desktop::RunControls run_controls = {},
+             const std::optional<std::filesystem::path> &validation_camera_raw = std::nullopt);
 
 private:
     // Metavision::Camera cam; // create the camera
-    GUIControl controlScreen;
+    ebc::desktop::ObservationControls controls;
     std::string cameraName;
 
     std::atomic<bool> exitFlag = false;
@@ -123,8 +125,8 @@ private:
     uint32_t fps = 10;
     void stop(void);
 
-    void updateGUI(void);
-    void updateTimingGUI(void);
+    void refresh_capture_state(void);
+    void poll_observation(void);
 
     /**
      * @brief

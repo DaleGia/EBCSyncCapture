@@ -21,9 +21,8 @@ packages="
     libboost-program-options-dev libboost-filesystem-dev libboost-timer-dev
     libboost-chrono-dev libboost-thread-dev
     libprotobuf-dev protobuf-compiler libhdf5-dev hdf5-tools nlohmann-json3-dev
-    libglew-dev libglfw3-dev libcanberra-gtk-module
-    libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxext-dev libxxf86vm-dev libgl1-mesa-dev
-    libgps-dev zenity
+    qt6-base-dev libgl-dev
+    libgps-dev
     python3 python3-dev python3-venv
 "
 

@@ -26,7 +26,7 @@ cmake -S "$source_dir" -B "$build_dir" -DCMAKE_BUILD_TYPE=Release \
     -DBUILD_TESTING=OFF -DBUILD_SAMPLES=OFF \
     -DCOMPILE_PYTHON3_BINDINGS=OFF -DUDEV_RULES_SYSTEM_INSTALL=OFF \
     "$@" \
-    -DMETAVISION_SELECTED_MODULES="base;core;driver;ui" \
+    -DMETAVISION_SELECTED_MODULES="base;core;driver" \
     -DCMAKE_CXX_FLAGS="${CXXFLAGS:-} -include $compat_header" \
     -DCMAKE_INSTALL_PREFIX="$prefix"
 cmake --build "$build_dir" --parallel "$jobs"

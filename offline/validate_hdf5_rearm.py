@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import struct
+import subprocess
 from pathlib import Path
 import tempfile
 
@@ -13,7 +14,7 @@ import numpy as np
 from raw_timing import RawTimingAudit
 from scientific import ScientificRecording
 from validate_recording_modes import (bounded_run, check_raw, events,
-                                      raw_events_in_camera_epoch, write_validation_profile)
+                                      raw_events_in_camera_epoch, run as validate_modes, write_validation_profile)
 
 
 def use_private_settings(root):
@@ -76,11 +77,11 @@ def check_hdf5(path, raw, proof, original, mode, segment):
     return int(first), int(end), int(session_origin), len(indices)
 
 
-def rearm(app, benchmark, root, delay):
+def rearm(app, benchmark, root, delay, source_options=()):
     use_private_settings(root)
     seed = root / "seed"
     seed.mkdir()
-    bounded_run([app, "--auto-exit-ms", "650", "--raw-recording-root", seed])
+    bounded_run([app, *source_options, "--auto-exit-ms", "650", "--raw-recording-root", seed])
     _, _, initial = check_raw(seed, benchmark)
     profile = root / "fixture.json"
     write_validation_profile(initial, profile)
@@ -94,7 +95,7 @@ def rearm(app, benchmark, root, delay):
     output.mkdir()
     raw_folder.mkdir()
     render = ["--validation-ui-delay-ms", str(delay)] if delay else ["--start-preview"]
-    status = bounded_run([app, "--auto-exit-ms", "10500", "--raw-recording-root", output,
+    status = bounded_run([app, *source_options, "--auto-exit-ms", "10500", "--raw-recording-root", output,
                           "--detection-profile", profile, "--validation-hdf5-cycle-ms", "650",
                           *render], include_stderr=True)
     assert "continuous_fallback=0" in status, status
@@ -125,12 +126,12 @@ def rearm(app, benchmark, root, delay):
           flush=True)
 
 
-def reconnect(app, benchmark, root):
+def reconnect(app, benchmark, root, source_options=()):
     use_private_settings(root)
     output = root / "raw"
     output.mkdir()
     interrupted = root / "interrupted.h5"
-    status = bounded_run([app, "--auto-exit-ms", "6200", "--raw-recording-root", output,
+    status = bounded_run([app, *source_options, "--auto-exit-ms", "6200", "--raw-recording-root", output,
                           "--continuous-hdf5", interrupted, "--hdf5-compression", "none",
                           "--validation-reconnect", "--validation-ui-delay-ms", "200"],
                          include_stderr=True)
@@ -149,10 +150,10 @@ def reconnect(app, benchmark, root):
           flush=True)
 
 
-def simulated_pps(app, root):
+def simulated_pps(app, root, source_options=()):
     use_private_settings(root)
     output = root / "simulated-pps.h5"
-    status = bounded_run([app, "--auto-exit-ms", "10000", "--continuous-hdf5", output,
+    status = bounded_run([app, *source_options, "--auto-exit-ms", "10000", "--continuous-hdf5", output,
                          "--hdf5-compression", "none", "--validation-pps",
                          "--validation-ui-delay-ms", "200"], include_stderr=True)
     transitions = [line.rsplit(" ", 1)[-1] for line in status.splitlines()
@@ -172,41 +173,41 @@ def simulated_pps(app, root):
     print(f"Preview disabled: simulated GUI timing transitions {transitions}", flush=True)
 
 
-def deterministic_replay(app, benchmark, pid_replay, root):
-    use_private_settings(root)
-    seed = root / "seed"
-    seed.mkdir()
-    bounded_run([app, "--auto-exit-ms", "650", "--raw-recording-root", seed])
-    source, _, _ = check_raw(seed, benchmark)
-    header = bytearray()
-    with source.open("rb") as handle:
-        while len(header) < 16384:
-            line = handle.readline(4096)
-            assert line.startswith(b"%")
-            if not line.startswith((b"% date ", b"% serial_number ")):
-                header.extend(line)
-            if line == b"% end\n":
-                break
-        else:
-            raise ValueError("camera RAW header has no terminator")
-    assert b"EVT3" in header
+def write_replay_fixture(path, realtime=False):
+    header = (b"% camera_integrator_name Prophesee\n"
+              b"% format EVT3;width=1280;height=720\n"
+              b"% plugin_integrator_name Prophesee\n"
+              b"% plugin_name hal_plugin_prophesee\n"
+              b"% serial_number validation\n"
+              b"% end\n")
     expected = []
     payload = bytearray()
-    for index in range(9600):
-        time = 11_000 + (index // 2) * 1000
+    repetitions = 16 if realtime else 2
+    for index in range(16_000 * repetitions if realtime else 9600):
+        time = 11_000 + (index // repetitions) * 1000
         x, y, polarity = index % 37, index % 51, index % 3 == 0
+        if realtime and index % repetitions < 12:
+            x, y = 320 + index % 2, 200 + (index // 2) % 2
         expected.append((time, x, y, polarity))
         payload.extend(struct.pack("<HHHH", 0x8000 | (time >> 12), 0x6000 | (time & 4095),
                                    y, 0x2000 | (polarity << 11) | x))
+    path.write_bytes(header + payload)
+    return expected
+
+
+def deterministic_replay(app, pid_replay, root):
+    use_private_settings(root)
     source = root / "deterministic.raw"
-    source.write_bytes(header + payload)
+    expected = write_replay_fixture(source)
     outputs = []
     reports = []
     for label, render in [("headless", []), ("gui", ["--validation-ui-delay-ms", "200"])]:
         capture = root / f"{label}.h5"
         log = root / f"{label}.jsonl"
-        bounded_run([app, "--auto-exit-ms", "3000", "--validation-replay", source,
-                     "--continuous-hdf5", capture, "--pid-log", log, *render])
+        status = bounded_run([app, "--auto-exit-ms", "3000", "--validation-replay", source,
+                              "--continuous-hdf5", capture, "--pid-log", log, *render])
+        if render:
+            print(next(line for line in status.splitlines() if line.startswith("Qt replay presented")), flush=True)
         bounded_run([pid_replay, log])
         reports.append(log.read_text().splitlines())
         outputs.append(capture)
@@ -223,8 +224,23 @@ def deterministic_replay(app, benchmark, pid_replay, root):
             if name == "timing/external_triggers" and name not in left:
                 continue
             np.testing.assert_array_equal(left[name][:], right[name][:], err_msg=name)
-    print(f"Same RAW with no render and 200 ms GUI delay: {len(expected)} identical events, "
+    print(f"Same RAW with headless and 200 ms Qt rendering delay: {len(expected)} identical events, "
           f"timing tables, and {len(iterations)} identical simulated PID decisions", flush=True)
+
+
+    fault = root / "fault.h5"
+    result = subprocess.run([app, "--auto-exit-ms", "3000", "--validation-replay", source,
+                             "--continuous-hdf5", fault, "--pid-log", root / "fault.jsonl",
+                             "--validation-ui-delay-ms", "200", "--validation-replay-fault"],
+                            capture_output=True, text=True, timeout=15)
+    assert result.returncode != 0 and not fault.exists(), result
+    assert "Camera disconnected | Incomplete HDF5 preview=0" in result.stderr, result.stderr
+    assert "injected replay transport loss: recording incomplete" in result.stderr, result.stderr
+    with h5py.File(f"{fault}.partial") as handle:
+        assert handle.attrs["complete"] == b"no"
+        assert 0 < len(handle["events/data"]) < len(expected)
+    print("Injected replay transport loss remained visible with preview off and left an incomplete file",
+          flush=True)
 
 
 if __name__ == "__main__":
@@ -232,20 +248,29 @@ if __name__ == "__main__":
     parser.add_argument("application", type=Path)
     parser.add_argument("storage_bench", type=Path)
     parser.add_argument("--temp-parent", type=Path)
-    parser.add_argument("--case", choices=("rearm", "reconnect", "pps", "replay"), required=True)
+    parser.add_argument("--case", choices=("modes", "rearm", "reconnect", "pps", "replay"), required=True)
     parser.add_argument("--pid-replay", type=Path)
+    parser.add_argument("--offline-source", action="store_true")
     parser.add_argument("--delay", type=int, choices=(0, 200), default=0)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir=args.temp_parent, prefix="ebc-hdf5-runtime-") as temp:
         root = Path(temp).resolve()
-        if args.case == "rearm":
-            rearm(args.application.resolve(), args.storage_bench.resolve(), root, args.delay)
+        source_options = ()
+        fixture = None
+        if args.offline_source and args.case != "replay":
+            fixture = root / "transport.raw"
+            write_replay_fixture(fixture, realtime=True)
+            source_options = ("--validation-camera-raw", fixture)
+        if args.case == "modes":
+            use_private_settings(root)
+            validate_modes(args.application.resolve(), args.storage_bench.resolve(), root, fixture)
+        elif args.case == "rearm":
+            rearm(args.application.resolve(), args.storage_bench.resolve(), root, args.delay, source_options)
         elif args.case == "reconnect":
-            reconnect(args.application.resolve(), args.storage_bench.resolve(), root)
+            reconnect(args.application.resolve(), args.storage_bench.resolve(), root, source_options)
         elif args.case == "pps":
-            simulated_pps(args.application.resolve(), root)
+            simulated_pps(args.application.resolve(), root, source_options)
         else:
             if args.pid_replay is None:
                 parser.error("--case replay requires --pid-replay")
-            deterministic_replay(args.application.resolve(), args.storage_bench.resolve(),
-                                 args.pid_replay.resolve(), root)
+            deterministic_replay(args.application.resolve(), args.pid_replay.resolve(), root)

@@ -56,7 +56,7 @@ does not return UTC.
 
 The camera trigger callback only timestamps rising edges and updates the timing
 model. It does no file I/O and never updates GUI widgets. GPSD runs in one
-reconnecting reader thread and publishes immutable snapshots. NanoGUI reads
+reconnecting reader thread and publishes immutable snapshots. Qt reads
 those snapshots on its own UI thread. While native RAW recording is active,
 both producers submit small records to a bounded audit queue; its worker writes
 PPS and GNSS rows. The decoded-event producer uses the same queue for segment
