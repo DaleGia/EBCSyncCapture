@@ -7,7 +7,8 @@ submodule is therefore pinned to tag 4.6.2. Do not update OpenEB independently o
 the IDS plugin: a mismatched major ABI prevents camera discovery.
 
 - Ubuntu 22.04 is the vendor target for the pinned IDS plugin.
-- Ubuntu 24.04 must be checked separately and is not yet hardware-validated here.
+- Ubuntu 24.04 passes clean Debug and Release builds. Camera streaming on this
+  distro remains unverified with the pinned IDS plugin.
 - The current development host is Ubuntu 26.04.1 with GCC 15.2. This combination
   is outside the vendor-tested target and remains a compatibility experiment.
 
@@ -165,10 +166,33 @@ With the local Metavision environment active and GPSD/OpenCV development package
 installed:
 
 ```sh
-cmake -S . -B build/Release -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_PREFIX_PATH="$PWD/.local/metavision-4.6.2"
-cmake --build build/Release -j2
+for mode in Debug Release; do
+  cmake -S . -B "build/$mode" -DCMAKE_BUILD_TYPE="$mode" \
+    -DCMAKE_PREFIX_PATH="$PWD/.local/metavision-4.6.2"
+  cmake --build "build/$mode" --parallel 2
+done
 ```
 
 The old `install.sh` entry point now installs dependencies only. It no longer
 copies repository files into `/etc` or restarts services.
+
+## Clean build verification
+
+| Ubuntu Base release | GCC | System CMake | OpenCV | GPSD headers | HDF5 | Zenity |
+| --- | --- | --- | --- | --- | --- | --- |
+| 22.04.5 | 11.4.0 | 3.22.1 | 4.5.4 | 3.22 | 1.10.7 | 3.42.1 |
+| 24.04.5 | 13.3.0 | 3.28.3 | 4.6.0 | 3.25 | 1.10.10 | 4.0.1 |
+
+Fresh isolated worktrees built the pinned OpenEB SDK and linked the full
+NanoGUI application and camera tools in Debug and Release on each platform.
+Runtime library resolution and CLI loading passed in all four builds.
+The isolated SDK builds disabled the optional native HDF5/ECF module.
+The custom HDF5 read/write tests ran in both configurations on both releases.
+The two ENOSPC tests skipped in these isolated environments because nested
+mount namespaces were unavailable. They ran on the development host.
+
+The IDS 4.6.2.2 plugin's shared dependencies resolved in both build
+environments. Vendor support for this package targets Ubuntu 22.04.
+USB acquisition on these two isolated platforms remains unverified.
+The covered-camera acquisition results on the Ubuntu 26.04 development host
+are recorded in the [hardware audit](HARDWARE_AUDIT_2026-12-27.md).
