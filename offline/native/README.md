@@ -59,6 +59,21 @@ HDF5 finalisation and filesystem synchronisation. The read rate materialises
 the packed HDF5 rows but does not reconstruct timestamps. It is a repeatable
 storage microbenchmark, not measured camera throughput.
 
+The hosted workflow also measures the production asynchronous writer with
+512-event blocks, under a bounded producer queue and temporary storage.
+This command checks each source index and exact camera-time, coordinate and
+polarity tuple using the Python scientific reader:
+
+```sh
+python3 offline/native/bench_scientific.py build/offline/native/ebc_scientific_writer_bench \
+  --async-verify --events 10000000 --trials 1 --compression -1 1 6
+```
+
+The write measurement includes input generation, queue drain and file
+finalization. The readback measurement includes exact verification. The
+deterministic fixture has repeated timestamps and spatial patterns, so the
+compression ratio is specific to that fixture. This measures the writer and
+reader separately from acquisition and detection.
 Use experiment.read(path) to iterate (source_index, events). timing.Clock.receipt(camera_us, monotonic_ns, host_utc_ns, reset=False) establishes segments and detects host steps. Supply independently matched PPS using add(camera_us, utc_ns). Live estimates use a rolling median of pairwise slopes, residual checks, holdover and an expiry. Offline interpolation never crosses segments. timing.timed_blocks(path, clock, segment, receipts) adds clock estimates and uncertainty. See validate.py for the required batch receipt format. Error estimates use assumed drift and floor values, not confidence intervals. No optical latency correction or automatic GNSS message pairing is implied. tracks.associate(path) links seed positions into constant-velocity tracks offline. The tracker permits short gaps and uses greedy gated assignment. It can swap identities in crowded scenes. It does not suppress stationary acquisition triggers.
 
 ## Experiments

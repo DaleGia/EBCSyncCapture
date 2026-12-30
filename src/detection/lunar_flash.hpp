@@ -142,12 +142,15 @@ public:
 
         if (!block->events().empty()) {
             history_.push_back({block});
+            // A nonzero history budget keeps the newest entry resident
+            // even when insertion evicts all earlier ones.
+            auto &current = history_.back();
             const auto &events = block->events();
             try {
                 for (std::size_t index = 0; index < events.size(); ++index) {
                     const auto &event = events[index];
                     tiles_[tile_of(event)].push_back({&event, metadata.first_event_index + index});
-                    ++history_.back().end;
+                    ++current.end;
                     ++history_events_;
                     while (history_events_ > configuration_.maximum_history_events) {
                         history_begin_us_ = std::max(history_begin_us_,
@@ -157,7 +160,7 @@ public:
                     }
                 }
             } catch (...) {
-                if (history_.back().end == 0) history_.pop_back();
+                if (current.end == 0) history_.pop_back();
                 throw;
             }
         }

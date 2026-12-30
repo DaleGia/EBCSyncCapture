@@ -242,7 +242,9 @@ public:
         for (std::size_t index = 0; index < block->events().size(); ++index) {
             const auto &event = block->events()[index];
             if (event.camera_us < profile_.bin_origin_us) continue;
-            auto bin = bin_for(event.camera_us);
+            const bool in_current_bin = have_bin_ && event.camera_us >= active_bin_begin_us_ &&
+                                        event.camera_us < active_bin_end_us_;
+            auto bin = in_current_bin ? bin_number_ : bin_for(event.camera_us);
             if (rejected_bin_ && rejected_bin_->first == segment_) {
                 if (bin <= rejected_bin_->second) continue;
                 rejected_bin_.reset();
@@ -253,7 +255,7 @@ public:
                 if (have_bin_ && bin < bin_number_) {
                     throw std::invalid_argument("detection bin moved backwards");
                 }
-                const auto boundary = have_bin_ ? bin_begin(bin_number_) + profile_.bin_us : bin_begin(bin);
+                const auto boundary = have_bin_ ? active_bin_end_us_ : bin_begin(bin);
                 finalize_bin(false);
                 if (boundary_sink_) {
                     auto next = boundary_sink_(segment_, boundary, metadata.first_event_index + index,
@@ -267,6 +269,8 @@ public:
                     }
                 }
                 bin_number_ = bin;
+                active_bin_begin_us_ = bin_begin(bin);
+                active_bin_end_us_ = active_bin_begin_us_ + profile_.bin_us;
                 have_bin_ = true;
             }
             if (surface_->accept(event)) {
@@ -532,6 +536,8 @@ private:
     std::uint64_t expected_sequence_{0};
     std::uint64_t expected_source_index_{0};
     std::int64_t bin_number_{0};
+    std::int64_t active_bin_begin_us_{0};
+    std::int64_t active_bin_end_us_{0};
     bool have_block_{false};
     bool have_bin_{false};
 };

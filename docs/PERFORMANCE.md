@@ -190,6 +190,15 @@ offered events divided by feed wall time. Use the actual rate and the post-drain
 processed count when interpreting losses. A finished CI job is a completed
 measurement. Camera, filesystem and integration testing remain part of #18.
 
+The hosted job builds the original and optimized detector with the same
+instrumentation on a single runner. It compares day and night lunar
+fixtures at the level of candidate and confirmation tables and stored
+source-indexed event tuples. The report profiles time in history retention,
+lunar ingestion, seed detection, lunar confirmation and window handling.
+Detector time includes the callbacks it invokes. Worker timings are
+elapsed time within each measured stage, and do not include queue wait
+or final observation shutdown.
+
 On an idle development host the same commands can be run from a Release build:
 
 ```sh
