@@ -19,6 +19,10 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   package:
     name: Build x86-64 AppImage on Ubuntu 22.04
