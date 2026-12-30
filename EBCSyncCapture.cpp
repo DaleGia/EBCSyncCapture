@@ -814,6 +814,7 @@ public:
                   << " preview_rejected_events=" << preview.rejected_events
                   << " preview_queue_high_water_bytes="
                   << preview.high_water_bytes
+                  << " processed_events=" << processed_events_
                   << " science_accepted_events=" << science.accepted_events
                   << " science_rejected_events=" << science.rejected_events
                   << " science_queue_high_water_bytes="
@@ -3089,6 +3090,68 @@ bool EBCSyncCapture::createRecordingDirectory()
 
 namespace {
 
+// A host-paced synthetic source exercises the real CD callback and science
+// worker without opening a camera, starting GPSD, or writing a recording.
+void benchmark_throughput(const std::string &scenario) {
+    using Clock = std::chrono::steady_clock;
+    if (scenario != "sustained" && scenario != "burst")
+        throw std::invalid_argument("usage: EBCSyncCapture --benchmark-throughput sustained|burst");
+
+    constexpr std::uint16_t width = 1280, height = 720;
+    constexpr std::size_t batch_size = 8192;
+    constexpr std::size_t pattern_size = 262144;
+    const bool burst = scenario == "burst";
+    const std::uint64_t rate = burst ? 20'000'000 : 10'000'000;
+    const std::uint64_t duration_us = burst ? 500'000 : 10'000'000;
+    const std::uint64_t count = rate * duration_us / 1'000'000;
+
+    std::vector<Metavision::EventCD> pattern;
+    pattern.reserve(pattern_size);
+    std::uint64_t generator = 0x45424353594e43ULL;
+    for (std::size_t i = 0; i < pattern_size; ++i) {
+        generator ^= generator >> 12;
+        generator ^= generator << 25;
+        generator ^= generator >> 27;
+        const auto bits = generator * 0x2545f4914f6cdd1dULL;
+        pattern.emplace_back(bits % width, (bits >> 16) % height, (bits >> 32) & 1, 0);
+    }
+    Metavision::PeriodicFrameGenerationAlgorithm frames(width, height, 10'000, 20);
+    std::atomic<bool> preview{false};
+    ebc::profiles::LiveProfiles profiles(ebc::profiles::defaults().front(), width, height,
+                                         LiveProcessing::required_history_us);
+    LiveProcessing science(width, height, frames, preview, true, std::nullopt, false, -1,
+        {}, {}, nullptr, {}, {}, {}, {}, profiles, {});
+    science.start_performance([] { return LiveProcessing::RawStatus{}; }, [] { return 0; });
+
+    std::uint64_t submitted = 0;
+    std::int64_t maximum_schedule_late_us = 0;
+    const auto started = Clock::now();
+    while (submitted < count && !shutdown_requested) {
+        const auto size = std::min<std::uint64_t>(batch_size, count - submitted);
+        auto *begin = pattern.data() + submitted % pattern_size;
+        auto *end = begin + size;
+        for (std::uint64_t i = 0; i < size; ++i)
+            begin[i].t = (submitted + i) * 1'000'000 / rate;
+        const auto due = started + std::chrono::microseconds((submitted + size) * 1'000'000 / rate);
+        std::this_thread::sleep_until(due);
+        maximum_schedule_late_us = std::max(maximum_schedule_late_us,
+            std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - due).count());
+        science.stream_heartbeat();
+        science.submit(begin, end);
+        submitted += size;
+    }
+    const auto feeding_completed = Clock::now();
+    science.stop();
+    const auto completed = Clock::now();
+    const auto seconds = [](auto duration) { return std::chrono::duration<double>(duration).count(); };
+    std::cout << "Throughput benchmark: scenario=" << scenario << " target_events_per_s=" << rate
+              << " offered_events=" << submitted << " nominal_s=" << duration_us / 1e6
+              << " feed_wall_s=" << seconds(feeding_completed - started)
+              << " drain_wall_s=" << seconds(completed - feeding_completed)
+              << " max_schedule_late_us=" << maximum_schedule_late_us << std::endl;
+    if (submitted != count) throw std::runtime_error("throughput benchmark interrupted");
+}
+
 // Offline fixture for the live science consumer and PID decision code. The
 // artificial receipt clock and bias readback never enter a live observation.
 class ReplayBiasHardware final : public ebc::bias::Hardware {
@@ -3290,6 +3353,13 @@ int main(int argc, char **argv)
 {
     try
     {
+        if (argc > 1 && std::string(argv[1]) == "--benchmark-throughput") {
+            if (argc != 3) throw std::invalid_argument("usage: EBCSyncCapture --benchmark-throughput sustained|burst");
+            std::signal(SIGINT, request_shutdown);
+            std::signal(SIGTERM, request_shutdown);
+            benchmark_throughput(argv[2]);
+            return EXIT_SUCCESS;
+        }
         auto options = parse_options(argc, argv);
         if (options.validation_replay) {
             validate_replay(options);

@@ -166,3 +166,33 @@ covered-camera and fault-injection measurements.
 
 Final automated checks passed 23/23 in Release, 7/7 under focused
 ASan/UBSan and 3/3 under focused TSan.
+
+
+## Paced synthetic throughput
+
+Run the `Paced synthetic production pipeline` job in
+[AppImage and acquisition benchmarks](../.github/workflows/appimage-validation.yml)
+for a camera-free host benchmark. It feeds deterministic full-sensor events into
+the production C++ acquisition callback and science workers, with the default
+lunar-night detector and full-sensor history active. Preview, bias hardware and
+disk recording are disabled for these two runs.
+
+| Scenario | Scheduled input | Nominal duration | Offered events |
+| --- | --- | --- | --- |
+| Sustained | 10 MEv/s | 10 s | 100 million |
+| Burst | 20 MEv/s | 500 ms | 10 million |
+
+The summary records actual feed and drain times, maximum lateness against the
+input schedule, callback latency, exact offered and processed counts, sampled
+lag, history, queue and pool high-water marks, and software rejections. The
+artifact also records runner CPU and peak RSS. Effective feed throughput is
+offered events divided by feed wall time. Use the actual rate and the post-drain
+processed count when interpreting losses. A finished CI job is a completed
+measurement. Camera, filesystem and integration testing remain part of #18.
+
+On an idle development host the same commands can be run from a Release build:
+
+```sh
+./build/Release/EBCSyncCapture --benchmark-throughput sustained
+./build/Release/EBCSyncCapture --benchmark-throughput burst
+```
