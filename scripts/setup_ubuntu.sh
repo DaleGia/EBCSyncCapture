@@ -28,12 +28,19 @@ packages="
     python3 python3-dev python3-venv
 "
 
+install_packages() {
+    if [ -n "$assume_yes" ]; then
+        sudo env DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends "$@"
+    else
+        sudo apt-get install --no-install-recommends "$@"
+    fi
+}
+
 sudo apt-get update
 # shellcheck disable=SC2086
-sudo apt-get install ${assume_yes:+$assume_yes} --no-install-recommends $packages
+install_packages $packages
 if [ "$with_gpsd" -eq 1 ]; then
-    # shellcheck disable=SC2086
-    sudo apt-get install ${assume_yes:+$assume_yes} --no-install-recommends gpsd gpsd-clients
+    install_packages gpsd gpsd-clients
     echo "Build dependencies and optional GPSD packages installed."
 else
     echo "Build dependencies installed. GPSD packages and service configuration were left alone."
