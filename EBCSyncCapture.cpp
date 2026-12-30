@@ -851,6 +851,7 @@ public:
                   << " scientific_queue_high_water_bytes="
                   << writer.high_water_bytes
                   << " scientific_rejected_events=" << writer.rejected_events
+                  << " peak_sampled_recording_lag_us=" << peak_sampled_recording_lag_us_
                   << " scientific_finalized=" << writer.finalized
                   << " incoming_ev_s=" << performance.incoming_events_per_second
                   << " processed_ev_s=" << performance.processed_events_per_second
@@ -1027,6 +1028,8 @@ private:
                                  *snapshot.disk_available < fallback_minimum_space);
         snapshot.metrics = monitor_.sample(now);
         peak_sampled_lag_us_ = std::max(peak_sampled_lag_us_, snapshot.metrics.processing_lag_us.value_or(0));
+        peak_sampled_recording_lag_us_ = std::max(peak_sampled_recording_lag_us_,
+                                                 snapshot.metrics.recording_lag_us.value_or(0));
         const auto fill = [](const QueueSample &queue) {
             return std::max(queue.capacity_bytes ?
                 static_cast<double>(queue.used_bytes) / queue.capacity_bytes : 0.0,
@@ -1622,6 +1625,7 @@ private:
     std::int64_t next_performance_report_ns_{0};
     std::int64_t recording_started_ns_{0};
     std::int64_t peak_sampled_lag_us_{0};
+    std::int64_t peak_sampled_recording_lag_us_{0};
     std::clock_t previous_cpu_{0};
     ebc::performance::BacklogHysteresis science_backlog_;
     bool previous_skip_{false};
@@ -3106,9 +3110,11 @@ bool EBCSyncCapture::createRecordingDirectory()
 
 namespace {
 
-// A host-paced synthetic source exercises the real CD callback and science
-// worker without opening a camera, starting GPSD, or writing a recording.
-void benchmark_throughput(const std::string &scenario) {
+// A host-paced synthetic source exercises the real CD callback, science
+// worker and optional continuous writer without opening a camera or GPSD.
+void benchmark_throughput(const std::string &scenario,
+                          const std::optional<std::filesystem::path> &output,
+                          int compression, bool force_overload) {
     using Clock = std::chrono::steady_clock;
     if (scenario != "sustained" && scenario != "burst")
         throw std::invalid_argument("usage: EBCSyncCapture --benchmark-throughput sustained|burst");
@@ -3135,8 +3141,13 @@ void benchmark_throughput(const std::string &scenario) {
     std::atomic<bool> preview{false};
     ebc::profiles::LiveProfiles profiles(ebc::profiles::defaults().front(), width, height,
                                          LiveProcessing::required_history_us);
-    LiveProcessing science(width, height, frames, preview, true, std::nullopt, false, -1,
-        {}, {}, nullptr, {}, {}, {}, {}, profiles, {}, true);
+    ebc::performance::ValidationStalls stalls;
+    if (force_overload) stalls.writer = std::chrono::milliseconds(1500);
+    const ebc::recording::ScientificWriterInitialMetadata metadata{
+        "{}", ebc::profiles::to_json(profiles.initial()).dump(),
+        R"({"event_source":"paced synthetic benchmark","recording_mode":"continuous_unfiltered","absolute_utc":"unavailable"})"};
+    LiveProcessing science(width, height, frames, preview, true, output, output.has_value(), compression,
+        {}, stalls, nullptr, metadata, {}, {}, {}, profiles, {}, true);
     science.start_performance([] { return LiveProcessing::RawStatus{}; }, [] { return 0; });
 
     std::uint64_t submitted = 0;
@@ -3157,6 +3168,7 @@ void benchmark_throughput(const std::string &scenario) {
         submitted += size;
     }
     const auto feeding_completed = Clock::now();
+    if (output && submitted != count) science.abort_scientific("recording benchmark interrupted");
     science.stop();
     const auto completed = Clock::now();
     const auto seconds = [](auto duration) { return std::chrono::duration<double>(duration).count(); };
@@ -3165,7 +3177,12 @@ void benchmark_throughput(const std::string &scenario) {
               << " feed_wall_s=" << seconds(feeding_completed - started)
               << " drain_wall_s=" << seconds(completed - feeding_completed)
               << " max_schedule_late_us=" << maximum_schedule_late_us << std::endl;
-    if (submitted != count) throw std::runtime_error("throughput benchmark interrupted");
+    if (submitted != count) {
+        if (output) throw std::runtime_error("recording benchmark interrupted");
+        throw std::runtime_error("throughput benchmark interrupted");
+    }
+    if (output && !science.scientific_finalized())
+        throw std::runtime_error("benchmark recording remained incomplete");
     if (!science.processing_succeeded()) throw std::runtime_error("callback or science worker failed during benchmark");
 }
 
@@ -3371,10 +3388,28 @@ int main(int argc, char **argv)
     try
     {
         if (argc > 1 && std::string(argv[1]) == "--benchmark-throughput") {
-            if (argc != 3) throw std::invalid_argument("usage: EBCSyncCapture --benchmark-throughput sustained|burst");
+            constexpr auto usage =
+                "usage: EBCSyncCapture --benchmark-throughput sustained|burst "
+                "[OUTPUT.h5 none|0..9 [--force-writer-overload]]";
+            if (argc != 3 && argc != 5 && argc != 6) throw std::invalid_argument(usage);
+            std::optional<std::filesystem::path> output;
+            int compression = -1;
+            const bool force_overload = argc == 6;
+            if (argc >= 5) {
+                output = argv[3];
+                const std::string codec = argv[4];
+                if (codec != "none") {
+                    if (codec.size() != 1 || codec.front() < '0' || codec.front() > '9')
+                        throw std::invalid_argument(usage);
+                    compression = codec.front() - '0';
+                }
+                if (force_overload && (std::string(argv[5]) != "--force-writer-overload" ||
+                                       std::string(argv[2]) != "burst"))
+                    throw std::invalid_argument(usage);
+            }
             std::signal(SIGINT, request_shutdown);
             std::signal(SIGTERM, request_shutdown);
-            benchmark_throughput(argv[2]);
+            benchmark_throughput(argv[2], output, compression, force_overload);
             return EXIT_SUCCESS;
         }
         auto options = parse_options(argc, argv);
