@@ -14,6 +14,11 @@ source /etc/os-release
     exit 2
 }
 output=$(realpath -m -- "$1")
+if [[ -e $output || -L $output ]]; then
+    echo "Output already exists at $output" >&2
+    exit 2
+fi
+mkdir -p -- "$(dirname "$output")"
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 cd "$work"
