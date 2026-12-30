@@ -43,14 +43,28 @@ def run(app, bench, parent, gui_delay=0):
             raw_root = root / policy
             raw_root.mkdir()
             output = root / f"{policy}.h5"
+            bias_mode, mode_code = ("manual", 0) if policy == "preserve" else ("locked", 2)
+            pid_log = root / f"{policy}-{bias_mode}.jsonl"
             preview_options = ["--start-preview"] if policy == "preserve" else []
             log = bounded_run([app, *preview_options, *ui, "--auto-exit-ms", "3300", "--validation-science-stall-ms",
                                stall_ms, "--performance-config", config, "--raw-recording-root", raw_root,
                                "--detection-profile", profile, "--scientific-hdf5", output,
-                               "--hdf5-compression", "none"], include_stderr=True)
+                               "--hdf5-compression", "none", "--pid-log", pid_log,
+                               "--bias-mode", bias_mode], include_stderr=True)
             transitions = [line for line in log.splitlines() if line.startswith("Performance transition")]
             assert any("warning=3" in transition and "preview_shed=1" in transition for transition in transitions), log
             assert any("warning=0" in transition and "preview_shed=0" in transition for transition in transitions), log
+            pressure = next((index for index, row in enumerate(transitions)
+                             if "bias_pressure=1" in row), None)
+            assert pressure is not None, log
+            assert any("preview_shed=1" in row and "bias_pressure=0" in row for row in transitions[:pressure]), log
+            assert any("bias_pressure=0" in row for row in transitions[pressure + 1:]), log
+            iterations = [json.loads(row) for row in pid_log.read_text().splitlines()[1:]]
+            assert iterations and all(
+                row["type"] == "iteration" and row["decision"]["mode"] == mode_code and
+                not row["decision"]["write_attempted"] and
+                row["decision"]["effective_total_target_eps"] == row["decision"]["requested_total_target_eps"]
+                for row in iterations), pid_log
             summary = next(line for line in log.splitlines() if line.startswith("Live processing summary"))
             print(summary, flush=True)
             if policy == "preserve":

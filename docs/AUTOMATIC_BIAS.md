@@ -59,7 +59,8 @@ state. An overload policy may supply a temporary effective total target, which
 is recorded separately from the observer's requested target. The override
 requires `allow_overload_target` in the controller configuration and Auto
 Track mode. It can lower the effective target to the supplied rate. The
-live overload monitor awaits the calibrated live Auto Track connection.
+app routes sustained science backlog to the bias worker after preview
+shedding. Calibrated Auto Track operation remains to be verified on the camera.
 
 Writes are bounded to the recommended ranges. Both values are read before a
 paired update and every write is immediately read back. If either write or
@@ -119,7 +120,9 @@ and photometric effects.
 ## Live operation
 
 The Bias tab shows the live mode, hardware readback, and pointing inhibit.
-Manual is the normal startup mode. Load a serial-matched calibration with
+Manual is the normal startup mode. Locked can also be selected directly in
+the Bias tab or with `--bias-mode locked`. It freezes the current settings
+and is available without a calibration. Load a serial-matched calibration with
 `--bias-calibration FILE.json`. After loading, select Auto Tune or Auto Track
 in the Bias tab or use `--bias-mode auto-tune|auto-track`. Auto Tune enters
 Locked after the required number of in-band updates. The calibrated ranges
@@ -194,3 +197,46 @@ cell. The repeat OFF −2 step measured 16,682 events/s. The OFF +2
 steps measured 13,919 and 11,758 events/s. The large spatial concentration,
 baseline drift and poor repeatability leave settling and safe control gains
 unverified. These measurements are specific to the covered setup.
+
+## Temperature-logged repeatability check
+
+The diagnostic can read an unmodified baseline and repeat a contrast sweep
+with the opposite step order. For example:
+
+```sh
+ebc_camera_bias_sweep --bias bias_diff_on --baseline-only \
+  --warmup-ms 8000 --settle-ms 6000 --settle-bin-ms 500 --measure-ms 6000
+
+ebc_camera_bias_sweep --bias bias_diff_on --confirm-writes --offset 2 \
+  --warmup-ms 12000 --settle-ms 2500 --settle-bin-ms 500 --measure-ms 2200
+
+ebc_camera_bias_sweep --bias bias_diff_on --confirm-writes --offset 2 --upper-first \
+  --warmup-ms 12000 --settle-ms 2500 --settle-bin-ms 500 --measure-ms 2200
+```
+
+The diagnostic logs camera serial, available SDK temperature and illumination
+readback, both polarity rates, settling bins and spatial concentration. The
+baseline mode issues no bias writes. A sweep restores changed settings and
+checks readback for the full bias map.
+
+On IDS IMX636 serial 4108867923, four covered-sensor sweeps used this warmup
+and measurement schedule for ON and OFF. The SDK reported 34–35 °C and zero
+lux. The SDK's recommended bounds were −85 to +140 for ON and −35 to +190
+for OFF. The trial explored only ±2 around zero. Every sweep verified all six original values, and a fresh camera open
+read back the same six values. The warm-up baseline recorded about 1.09 MEv/s.
+Step responses below are relative to the mean of the adjacent unchanged
+measurements, using the rate of the polarity being adjusted.
+
+| Register step | Measured response across four visits |
+| --- | --- |
+| ON −2 | −6.0% to +30.3%. Direction changed between visits. |
+| ON +2 | −34.8% to −3.8%. The reduction varied substantially. |
+| OFF −2 | 9.91–9.94 MEv/s total. One cell of the 16×9 grid contained 88.2–91.2% of events. |
+| OFF +2 | −16.5% to +10.2%. Direction changed between visits. |
+
+Unchanged total rates in the first ON sweep ranged from 0.65 to 1.21 MEv/s,
+and several settling bins still differed materially from the following
+measurement. The covered setup did not establish a repeatable local
+response for both polarities or a defensible settling time. No calibration
+was installed and the camera remained in Manual. Stable controlled
+illumination is needed to qualify the physical response.

@@ -60,9 +60,19 @@ Scientific diagnostic and integrity counters continue during shedding.
 - **Adaptive bias** has a separate controller gate. It accepts an explicitly
   enabled overload target only in Auto Track and caps the target at the
   observer's requested rate. Manual, Auto Tune and Locked do not use the
-  override. The controller was verified with simulated hardware. Connecting
-  it to live overload control awaits the calibrated live Auto Track path in
-  issue #13. The live performance policies do not change camera bias settings.
+  override. The app offers the lower target after preview is shed and science
+  backlog stays critical. Writer failures, a stalled input or recovered science
+  pressure clear the request. Disk pressure alone only raises its own warning.
+  The `bias_pressure` transition is the monitor's request. The PID iteration
+  log records the actual requested and effective targets.
+
+The controller-worker test uses a simulated sensor response with the production
+policy and recovery hysteresis. It verifies Auto Tune entering Locked, the
+original target and zero bias writes in Manual and Locked, and opt-in Auto Track
+converging within its 10% deadband at both the reduced and recovered targets.
+Pointing inhibition, restoration and complete PID-log replay are also checked.
+Calibrated Auto Track under physical overload remains an acceptance check for
+issues #13 and #8.
 
 Failed HDF5 outputs stay under their partial name. After a terminal write
 failure, the detector and acquisition workers can continue without feeding

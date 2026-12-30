@@ -65,6 +65,12 @@
 
 namespace {
 
+void write_status_line(const std::string &line) {
+    static std::mutex status_log_mutex;
+    const std::lock_guard<std::mutex> guard(status_log_mutex);
+    std::cerr << (line + '\n');
+}
+
 struct ApplicationOptions {
     std::chrono::milliseconds auto_exit{0};
     bool start_preview{false};
@@ -117,9 +123,10 @@ ApplicationOptions parse_options(int argc, char **argv) {
             if (argument == "--bias-calibration") options.bias_calibration = value;
             else if (argument == "--pid-log") options.pid_log = value;
             else if (value == "manual") options.bias_mode = ebc::bias::Mode::Manual;
+            else if (value == "locked") options.bias_mode = ebc::bias::Mode::Locked;
             else if (value == "auto-tune") options.bias_mode = ebc::bias::Mode::AutoTune;
             else if (value == "auto-track") options.bias_mode = ebc::bias::Mode::AutoTrack;
-            else throw std::invalid_argument("bias mode must be manual, auto-tune or auto-track");
+            else throw std::invalid_argument("bias mode must be manual, locked, auto-tune or auto-track");
             continue;
         }
         if (argument == "--pps-epoch-fifo") {
@@ -306,7 +313,7 @@ ApplicationOptions parse_options(int argc, char **argv) {
                 "[--raw-recording-root EXISTING_DIRECTORY] "
                 "[--raw-reserve-bytes BYTES] [--raw-cycle-ms INTERVAL] "
                 "[--target NAME] [--telescope NAME] [--filter NAME] "
-                "[--bias-mode manual|auto-tune|auto-track] [--bias-calibration FILE.json] "
+                "[--bias-mode manual|locked|auto-tune|auto-track] [--bias-calibration FILE.json] "
                 "[--pid-log FILE.csv] [--pps-epoch-fifo PATH] [--record-from-settings] "
                 "[--auto-exit-ms POSITIVE_INTEGER]");
         }
@@ -350,7 +357,7 @@ ApplicationOptions parse_options(int argc, char **argv) {
         throw std::invalid_argument("validation stalls require --auto-exit-ms up to 30000");
     if (options.validation_stalls.writer.count() && !options.scientific_hdf5)
         throw std::invalid_argument("writer stall requires a scientific HDF5 recording mode");
-    if (options.bias_mode != ebc::bias::Mode::Manual && !options.bias_calibration)
+    if (ebc::bias::requires_calibration(options.bias_mode) && !options.bias_calibration)
         throw std::invalid_argument("automatic bias mode requires a verified camera calibration");
     if (options.use_recording_settings && (options.scientific_hdf5 || options.raw_recording_root))
         throw std::invalid_argument("--record-from-settings cannot be combined with explicit recording destinations");
@@ -973,32 +980,28 @@ private:
              fill(science) >= config.queue_threshold[2] ||
              (science.oldest_receipt_monotonic_ns &&
               now - *science.oldest_receipt_monotonic_ns >= config.lag_threshold_us[2] * 1000));
-        if (critical_now) {
-            science_critical_ = true;
-            science_recovery_ = 0;
-        } else if (++science_recovery_ >= config.recovery_samples) {
-            science_critical_ = false;
-            science_recovery_ = 0;
-        }
+        const bool science_critical = science_backlog_.update(critical_now, config.recovery_samples);
         const bool fallback_feasible = capture_writer && !capture_continuous &&
             hdf5_space && *hdf5_space >= fallback_minimum_space &&
             fill(snapshot.hdf5) < config.queue_threshold[0] &&
             (!writer.oldest_monotonic_ns ||
              now - *writer.oldest_monotonic_ns < config.lag_threshold_us[1] * 1000);
-        if (bias_) bias_->overload(science_critical_ && !failed && !snapshot.metrics.stream_stalled);
         const auto actions = choose_actions(policy(), snapshot.metrics,
-                                            science_critical_, fallback_feasible);
+                                            science_critical, fallback_feasible, preview_shed_.load());
         const bool old_preview = preview_shed_.exchange(actions.shed_preview);
-        skip_detection_.store(actions.skip_detection && old_preview);
-        if (actions.continuous_fallback && old_preview)
+        if (bias_) bias_->overload(actions.request_bias_target);
+        skip_detection_.store(actions.skip_detection);
+        if (actions.continuous_fallback)
             request_fallback_.store(generation);
         snapshot.preview_shed = actions.shed_preview;
         snapshot.realtime_skip = skip_detection_.load();
         snapshot.continuous_fallback = fallback_active_.load();
         if (snapshot.metrics.warning != previous_warning_ || old_preview != snapshot.preview_shed ||
             snapshot.realtime_skip != previous_skip_ ||
-            snapshot.metrics.recording_integrity != previous_integrity_) {
-            std::cerr << "Performance transition monotonic_ns=" << now
+            snapshot.metrics.recording_integrity != previous_integrity_ ||
+            actions.request_bias_target != previous_bias_pressure_) {
+            std::ostringstream transition;
+            transition << "Performance transition monotonic_ns=" << now
                       << " segment=" << (snapshot.metrics.latest_received ?
                             std::to_string(snapshot.metrics.latest_received->segment) : "unknown")
                       << " source_exclusive=" << (snapshot.metrics.latest_received ?
@@ -1009,15 +1012,18 @@ private:
                       << " history_us=" << snapshot.history.retained_history_us
                       << " preview_shed=" << snapshot.preview_shed
                       << " skip_detection=" << snapshot.realtime_skip
+                      << " bias_pressure=" << actions.request_bias_target
                       << " writer_queue_age_ms=" << (writer.oldest_monotonic_ns ?
                           (now - *writer.oldest_monotonic_ns) / 1'000'000 : -1)
                       << " incoming_ev_s=" << snapshot.metrics.incoming_events_per_second
                       << " written_ev_s=" << snapshot.metrics.written_events_per_second
                       << " dropped=" << snapshot.metrics.software_dropped_events
-                      << " failed=" << failed << '\n';
+                      << " failed=" << failed;
+            write_status_line(transition.str());
             previous_warning_ = snapshot.metrics.warning;
             previous_skip_ = snapshot.realtime_skip;
             previous_integrity_ = snapshot.metrics.recording_integrity;
+            previous_bias_pressure_ = actions.request_bias_target;
         }
         log_losses("pool", pool_losses_.take(), 0);
         log_losses("science", science_queue_.take_loss_intervals(), 0);
@@ -1537,10 +1543,10 @@ private:
     std::int64_t recording_started_ns_{0};
     std::int64_t peak_sampled_lag_us_{0};
     std::clock_t previous_cpu_{0};
-    bool science_critical_{false};
+    ebc::performance::BacklogHysteresis science_backlog_;
     bool previous_skip_{false};
+    bool previous_bias_pressure_{false};
     bool applying_realtime_skip_{false};
-    std::size_t science_recovery_{0};
     ebc::performance::WarningLevel previous_warning_{ebc::performance::WarningLevel::Normal};
     ebc::performance::RecordingIntegrity previous_integrity_{ebc::performance::RecordingIntegrity::NotRecording};
     std::thread preview_worker_;
@@ -1631,7 +1637,7 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
     this->camera = Metavision::Camera::from_first_available();
     std::atomic<bool> camera_ready{false};
     auto *biases = this->camera.get_device().get_facility<Metavision::I_LL_Biases>();
-    if (!biases && biasCalibration)
+    if (!biases && (biasCalibration || biasMode != ebc::bias::Mode::Manual))
         throw std::runtime_error("this camera does not expose the contrast bias facility");
     const auto calibration = biasCalibration ? ebc::bias::LiveCalibration::load(*biasCalibration,
         camera.get_camera_configuration().serial_number) : ebc::bias::LiveCalibration{};
@@ -1845,10 +1851,7 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
     auto *mode_control = new nanogui::ComboBox(bias_panel,
         std::vector<std::string>{"Manual", "Auto Tune", "Locked", "Auto Track"});
     mode_control->setSelectedIndex(static_cast<int>(biasMode));
-    mode_control->setEnabled(live_bias && live_bias->eligible());
-    mode_control->setCallback([controller = live_bias.get()](int mode) {
-        if (controller) controller->request_mode(static_cast<ebc::bias::Mode>(mode));
-    });
+    mode_control->setEnabled(static_cast<bool>(live_bias));
     new nanogui::Label(bias_panel, "Pointing");
     auto *pointing = new nanogui::CheckBox(bias_panel, "Moving telescope");
     pointing->setEnabled(static_cast<bool>(live_bias));
@@ -1860,6 +1863,12 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
     restore->setCallback([controller = live_bias.get()] { if (controller) controller->request_restore(); });
     auto *bias_state = new nanogui::Label(bias_panel,
         live_bias && live_bias->eligible() ? "Manual" : "Calibration required for automatic modes");
+    mode_control->setCallback([controller = live_bias.get(), mode_control, bias_state](int mode) {
+        if (controller && !controller->request_mode(static_cast<ebc::bias::Mode>(mode))) {
+            mode_control->setSelectedIndex(static_cast<int>(controller->latest().decision.mode));
+            bias_state->setCaption("Automatic modes require a verified camera calibration");
+        }
+    });
     const std::array<nanogui::IntBox<int> *, 5> bias_fields{bias_panel->diffOn, bias_panel->diffOff,
         bias_panel->bandwidth, bias_panel->hpf, bias_panel->refr};
     const std::array<const char *, 5> bias_names{"bias_diff_on", "bias_diff_off", "bias_fo", "bias_hpf", "bias_refr"};
@@ -1867,7 +1876,7 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
     for (std::size_t i = 0; i < bias_fields.size(); ++i) {
         Metavision::LL_Bias_Info info;
         bias_editable[i] = biases && biases->get_bias_info(bias_names[i], info) && info.is_modifiable();
-        bias_fields[i]->setEditable(bias_editable[i]);
+        bias_fields[i]->setEditable(bias_editable[i] && (!live_bias || live_bias->manual_edits_permitted()));
         if (!bias_editable[i]) bias_fields[i]->setTooltip("This bias is unavailable or read-only on the connected camera");
     }
     this->controlScreen.controlScreen->performLayout();
@@ -1935,6 +1944,7 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
                         bias_panel->diffOff->setValue(*state.actual_off);
                     const auto error = controller->error();
                     if (!error.empty()) bias_state->setCaption(error);
+                    else if (state.decision.mode == ebc::bias::Mode::Locked) bias_state->setCaption("Locked");
                     else if (controller->eligible()) bias_state->setCaption(
                         state.decision.inhibited ? state.decision.inhibition_reason : "Control active");
                 }
@@ -1980,8 +1990,8 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
             update_performance_widgets(perf, performance_status, performance_rows, show_details);
             if (validationUiDelayMs && (perf.metrics.warning != last_gui_warning ||
                                         perf.metrics.recording_integrity != last_gui_integrity)) {
-                std::cerr << "GUI status " << performance_status->caption()
-                          << " preview=" << this->isTransmissionEnabled.load() << '\n';
+                write_status_line("GUI status " + performance_status->caption() +
+                                  " preview=" + std::to_string(this->isTransmissionEnabled.load()));
                 last_gui_warning = perf.metrics.warning;
                 last_gui_integrity = perf.metrics.recording_integrity;
             }

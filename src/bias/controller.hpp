@@ -16,6 +16,10 @@
 namespace ebc::bias {
 
 enum class Mode { Manual, AutoTune, Locked, AutoTrack };
+
+inline constexpr bool requires_calibration(Mode mode) noexcept {
+    return mode == Mode::AutoTune || mode == Mode::AutoTrack;
+}
 enum class Coupling { Linked, Independent };
 
 struct Capability {
@@ -195,7 +199,7 @@ public:
     }
 
     void set_mode(Mode mode) {
-        if ((mode == Mode::AutoTune || mode == Mode::AutoTrack) && !eligible_) {
+        if (requires_calibration(mode) && !eligible_) {
             throw std::logic_error("automatic bias mode requires verified limits and rate direction");
         }
         mode_ = mode;

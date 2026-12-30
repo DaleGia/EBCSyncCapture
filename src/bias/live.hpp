@@ -67,7 +67,7 @@ public:
 
     bool eligible() const noexcept { return eligible_; }
     bool request_mode(Mode mode) noexcept {
-        if (mode != Mode::Manual && !eligible_) return false;
+        if (requires_calibration(mode) && !eligible_) return false;
         requested_mode_.store(mode);
         return true;
     }

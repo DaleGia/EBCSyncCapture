@@ -115,9 +115,9 @@ int main() {
         const auto slow_disk = pressure.sample(3'100'000'000);
         require(slow_disk.warning == WarningLevel::Critical && slow_disk.detector_idle,
                 "in-flight disk age raises warning independently of detector progress");
-        const auto disk_action = choose_actions(OverloadPolicy::Preserve, slow_disk, false, false);
+        const auto disk_action = choose_actions(OverloadPolicy::Preserve, slow_disk, false, false, true);
         require(disk_action.shed_preview && !disk_action.continuous_fallback &&
-                    !disk_action.skip_detection,
+                    !disk_action.skip_detection && !disk_action.request_bias_target,
                 "disk stalls shed preview without creating additional writes or detection gaps");
         pressure.set_queue(2, {0, 1024, 1, std::nullopt, 0, 64, 1});
         pressure.set_queue(1, {1, 1024, 1, 2'500'000'000, 9, 10, 9});
@@ -125,15 +125,20 @@ int main() {
         const auto cpu_stall = pressure.sample(3'100'000'000);
         require(cpu_stall.maximum_queue_fill == 0.9 && cpu_stall.processing_lag_us == 599'990,
                 "bounded command pressure and camera lag detect CPU stalls");
-        require(choose_actions(OverloadPolicy::Preserve, cpu_stall, true, true).continuous_fallback &&
-                    !choose_actions(OverloadPolicy::Preserve, cpu_stall, true, false).continuous_fallback &&
-                    choose_actions(OverloadPolicy::Realtime, cpu_stall, true, true).skip_detection,
+        require(choose_actions(OverloadPolicy::Preserve, cpu_stall, true, true, true).continuous_fallback &&
+                    !choose_actions(OverloadPolicy::Preserve, cpu_stall, true, false, true).continuous_fallback &&
+                    choose_actions(OverloadPolicy::Realtime, cpu_stall, true, true, true).skip_detection,
                 "each overload policy uses its authorized action");
         pressure.set_recording_state(true, true);
         const auto failed = pressure.sample(3'100'000'000);
-        require(!choose_actions(OverloadPolicy::Preserve, failed, true, true).continuous_fallback &&
-                    !choose_actions(OverloadPolicy::Realtime, failed, true, true).skip_detection,
+        require(!choose_actions(OverloadPolicy::Preserve, failed, true, true, true).continuous_fallback &&
+                    !choose_actions(OverloadPolicy::Realtime, failed, true, true, true).skip_detection &&
+                    !choose_actions(OverloadPolicy::Preserve, failed, true, true, true).request_bias_target,
                 "a failed writer suppresses fallback and optional detection shedding");
+        auto stopped = cpu_stall;
+        stopped.stream_stalled = true;
+        require(!choose_actions(OverloadPolicy::Preserve, stopped, true, true, true).request_bias_target,
+                "a stalled stream suppresses the alternate bias target");
     }
     return EXIT_SUCCESS;
 }

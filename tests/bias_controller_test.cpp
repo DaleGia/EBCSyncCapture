@@ -1,4 +1,5 @@
 #include "bias/diagnostic_log.hpp"
+#include "performance/overload.hpp"
 #include "processing/live_science.hpp"
 
 #include <cmath>
@@ -113,9 +114,115 @@ Diagnostic feed(Controller &controller, MockHardware &hardware,
     return result;
 }
 
+void verify_live_overload(bool opt_in) {
+    using namespace ebc::performance;
+    using namespace std::chrono_literals;
+    MockHardware hardware;
+    std::mutex hardware_mutex;
+    auto config = fast_config();
+    config.total_target_eps = 2'000;
+    config.on_target_eps = config.off_target_eps = 1'000;
+    config.stale_after_s = 0.5;
+    config.allow_overload_target = opt_in;
+    constexpr double lower_target = 1'250;
+    std::stringstream report;
+    report << ebc::bias::log_header(config, hardware, "simulated-overload").dump() << '\n';
+    ebc::bias::LiveController live(hardware, hardware_mutex, config, lower_target, [] { return true; },
+        [&](const auto &iteration) { report << ebc::bias::iteration_row(iteration).dump() << '\n'; });
+    live.start();
+    std::uint64_t sequence = 0, source = 0;
+    const auto inject = [&] {
+        std::vector<ebc::acquisition::Event> events;
+        const auto camera_us = static_cast<std::int64_t>(sequence * 20'000);
+        {
+            std::lock_guard<std::mutex> lock(hardware_mutex);
+            for (std::uint8_t p = 0; p < 2; ++p) {
+                const auto value = hardware.values.at(p ? config.on_name : config.off_name);
+                const auto count = std::lround(20.0 * std::exp(0.16 * (value - 50)));
+                events.insert(events.end(), count, {camera_us, 0, 0, p});
+            }
+        }
+        const auto count = events.size();
+        live.heartbeat();
+        live.observe(std::make_shared<const ebc::acquisition::EventBlock>(
+            ebc::acquisition::BlockMetadata{0, sequence++, source, camera_us, camera_us,
+                ebc::bias::monotonic_now_ns(), 1, 1}, std::move(events)));
+        source += count;
+        std::this_thread::sleep_for(20ms);
+    };
+    const auto await = [&](auto condition, const char *failure) {
+        const auto limit = std::chrono::steady_clock::now() + 6s;
+        while (std::chrono::steady_clock::now() < limit) {
+            inject();
+            if (condition(live.latest())) return;
+        }
+        require(false, failure);
+    };
+    const auto writes = [&] {
+        const std::lock_guard<std::mutex> lock(hardware_mutex);
+        return hardware.writes;
+    };
+    BacklogHysteresis backlog;
+    Snapshot status;
+    status.warning = WarningLevel::Critical;
+    bool preview_shed = false;
+    const auto route_pressure = [&](bool high) {
+        const auto actions = choose_actions(OverloadPolicy::Preserve, status,
+                                           backlog.update(high, 3), true, preview_shed);
+        preview_shed = actions.shed_preview;
+        live.overload(actions.request_bias_target);
+        return actions.request_bias_target;
+    };
+    require(!route_pressure(true) && preview_shed, "preview shedding precedes adaptation");
+    require(route_pressure(true), "persisting science pressure reaches the bias worker");
+    await([](const auto &row) { return row.decision.inhibition_reason == "manual_mode"; },
+          "manual worker iteration available");
+    require(writes() == 0 && live.latest().decision.effective_total_target_eps == config.total_target_eps,
+            "manual mode ignores live overload");
+    require(live.request_mode(Mode::AutoTune), "start simulated Auto Tune");
+    await([](const auto &row) { return row.decision.mode == Mode::Locked; }, "Auto Tune entered Locked");
+    await([](const auto &row) { return row.decision.inhibition_reason == "locked_mode"; },
+          "locked worker iteration available");
+    require(writes() == 0 && live.latest().decision.effective_total_target_eps == config.total_target_eps,
+            "Auto Tune and Locked retain the requested target during pressure");
+    live.pointing(true);
+    require(live.request_mode(Mode::AutoTrack), "start simulated Auto Track");
+    await([](const auto &row) { return row.decision.mode == Mode::AutoTrack && row.sample.pointing_motion; },
+          "track worker inhibition during movement");
+    require(writes() == 0 && live.latest().decision.effective_total_target_eps ==
+                (opt_in ? lower_target : config.total_target_eps),
+            "pointing inhibits writes with either overload setting");
+    live.pointing(false);
+    await([&](const auto &row) { return row.decision.update_due && row.decision.within_deadband &&
+                row.decision.effective_total_target_eps == (opt_in ? lower_target : config.total_target_eps); },
+          "automatic bias converges under pressure using only an opted-in alternate target");
+    require((writes() > 0) == opt_in, "only opted-in Auto Track moves biases under pressure");
+    require(route_pressure(false) && route_pressure(false) && !route_pressure(false),
+            "the alternate target clears after three healthy samples");
+    await([&](const auto &row) { return row.decision.update_due && row.decision.within_deadband &&
+                row.decision.effective_total_target_eps == config.total_target_eps; },
+          "observer target and tracking recover after overload");
+    live.stop();
+    require(hardware.values.at(config.on_name) == 50 && hardware.values.at(config.off_name) == 50,
+            "shutdown restores original simulated readbacks");
+    require(ebc::bias::replay_diagnostics(report) >= 4, "all live control decisions replay exactly");
+}
+
 } // namespace
 
 int main() {
+    verify_live_overload(false);
+    verify_live_overload(true);
+    {
+        MockHardware hardware;
+        hardware.capabilities.at("bias_diff_on").direction_verified = false;
+        std::mutex mutex;
+        ebc::bias::LiveController live(hardware, mutex, fast_config(), 0, [] { return true; });
+        require(!live.eligible() && live.request_mode(Mode::Locked) &&
+                    !live.manual_edits_permitted() && !live.request_mode(Mode::AutoTrack) &&
+                    !live.request_mode(Mode::AutoTune) && hardware.writes == 0,
+                "uncalibrated hardware can be locked but cannot enter an automatic mode");
+    }
     {
         MockHardware hardware;
         Controller controller(hardware, fast_config());
