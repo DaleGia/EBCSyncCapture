@@ -1,0 +1,158 @@
+name: AppImage and acquisition benchmarks
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/appimage-validation.yml'
+      - '.gitmodules'
+      - 'openeb'
+      - 'CMakeLists.txt'
+      - 'EBCSyncCapture.*'
+      - 'src/**'
+      - 'scripts/build_openeb.sh'
+      - 'scripts/package_appimage.sh'
+      - 'packaging/appimage/**'
+      - 'offline/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Build x86-64 AppImage on Ubuntu 22.04
+    runs-on: ubuntu-22.04
+    timeout-minutes: 35
+    env:
+      EBC_BUILD_JOBS: 2
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          submodules: true
+      - name: Install build and packaging dependencies
+        run: |
+          ./scripts/setup_ubuntu.sh
+          sudo apt-get install --yes --no-install-recommends file squashfs-tools
+      - name: Build on the oldest target
+        run: |
+          EBC_OPENEB_HDF5_DISABLED=ON ./scripts/build_openeb.sh
+          cmake -S . -B build/app -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DEBC_BUILD_OFFLINE=OFF -DEBC_BUILD_CAMERA_TOOLS=OFF -DBUILD_TESTING=OFF \
+            -DCMAKE_PREFIX_PATH="$PWD/.local/metavision-4.6.2"
+          cmake --build build/app --parallel 2 --target EBCSyncCapture
+      - name: Download and verify the pinned packaging tools
+        run: |
+          mkdir -p build/packaging
+          cd build/packaging
+          curl --fail --location --retry 3 --output appimagetool-x86_64.AppImage \
+            https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+          curl --fail --location --retry 3 --output runtime-x86_64 \
+            https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64
+          sha256sum --check <<'SUMS'
+          ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  appimagetool-x86_64.AppImage
+          2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d  runtime-x86_64
+          SUMS
+          chmod +x appimagetool-x86_64.AppImage
+      - name: Package and extract the dependency and notice records
+        run: |
+          metadata=build/appimage-artifact
+          mkdir -p "$metadata"
+          ./scripts/package_appimage.sh build/app/EBCSyncCapture "$PWD/.local/metavision-4.6.2" \
+            "$(qmake6 -query QT_INSTALL_PLUGINS)" build/packaging/appimagetool-x86_64.AppImage \
+            build/packaging/runtime-x86_64 "$metadata/EBCSyncCapture-x86_64.AppImage"
+          (
+            cd "$metadata"
+            sha256sum EBCSyncCapture-x86_64.AppImage > SHA256SUMS
+            ./EBCSyncCapture-x86_64.AppImage --appimage-extract 'usr/share/ebcsynccapture/*'
+            mv squashfs-root/usr/share/ebcsynccapture/{licenses,runtime-inventory.txt} .
+            dpkg-query -W -f='${binary:Package}\t${Version}\t${source:Package}\t${source:Version}\n' \
+              > build-packages.tsv
+          )
+          git rev-parse HEAD > "$metadata/source-revision.txt"
+          git -C openeb rev-parse HEAD > "$metadata/openeb-revision.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: appimage-validation-build
+          path: |
+            build/appimage-artifact/*.AppImage
+            build/appimage-artifact/SHA256SUMS
+            build/appimage-artifact/*-revision.txt
+            build/appimage-artifact/runtime-inventory.txt
+            build/appimage-artifact/build-packages.tsv
+            build/appimage-artifact/licenses
+          if-no-files-found: error
+          retention-days: 7
+
+  desktop-smoke:
+    name: Packaged XCB replay on ${{ matrix.os }}
+    needs: package
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    env:
+      OPENBLAS_NUM_THREADS: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: appimage-validation-build
+          path: appimage-test
+      - name: Install minimal runtime and virtual display dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            libstdc++6 libgl1 libegl1 libglx0 libopengl0 libgbm1 libdrm2 fontconfig \
+            fonts-dejavu-core xvfb xauth xkb-data python3-numpy python3-h5py
+      - name: Verify checksum and replay through XCB
+        run: |
+          (cd appimage-test && sha256sum --check SHA256SUMS)
+          chmod +x appimage-test/EBCSyncCapture-x86_64.AppImage
+          xvfb-run -a /usr/bin/python3 offline/validate_appimage.py appimage-test/EBCSyncCapture-x86_64.AppImage
+
+  throughput:
+    name: Paced synthetic production pipeline
+    runs-on: ubuntu-22.04
+    timeout-minutes: 35
+    env:
+      EBC_BUILD_JOBS: 2
+      OPENBLAS_NUM_THREADS: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          submodules: true
+      - name: Build the headless application
+        run: |
+          ./scripts/setup_ubuntu.sh
+          EBC_OPENEB_HDF5_DISABLED=ON ./scripts/build_openeb.sh
+          cmake -S . -B build/app -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DEBC_BUILD_DESKTOP=OFF -DEBC_BUILD_OFFLINE=OFF -DEBC_BUILD_CAMERA_TOOLS=OFF \
+            -DBUILD_TESTING=OFF -DCMAKE_PREFIX_PATH="$PWD/.local/metavision-4.6.2"
+          cmake --build build/app --parallel 2 --target EBCSyncCapture
+      - name: Measure paced input, processing and overload
+        run: |
+          mkdir benchmark-results
+          lscpu > benchmark-results/runner-cpu.txt
+          for scenario in sustained burst; do
+            /usr/bin/time -v build/app/EBCSyncCapture --benchmark-throughput "$scenario" \
+              2>&1 | tee "benchmark-results/$scenario.txt"
+          done
+          {
+            echo '### Synthetic production pipeline'
+            echo
+            echo '```text'
+            rg --no-filename 'Throughput benchmark:|Live processing summary:' benchmark-results/*.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: paced-throughput-results
+          path: benchmark-results
+          retention-days: 7
