@@ -55,18 +55,24 @@ jobs:
           2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d  runtime-x86_64
           SUMS
           chmod +x appimagetool-x86_64.AppImage
-      - name: Package and extract the dependency and notice records
+      - name: Build two independently staged images and verify reproducibility
         run: |
           metadata=build/appimage-artifact
           mkdir -p "$metadata"
-          ./scripts/package_appimage.sh build/app/EBCSyncCapture "$PWD/.local/metavision-4.6.2" \
-            "$(qmake6 -query QT_INSTALL_PLUGINS)" build/packaging/appimagetool-x86_64.AppImage \
-            build/packaging/runtime-x86_64 "$metadata/EBCSyncCapture-x86_64.AppImage"
+          inputs=(build/app/EBCSyncCapture "$PWD/.local/metavision-4.6.2"
+                  "$(qmake6 -query QT_INSTALL_PLUGINS)" build/packaging/appimagetool-x86_64.AppImage
+                  build/packaging/runtime-x86_64)
+          image="$metadata/EBCSyncCapture-x86_64.AppImage"
+          repeat_image=build/packaging/repeat.AppImage
+          ./scripts/package_appimage.sh "${inputs[@]}" "$image"
+          ./scripts/package_appimage.sh "${inputs[@]}" "$repeat_image"
+          sha256sum "$image" "$repeat_image" | tee "$metadata/reproducibility.txt"
+          cmp "$image" "$repeat_image"
           (
             cd "$metadata"
             sha256sum EBCSyncCapture-x86_64.AppImage > SHA256SUMS
             ./EBCSyncCapture-x86_64.AppImage --appimage-extract 'usr/share/ebcsynccapture/*'
-            mv squashfs-root/usr/share/ebcsynccapture/{licenses,runtime-inventory.txt} .
+            mv squashfs-root/usr/share/ebcsynccapture/{licenses,runtime-inventory.txt,source-provenance.tsv} .
             dpkg-query -W -f='${binary:Package}\t${Version}\t${source:Package}\t${source:Version}\n' \
               > build-packages.tsv
           )
@@ -80,10 +86,75 @@ jobs:
             build/appimage-artifact/SHA256SUMS
             build/appimage-artifact/*-revision.txt
             build/appimage-artifact/runtime-inventory.txt
+            build/appimage-artifact/source-provenance.tsv
+            build/appimage-artifact/reproducibility.txt
             build/appimage-artifact/build-packages.tsv
             build/appimage-artifact/licenses
           if-no-files-found: error
           retention-days: 7
+
+  release-source:
+    name: Assemble AppImage release source and notices
+    needs: package
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          submodules: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: appimage-validation-build
+          path: appimage-input
+      - name: Assemble application, SDK and pinned runtime source
+        run: |
+          mkdir release-preparation
+          cp -r appimage-input/{licenses,SHA256SUMS,*-revision.txt,source-provenance.tsv,build-packages.tsv,reproducibility.txt,runtime-inventory.txt} \
+            release-preparation/
+          cp docs/APPIMAGE.md release-preparation/
+          git archive --prefix=EBCSyncCapture/ HEAD | gzip -n > release-preparation/EBCSyncCapture-source.tar.gz
+          git -C openeb archive --prefix=OpenEB/ HEAD | gzip -n > release-preparation/OpenEB-source.tar.gz
+          cd release-preparation
+          runtime_ref=dd6cebedcbddde9c82f89b011e8e1d40b6e43868
+          curl --fail --location --retry 3 --output AppImage-runtime-source.tar.gz \
+            "https://codeload.github.com/AppImage/type2-runtime/tar.gz/$runtime_ref"
+          tar -xOf AppImage-runtime-source.tar.gz "type2-runtime-$runtime_ref/LICENSE" > licenses/AppImage-type2-runtime
+          curl --fail --location --retry 3 --output fuse-3.15.0.tar.xz \
+            https://github.com/libfuse/libfuse/releases/download/fuse-3.15.0/fuse-3.15.0.tar.xz
+          curl --fail --location --retry 3 --output squashfuse-0.5.2.tar.gz \
+            https://github.com/vasi/squashfuse/archive/0.5.2.tar.gz
+          sha256sum --check <<'SUMS'
+          70589cfd5e1cff7ccd6ac91c86c01be340b227285c5e200baa284e401eea2ca0  fuse-3.15.0.tar.xz
+          db0238c5981dabbd80ee09ae15387f390091668ca060a7bc38047912491443d3  squashfuse-0.5.2.tar.gz
+          SUMS
+          printf '%s\n' "$runtime_ref" > appimage-runtime-revision.txt
+          printf '%s\n' 'The upstream runtime statically links dependencies from Alpine. Review exact versions and source for those components before release.' \
+            'Upstream build record https://github.com/AppImage/type2-runtime/actions/runs/20037536435' \
+            'The IDS vendor plugin is a separate host install.' > release-review.txt
+      - name: Collect exact third-party Ubuntu sources through signed APT indexes
+        run: |
+          list="$RUNNER_TEMP/ebc-ubuntu-sources.list"
+          cat > "$list" <<'SOURCES'
+          deb-src https://archive.ubuntu.com/ubuntu jammy main restricted universe multiverse
+          deb-src https://archive.ubuntu.com/ubuntu jammy-updates main restricted universe multiverse
+          deb-src https://security.ubuntu.com/ubuntu jammy-security main restricted universe multiverse
+          SOURCES
+          sudo apt-get -o "Dir::Etc::sourcelist=$list" -o Dir::Etc::sourceparts=- update
+          python3 scripts/collect_appimage_sources.py release-preparation/source-provenance.tsv \
+            "$list" release-preparation/ubuntu-sources | tee release-preparation/source-collection.log
+          (
+            cd release-preparation
+            find . -type f ! -name SOURCE-SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SOURCE-SHA256SUMS
+          )
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: appimage-release-preparation
+          path: release-preparation
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
 
   desktop-smoke:
     name: Packaged XCB replay on ${{ matrix.os }}
