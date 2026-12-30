@@ -113,8 +113,38 @@ replay frames with a 200 ms rendering delay and finalized 9,600 exact
 full-sensor events. Source indices, event tuples, timing tables and all 47
 simulated PID decisions matched across both outputs.
 
-Physical USB, operator desktop-session and public release checks are tracked in
-[issue #21](https://github.com/DaleGia/EBCSyncCapture/issues/21).
+## Packaged physical-camera verification
+
+The AppImage from [CI run 52845313325](https://github.com/DaleGia/EBCSyncCapture/actions/runs/52845313325)
+was checked against its SHA-256 manifest and opened the covered IDS
+UE-39B0XCP IMX636, serial `4108867923`, with firmware readback `3.10.255`
+and EVT3 encoding. The host was Ubuntu 26.04.1 with kernel
+`7.0.0-48-generic` and XWayland. The Ubuntu 22.04.5 and 24.04.5 checks
+used isolated userspaces with the camera's USB node, the host display and
+the separate IDS 4.6.2.2 plugin. Those checks share the host kernel and
+USB permissions.
+
+| Check | Result |
+| --- | --- |
+| Native host preview and reopen | Qt loaded XCB, the preview worker accepted 977,554 events, and the app exited cleanly. |
+| Native host recording with 0 and 200 ms UI delays | 1,942,195 event tuples and source indices matched independent simultaneous RAW replay. Median PID cadence was 100.2 ms in both tests with no bias writes. |
+| Ubuntu 22.04.5 userspace | Four HDF5 rearm files matched simultaneous RAW. Separately, four distinct RAW rotations matched 1,335,259 HDF5 events at their original source indices in one timing segment. |
+| Ubuntu 24.04.5 userspace | Four distinct RAW rotations matched 1,292,203 HDF5 events at their original source indices in one timing segment. Alternating continuous and triggered HDF5 rearmed and matched simultaneous RAW with both UI delays. |
+| Injected transport fault | Both interrupted files stayed incomplete. The Ubuntu 22.04.5 userspace reopened the same camera in timing segment 1 and verified 338,272 recovered event tuples against simultaneous RAW. |
+| Simulated PPS on the host | Lock, holdover and return to lock were visible with preview disabled. |
+
+Repeat testing on Ubuntu 24.04.5 reproduced one triggered window with zero
+candidates and zero indexed events under the original narrow test profile.
+The other three captures in that run had strictly increasing indices. A
+separate transport fixture with 4-pixel radii and an 8 ms support lookback
+exercised four populated captures at each UI delay. These settings are for
+storage verification on the covered scene.
+
+The final device reopen returned the same six bias values, encoding and
+trigger-input state as the initial readback. Physical cable interruption,
+standalone target-host validation, and public distribution remain open in
+[#5](https://github.com/DaleGia/EBCSyncCapture/issues/5) and
+[#21](https://github.com/DaleGia/EBCSyncCapture/issues/21).
 
 ## Release preparation
 
