@@ -205,3 +205,25 @@ On an idle development host the same commands can be run from a Release build:
 ./build/Release/EBCSyncCapture --benchmark-throughput sustained
 ./build/Release/EBCSyncCapture --benchmark-throughput burst
 ```
+
+
+## Combined acquisition, detection and recording
+
+The hosted workflow also runs both paced scenarios with the default lunar
+detector and continuous scientific HDF5 enabled. Each scenario runs separately
+with no compression, deflate level 1, and deflate level 6. A seventh case gates
+the production writer with a 1.5 s injected delay so the writer queue reaches
+its limit deterministically.
+
+The checker decodes the packed HDF5 index and compares every indexed row to
+the independently regenerated source pattern. For a complete recording it
+requires all offered source indices exactly once. For an incomplete one, the
+report gives half-open source ranges absent from the verified index and the
+count of any packed rows that lack an index. Such a range can include events
+offered after the writer stopped. It is distinct from a camera transport loss
+measurement. The benchmark keeps only one temporary recording at a time and
+reports the offered rate, both sampled lags, queue pressure and output size.
+
+```sh
+python3 offline/benchmark_combined_capture.py build/Release/EBCSyncCapture combined-results
+```

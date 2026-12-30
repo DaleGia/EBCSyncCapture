@@ -116,6 +116,28 @@ simulated PID decisions matched across both outputs.
 Physical USB, operator desktop-session and public release checks are tracked in
 [issue #21](https://github.com/DaleGia/EBCSyncCapture/issues/21).
 
+## Release preparation
+
+CI packages the same compiled input twice into fresh staging trees and
+compares the resulting AppImages byte for byte. The two hashes are in
+`reproducibility.txt`. This tests reproducibility of packaging with pinned
+inputs and tools on one runner. Independent rebuilds of the binaries and
+libraries need their own reproducibility checks.
+
+The release-preparation artifact includes source archives for EBCSyncCapture,
+the pinned OpenEB SDK and the pinned AppImage runtime, plus the libfuse and
+squashfuse releases used by the upstream runtime build. `source-provenance.tsv`
+maps each packaged ELF file to its source origin and records exact Ubuntu
+binary and source versions. The collector retrieves exact Debian source
+archives using signed Ubuntu APT indexes and records missing or unresolved
+entries in `source-gaps.txt`. The bundle includes notices, a source checksum
+manifest, and the upstream runtime build record for reviewing the remaining
+Alpine static dependencies. [Ubuntu APT exact source retrieval](https://manpages.ubuntu.com/manpages/jammy/man8/apt-get.8.html)
+
+The artifact is for release validation. Close source gaps and verify the
+remaining upstream runtime dependencies before distributing a public
+binary. Issue #21 tracks these checks and physical camera testing.
+
 ## Distribution review
 
 The project is GPLv3, OpenEB supplies its Apache 2.0 license, and the open-source

@@ -50,7 +50,9 @@ def check_events(path, complete, rate, offered, pattern, codec):
         assert tag(handle, "complete") == (b"yes" if complete else b"no")
         data = handle["events/data"]
         blocks = handle["events/blocks"]
-        assert data.shape[1:] == (3,) and blocks.shape[1:] == (7,)
+        # These HDF5 packet tables are one-dimensional arrays of fixed-size rows.
+        assert data.ndim == 1 and data.dtype.shape == (3,)
+        assert blocks.ndim == 1 and blocks.dtype.shape == (7,)
         assert data.compression == (None if codec == "none" else "gzip")
         if codec != "none":
             assert data.compression_opts == int(codec)
