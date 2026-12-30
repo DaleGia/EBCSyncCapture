@@ -6,6 +6,11 @@ import json
 import h5py
 import numpy as np
 
+if __package__:
+    from .timing_limits import MAX_PPS_BRACKET_SECONDS, PPS_DRIFT_US_PER_NS
+else:
+    from timing_limits import MAX_PPS_BRACKET_SECONDS, PPS_DRIFT_US_PER_NS
+
 
 def _attribute_text(value):
     return value.decode() if isinstance(value, bytes) else str(value)
@@ -174,6 +179,17 @@ class ScientificRecording:
                 }
             if expected_offset != data.shape[0]:
                 raise ValueError("unindexed event data")
+
+    def host_clock_steps(self):
+        """Return explicit system-clock steps aligned with source block indices."""
+        with self._open() as handle:
+            path = "timing/host_clock_steps"
+            if path not in handle:
+                return np.empty((0, 4), dtype="i8")
+            rows = handle[path][:].astype("i8")
+            if rows.ndim != 2 or rows.shape[1] != 4 or np.any(rows[:, :3] < 0):
+                raise ValueError("invalid host clock steps")
+            return rows
 
     def overload_audit(self):
         """Return policy boundary and skipped detection-bin tables, when present.
@@ -404,6 +420,7 @@ class ScientificRecording:
         good = (
             (delta_camera > 0)
             & (seconds > 0)
+            & (seconds <= MAX_PPS_BRACKET_SECONDS)
             & (utc_span % 1_000_000_000 == 0)
             & (np.abs(delta_camera - seconds * 1_000_000) <= seconds * 1_000)
             & (camera[selected] <= edge[left + 1])
@@ -438,9 +455,15 @@ class ScientificRecording:
                 ],
                 dtype="i8",
             )
-        uncertainty[selected] = np.maximum(error[left], error[left + 1])
-        valid[selected] = True
-        quality[selected] = 5
+        estimate_error = np.maximum(error[left], error[left + 1])
+        age = np.minimum(relative, delta_camera - relative)
+        drift = np.where(delta_utc > 1_000_000_000,
+                         (age + PPS_DRIFT_US_PER_NS - 1) // PPS_DRIFT_US_PER_NS, 0)
+        representable = estimate_error <= np.iinfo("i8").max - drift
+        uncertainty[selected[representable]] = estimate_error[representable] + drift[representable]
+        utc[selected[~representable]] = -1
+        valid[selected[representable]] = True
+        quality[selected[representable]] = 5
         # An event on the final anchor has no following interval but its stored
         # epoch and uncertainty are still directly valid.
         exact_index = np.searchsorted(edge, camera, side="left")

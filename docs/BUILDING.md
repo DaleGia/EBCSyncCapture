@@ -120,12 +120,12 @@ already stored source-index ranges and do not duplicate event payloads.
 
 The live HDF5 path records camera identity and detection configuration at open,
 ordered segment boundaries, candidates, full-sensor unfiltered windows, and a
-sparse paired host-monotonic/system-clock callback receipt approximately every
-100 ms. These host receipts measure callback arrival, include unknown
-USB/decoder latency and clock-synchronisation uncertainty, and are not
-GNSS-synchronised UTC. Time-valid GPSD TPV reports are logged separately and are never
-implicitly treated as PPS epochs. Explicit PPS epoch association is not yet
-connected to this path, and the stored observation metadata says so. The shutdown summary reports detection
+paired host-monotonic/system-clock receipt for each decoded block. These
+receipts measure callback arrival and include unknown USB/decoder latency.
+The opt-in receiver epoch FIFO can supply independently identified PPS epochs
+for GNSS UTC reconstruction. GPSD TPV reports are logged separately. See
+[the timing guide](TIMING.md) for the input protocol and validation limits.
+The shutdown summary reports detection
 candidates, windows, original events selected, incomplete windows, writer queue
 pressure, finalisation state, and all known software rejection counts.
 The diagnostic limit is one hour. Normal observing runs omit the auto-exit

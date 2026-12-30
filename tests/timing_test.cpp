@@ -69,16 +69,16 @@ int main() {
     associator.start_segment(3);
     require(associator.observe_rising_edge(1'000'000, 10'000'000'000LL), "queue PPS edge");
     const auto matched = associator.associate(
-        {1'800'000'000, 0, 10'250'000'000LL, 5'000, true});
+        {1'800'000'000, 0, 10'250'000'000LL, 5'000, true, 10'000'000'000LL});
     require(matched.status == AssociationStatus::Matched && matched.anchor &&
                 matched.anchor->segment == 3 && matched.anchor->camera_us == 1'000'000,
             "explicit PPS epoch association");
-    require(associator.associate({1'800'000'000, 0, 10'300'000'000LL, 5'000, true}).status ==
+    require(associator.associate({1'800'000'000, 0, 10'300'000'000LL, 5'000, true, 10'000'000'000LL}).status ==
                 AssociationStatus::DuplicateEpoch,
             "duplicate epoch rejection");
     require(associator.observe_rising_edge(2'000'000, 11'000'000'000LL), "first ambiguous edge");
     require(associator.observe_rising_edge(2'100'000, 11'100'000'000LL), "second ambiguous edge");
-    require(associator.associate({1'800'000'001, 0, 11'300'000'000LL, 5'000, true}).status ==
+    require(associator.associate({1'800'000'001, 0, 11'300'000'000LL, 5'000, true, 11'050'000'000LL}).status ==
                 AssociationStatus::Ambiguous,
             "ambiguous association rejection");
 
@@ -96,6 +96,10 @@ int main() {
     require(timeline.session_time_us(1, 20) == c.last_session_us, "segment mapping");
     const auto host = timeline.estimate_host_utc_ns(timeline.receipts().back(), 10);
     require(host && *host == epoch + 301'490'000, "host receipt reconstruction");
+    require(host_receipt_step(maximum, -maximum) &&
+                host_receipt_step(200'000, -900'001) &&
+                !host_receipt_step(200'000, -800'000),
+            "backward host clock steps are detected without signed delta overflow");
 
     std::cout << "timing model tests passed\n";
     return EXIT_SUCCESS;

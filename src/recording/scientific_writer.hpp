@@ -6,6 +6,7 @@
 
 #include "acquisition/event_block.hpp"
 #include "recording/hdf5_stream.hpp"
+#include "timing/clock_model.hpp"
 
 #include <array>
 #include <algorithm>
@@ -141,6 +142,10 @@ public:
             *file_, "timing/pps", H5T_NATIVE_LLONG, 256);
         system_ = std::make_unique<Table<std::int64_t, 6>>(
             *file_, "timing/system", H5T_NATIVE_LLONG, 256);
+        host_steps_ = std::make_unique<Table<std::int64_t, 4>>(
+            *file_, "timing/host_clock_steps", H5T_NATIVE_LLONG, 64);
+        file_->attr("/timing/host_clock_steps", "columns",
+                    "segment first_source_index monotonic_delta_ns system_utc_delta_ns");
         gnss_ = std::make_unique<Table<std::int64_t, 7>>(
             *file_, "timing/gnss", H5T_NATIVE_LLONG, 256);
         biases_ = std::make_unique<Table<std::int64_t, 6>>(
@@ -350,11 +355,19 @@ public:
                             std::int64_t receipt_utc_ns) {
         ensure_open();
         if (count == 0 || last_camera_us < 0 || receipt_monotonic_ns < 0 ||
-            receipt_utc_ns < -1 || !find_segment(segment)) {
+            receipt_utc_ns < -1 || !find_segment(segment) ||
+            (last_system_receipt_ && receipt_monotonic_ns < last_system_receipt_->first)) {
             throw std::invalid_argument("invalid system receipt");
+        }
+        if (receipt_utc_ns >= 0 && last_system_receipt_ && last_system_receipt_->second >= 0) {
+            const auto monotonic_delta = receipt_monotonic_ns - last_system_receipt_->first;
+            const auto utc_delta = receipt_utc_ns - last_system_receipt_->second;
+            if (timing::host_receipt_step(monotonic_delta, utc_delta))
+                host_steps_->add({to_i64(segment), to_i64(source_index), monotonic_delta, utc_delta});
         }
         system_->add({to_i64(segment), to_i64(source_index), to_i64(count),
                       last_camera_us, receipt_monotonic_ns, receipt_utc_ns});
+        last_system_receipt_ = std::make_pair(receipt_monotonic_ns, receipt_utc_ns);
     }
 
     void add_gnss(std::int64_t receipt_monotonic_ns, std::int64_t utc_ns,
@@ -759,6 +772,7 @@ private:
         biases_->close();
         gnss_->close();
         system_->close();
+        host_steps_->close();
         pps_->close();
         for (const auto &segment : segment_states_) {
             if (!segment.closed) {
@@ -785,6 +799,8 @@ private:
     std::unique_ptr<Table<std::int64_t, 5>> segments_;
     std::unique_ptr<Table<std::int64_t, 7>> pps_;
     std::unique_ptr<Table<std::int64_t, 6>> system_;
+    std::unique_ptr<Table<std::int64_t, 4>> host_steps_;
+    std::optional<std::pair<std::int64_t, std::int64_t>> last_system_receipt_;
     std::unique_ptr<Table<std::int64_t, 7>> gnss_;
     std::unique_ptr<Table<std::int64_t, 6>> biases_;
     std::unique_ptr<Table<std::int64_t, 2>> camera_configurations_;

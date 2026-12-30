@@ -21,6 +21,17 @@ void PPSSync::startSegment(std::uint64_t segment) {
 PPSSnapshot PPSSync::observeRisingEdge(std::int64_t cameraTimestampUs,
                                        std::int64_t receiptMonotonicNanoseconds) {
     std::lock_guard<std::mutex> guard(mutex_);
+    if (receiptMonotonicNanoseconds < 0 ||
+        (lastAcceptedReceiptNs_ && receiptMonotonicNanoseconds < *lastAcceptedReceiptNs_)) {
+        auto rejected = latest_;
+        rejected.cameraTimestampUs = cameraTimestampUs;
+        rejected.edgeAccepted = false;
+        rejected.duplicateEdge = false;
+        rejected.intervalUs.reset();
+        rejected.jitterUs.reset();
+        rejected.time = {};
+        return rejected;
+    }
     const auto edge = clock_.observe_rising_edge(cameraTimestampUs);
     if (edge.accepted) {
         if (associator_.observe_rising_edge(cameraTimestampUs, receiptMonotonicNanoseconds)) {
@@ -33,15 +44,11 @@ PPSSnapshot PPSSync::observeRisingEdge(std::int64_t cameraTimestampUs,
             edgeDetails_.pop_front();
         }
     }
-    latest_.edgeAccepted = edge.accepted;
-    latest_.segment = segment_;
-    latest_.duplicateEdge = edge.duplicate;
-    latest_.cameraTimestampUs = cameraTimestampUs;
-    latest_.intervalUs = edge.interval_us;
-    latest_.jitterUs = edge.jitter_us;
-    latest_.missedPulses = clock_.missed_edges();
-    latest_.time = clock_.estimate(cameraTimestampUs);
-    return latest_;
+    PPSSnapshot result{segment_, edge.accepted, edge.duplicate, cameraTimestampUs,
+                       edge.interval_us, edge.jitter_us, clock_.missed_edges(),
+                       edge.accepted ? clock_.estimate(cameraTimestampUs) : ebc::timing::Estimate{}};
+    if (edge.accepted) latest_ = result;
+    return result;
 }
 
 PPSAssociation PPSSync::associateEpochDetailed(

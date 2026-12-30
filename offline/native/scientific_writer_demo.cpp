@@ -38,7 +38,7 @@ void simulated_timing(const char *path) {
         check(edge.accepted && associator.observe_rising_edge(camera, monotonic));
         const auto utc = epoch + index * 1'000'000'000LL;
         const auto associated = associator.associate({utc / kNsPerSecond, utc % kNsPerSecond,
-                                                       monotonic + 250'000'000, 5'000, true});
+                                                       monotonic + 250'000'000, 5'000, true, monotonic});
         check(associated.anchor.has_value());
         const auto &a = *associated.anchor;
         check(clock.add_anchor(a.camera_us, a.utc_ns, a.uncertainty_ns));

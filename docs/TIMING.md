@@ -66,14 +66,21 @@ failure prevents a complete observation manifest.
 A receiver-specific adapter may submit a pulse-specific epoch through
 `--pps-epoch-fifo PATH`. The input is an existing local FIFO owned by the
 observer with mode 0600. Each newline-terminated message has fields
-`EBC-PPS-1 seconds nanoseconds host_monotonic_receipt_ns uncertainty_ns`.
-Use the monotonic receipt timestamp from the same host when the receiver
-report arrived. The receiver must identify the exact pulse and establish
-its epoch and receipt latency independently. A pulse-numbered TIM-TP
-adapter is one possible source. Generic GPSD TPV is excluded from this
-input. The association window is 0–900 ms after the camera rising-edge
-callback. The application rejects malformed, stale, duplicate, out-of-window
-or ambiguous input. Matched epochs only go into the scientific anchor table
+`EBC-PPS-2 seconds nanoseconds pulse_monotonic_ns report_receipt_monotonic_ns uncertainty_ns`.
+The adapter must identify the pulse and measure its time independently in
+the host monotonic clock domain. Use the receiver report's arrival time for
+the separate receipt field. A pulse-numbered receiver report combined with a
+separately timed PPS capture is one possible source. If the PPS capture starts
+in another clock domain, the adapter must account for clock offset, uncertainty
+and host clock steps when converting it. Generic GPSD TPV and legacy
+`EBC-PPS-1` arrival-only messages are rejected.
+
+The camera callback must fall within 100 ms of the independent pulse reference,
+and the report must arrive 0–900 ms after the callback. These are association
+gates. Absolute timing accuracy requires a separate measurement against a
+traceable source. A report delayed by a full pulse period can otherwise
+mislabel the next edge before initial lock. The application rejects malformed,
+stale, duplicate, out-of-window or ambiguous input. Matched epochs go into the scientific anchor table
 when their acquisition segment is open. Close and reopen the bridge without
 restarting acquisition by keeping the configured FIFO in place.
 
@@ -155,3 +162,28 @@ the acquisition event digest and receipt anchors. Pass the file timestamp
 from preserve-time decode to `RawTimingAudit.raw_event_time()`. It adds the
 certified `file_to_camera_offset_us` before reconstructing the event's clocks.
 This mapping is separate from any host UTC or PPS model.
+
+Both Python readers keep exact PPS anchors and use retrospective interpolation
+only between anchors in the same segment, at most ten pulse periods apart.
+Across a bracket with missing pulses, uncertainty includes the larger anchor
+uncertainty plus 5 ppm of elapsed camera time to the nearer anchor. This is a
+model allowance, expressed in integer nanoseconds. A longer outage leaves UTC
+unavailable between the anchors. HDF5 also exposes `host_clock_steps()`, which
+returns source-indexed monotonic and system clock deltas for receipt steps
+greater than 1 ms. The original receipt timestamps remain available.
+
+The updated 10,000-period simulation checked 9,988 associated epochs against
+their original edge and segment, including an explicit acquisition restart.
+The cold-start test rejects a previous pulse's late report before the
+clock has any anchors. A simulated host UTC step is persisted at the exact
+source block and survives HDF5 readback. An EVT3 fixture crossing rollover
+recovered six exact CD events and four exact external trigger tuples.
+
+On the covered IDS IMX636, 24 more RAW writer cycles matched 12,909,150
+ordered CD events on preserve-time and shifted replay. Three preserve-time
+files needed a whole EVT3 epoch restored. The live FIFO rejected both a
+legacy message and a version-2 report without a camera edge. The simulation
+exercised lock, holdover, reacquisition and persisted uncertainty. The input
+still has no physical PPS. Receiver latency and UTC accuracy against a
+traceable reference remain field acceptance checks in
+[issue #18](https://github.com/DaleGia/EBCSyncCapture/issues/18).

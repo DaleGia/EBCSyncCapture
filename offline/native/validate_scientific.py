@@ -208,7 +208,21 @@ class ScientificWriterTests(unittest.TestCase):
                 rows.append([block["segment"], event[0], block["session_us"][i],
                              block["host_ns"][i], block["utc_ns"][i]])
         np.testing.assert_array_equal(rows, model)
+        np.testing.assert_array_equal(reader.host_clock_steps(),
+                                      [[0, 1, 2_500_000_000, 2_520_000_000]])
         self.assertEqual(len(reader.external_triggers()), 5)
+
+    def test_missing_pps_bounds_interpolation_and_uncertainty(self):
+        epoch = 1_800_000_000_000_000_000
+        anchors = np.array([[0, 0, epoch, 5000, 0, 0, 2],
+                            [0, 2_000_000, epoch + 2_000_000_000, 6000, 0, 0, 2],
+                            [0, 13_000_000, epoch + 13_000_000_000, 7000, 0, 0, 2]], dtype="i8")
+        utc, error, valid, quality = ScientificRecording._pps_time(
+            np.array([1_000_000, 5_000_000, 13_000_000], dtype="i8"), anchors, with_quality=True)
+        self.assertEqual(utc.tolist(), [epoch + 1_000_000_000, -1, epoch + 13_000_000_000])
+        self.assertEqual(error.tolist(), [11000, -1, 7000])
+        self.assertEqual(valid.tolist(), [True, False, True])
+        self.assertEqual(quality.tolist(), [5, 0, 2])
 
     def test_open_live_segment_prevents_publication(self):
         result = subprocess.run(

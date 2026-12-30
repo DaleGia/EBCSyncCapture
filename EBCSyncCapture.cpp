@@ -2409,7 +2409,7 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
                         const auto edge = this->ppsSync.observeRisingEdge(pulse, receipt);
                         if (edge.edgeAccepted) {
                             const auto match = this->ppsSync.associateEpochDetailed(
-                                {1'700'000'000 + pulse_seconds[next], 0, receipt + 1, 5'000, true});
+                                {1'700'000'000 + pulse_seconds[next], 0, receipt + 1, 5'000, true, receipt});
                             live_processing.submit_epoch(match);
                         }
                         ++next;

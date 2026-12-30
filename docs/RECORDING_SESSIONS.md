@@ -154,7 +154,8 @@ over 1 ms between the monotonic and UTC deltas. There is no extrapolation.
 USB/decoder/host latency is not calibrated, so host uncertainty remains `None`.
 The reader leaves GNSS UTC and GNSS uncertainty `None` without associated PPS
 anchors. Generic GPSD reports and unassociated PPS edges cannot establish event UTC.
-Physical PPS association and absolute UTC validation are tracked in issue #4.
+Physical receiver calibration and independent absolute UTC validation are
+tracked in [issue #18](https://github.com/DaleGia/EBCSyncCapture/issues/18).
 
 Six consecutive RAW observations on the connected IDS IMX636 verified 1,918,297
 events and reproduced the exact stored host receipt times at all 26 anchors.

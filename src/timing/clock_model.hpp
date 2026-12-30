@@ -271,6 +271,9 @@ struct PpsEpochMessage {
     std::int64_t receipt_monotonic_ns{0};
     std::int64_t uncertainty_ns{0};
     bool valid{false};
+    // Independent observation of the pulse in the host monotonic domain.
+    // Message arrival time cannot identify a pulse delayed into the next second.
+    std::int64_t pulse_monotonic_ns{-1};
 };
 
 struct AssociationResult {
@@ -284,13 +287,15 @@ public:
         std::int64_t minimum_message_latency_ns{0};
         std::int64_t maximum_message_latency_ns{900'000'000};
         std::size_t edge_capacity{8};
+        std::int64_t maximum_pulse_reference_error_ns{100'000'000};
     };
 
     PpsAssociator() : PpsAssociator(Config{}) {}
     explicit PpsAssociator(Config config) : config_(config) {
         if (config_.minimum_message_latency_ns < 0 ||
             config_.maximum_message_latency_ns < config_.minimum_message_latency_ns ||
-            config_.edge_capacity == 0) {
+            config_.edge_capacity == 0 || config_.maximum_pulse_reference_error_ns < 0 ||
+            config_.maximum_pulse_reference_error_ns >= kNsPerSecond / 2) {
             throw std::invalid_argument("invalid PPS association configuration");
         }
     }
@@ -322,7 +327,8 @@ public:
     AssociationResult associate(const PpsEpochMessage &message, AnchorValidator accept_anchor) {
         if (!message.valid || message.utc_seconds < 0 || message.utc_nanoseconds < 0 ||
             message.utc_nanoseconds >= kNsPerSecond || message.receipt_monotonic_ns < 0 ||
-            message.uncertainty_ns < 0 ||
+            message.uncertainty_ns < 0 || message.pulse_monotonic_ns < 0 ||
+            message.pulse_monotonic_ns > message.receipt_monotonic_ns ||
             message.utc_seconds >
                 (std::numeric_limits<std::int64_t>::max() - message.utc_nanoseconds) / kNsPerSecond) {
             return {AssociationStatus::InvalidMessage, std::nullopt};
@@ -337,8 +343,10 @@ public:
                 continue;
             }
             const auto latency = message.receipt_monotonic_ns - edges_[i].monotonic_ns;
+            const auto reference_error = std::abs(message.pulse_monotonic_ns - edges_[i].monotonic_ns);
             if (latency >= config_.minimum_message_latency_ns &&
-                latency <= config_.maximum_message_latency_ns) {
+                latency <= config_.maximum_message_latency_ns &&
+                reference_error <= config_.maximum_pulse_reference_error_ns) {
                 candidates.push_back(i);
             }
         }
@@ -392,6 +400,18 @@ struct BlockTiming {
     std::int64_t last_session_us{0};
 };
 
+// Both input deltas come from pairs of nonnegative int64 clock readings.
+// Compare without subtracting a positive monotonic delta from a negative
+// UTC delta, which could overflow across a backward system adjustment.
+inline bool host_receipt_step(std::int64_t monotonic_delta, std::int64_t utc_delta,
+                              std::int64_t threshold_ns = 1'000'000) {
+    if (utc_delta < 0) {
+        const auto backwards = -utc_delta;
+        return backwards > threshold_ns || monotonic_delta > threshold_ns - backwards;
+    }
+    return std::abs(utc_delta - monotonic_delta) > threshold_ns;
+}
+
 class SessionTimeline {
 public:
     explicit SessionTimeline(std::int64_t host_step_threshold_ns = 1'000'000,
@@ -414,9 +434,8 @@ public:
 
         bool host_step = false;
         if (previous_receipt_monotonic_ns_ && previous_receipt_system_utc_ns_ && receipt_system_utc_ns >= 0) {
-            host_step = std::abs((receipt_system_utc_ns - *previous_receipt_system_utc_ns_) -
-                                 (receipt_monotonic_ns - *previous_receipt_monotonic_ns_)) >
-                        host_step_threshold_ns_;
+            host_step = host_receipt_step(receipt_monotonic_ns - *previous_receipt_monotonic_ns_,
+                receipt_system_utc_ns - *previous_receipt_system_utc_ns_, host_step_threshold_ns_);
             if (host_step && retain_observations_) {
                 host_steps_.push_back(receipt_monotonic_ns);
             }

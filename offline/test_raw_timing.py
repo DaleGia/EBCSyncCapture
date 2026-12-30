@@ -74,6 +74,23 @@ class RawTimingTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 audit.event_time(4, index, camera)
 
+    def test_delimited_gnss_dropout_brackets(self):
+        path = self.root / "pps.csv"
+        prefix = (
+            "segment,camera_us,receipt_monotonic_ns,utc_ns,uncertainty_ns,quality,association_status\n"
+            "4,100,100000,1800000000000000000,5000,LOCKED,matched\n"
+        )
+        for seconds in (2, 11):
+            path.write_text(prefix + f"4,{100 + seconds * 1000000},200000,"
+                            f"{1800000000000000000 + seconds * 1000000000},6000,LOCKED,matched\n")
+            # Sparse host bounds end at 200 us, so check the PPS mapping
+            # directly for this longer dropout interval.
+            result = RawTimingAudit(self.root)._gnss_time(4, 1_000_100)
+            if seconds == 2:
+                self.assertEqual(result, (1800000001000000000, 11000, "RETROSPECTIVE"))
+            else:
+                self.assertEqual(result, (None, None, "UNAVAILABLE"))
+
     def test_reject_step_even_without_flag(self):
         for rows in (self.rows.replace("0000100001,0", "0000100001,1"),
                      self.rows.replace("0000100001,0", "0002100001,0")):

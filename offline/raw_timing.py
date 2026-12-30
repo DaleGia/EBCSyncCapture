@@ -11,6 +11,11 @@ import mmap
 import struct
 from pathlib import Path
 
+if __package__:
+    from .timing_limits import MAX_PPS_BRACKET_SECONDS, PPS_DRIFT_US_PER_NS
+else:
+    from timing_limits import MAX_PPS_BRACKET_SECONDS, PPS_DRIFT_US_PER_NS
+
 
 _RECEIPT_MAGIC = b"EBC-RAW-RECEIPTS-1\n"
 _RECEIPT = struct.Struct("<QQQqqqQ")
@@ -138,10 +143,16 @@ class RawTimingAudit:
             c0, u0, err0, _ = anchors[at - 1]
             c1, u1, err1, _ = anchors[at]
             seconds, fraction = divmod(u1 - u0, 1_000_000_000)
-            if seconds > 0 and not fraction and abs(c1 - c0 - seconds * 1_000_000) <= seconds * 1000:
+            if (0 < seconds <= MAX_PPS_BRACKET_SECONDS and not fraction
+                    and abs(c1 - c0 - seconds * 1_000_000) <= seconds * 1000):
                 span = c1 - c0
+                age = min(camera_us - c0, c1 - camera_us)
+                drift_ns = (age + PPS_DRIFT_US_PER_NS - 1) // PPS_DRIFT_US_PER_NS if seconds > 1 else 0
+                uncertainty = max(err0, err1) + drift_ns
+                if uncertainty >= 1 << 63:
+                    return None, None, "UNAVAILABLE"
                 return (u0 + ((camera_us - c0) * (u1 - u0) + span // 2) // span,
-                        max(err0, err1), "RETROSPECTIVE")
+                        uncertainty, "RETROSPECTIVE")
         return None, None, "UNAVAILABLE"
 
     def event_time(self, segment, source_index, camera_us):

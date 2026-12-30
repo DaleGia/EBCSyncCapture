@@ -12,7 +12,7 @@ from validate_recording_modes import bounded_run
 WRAP_US = 1 << 24
 
 
-def run(bench, header_source):
+def run(bench, header_source, profile_replay=None, profile=None):
     with header_source.open("rb") as source:
         header = bytearray()
         while len(header) < 16_384:
@@ -31,10 +31,17 @@ def run(bench, header_source):
     expected = [(WRAP_US - 5000, 20, 30, 0), (WRAP_US - 1, 21, 30, 1),
                 (WRAP_US, 22, 30, 1), (WRAP_US, 22, 30, 1),
                 (WRAP_US + 8, 23, 31, 0), (WRAP_US + 5000, 24, 31, 1)]
-    words = []
+    encoded = []
     for timestamp, x, y, polarity in expected:
-        words.extend((0x8000 | ((timestamp >> 12) & 4095), 0x6000 | (timestamp & 4095),
-                      y, 0x2000 | (polarity << 11) | x))
+        encoded.append((timestamp, (y, 0x2000 | (polarity << 11) | x)))
+    trigger_reference = [(WRAP_US - 1, 0, 1), (WRAP_US, 0, 0),
+                         (WRAP_US, 0, 0), (WRAP_US + 8, 1, 1)]
+    if profile_replay:
+        encoded.extend((time, (0xA000 | (channel << 8) | polarity,))
+                       for time, channel, polarity in trigger_reference)
+    words = []
+    for timestamp, payload in sorted(encoded, key=lambda row: row[0]):
+        words.extend((0x8000 | ((timestamp >> 12) & 4095), 0x6000 | (timestamp & 4095), *payload))
 
     with tempfile.TemporaryDirectory(prefix="ebc-evt3-wrap-") as temporary:
         raw = Path(temporary) / "wrap.raw"
@@ -48,11 +55,21 @@ def run(bench, header_source):
                                       np.asarray(expected)[:, 0] - expected[0][0])
         assert not any(np.any(block["utc_valid"]) for block in blocks)
         print(f"EVT3 wrap at {WRAP_US} us preserved all six events in one timing segment")
+        if profile_replay:
+            triggers = Path(temporary) / "triggers.h5"
+            bounded_run([profile_replay, raw, profile, triggers])
+            rows = ScientificRecording(triggers).external_triggers()
+            np.testing.assert_array_equal(rows[:, 1:4], trigger_reference)
+            print("Four EVT3 trigger tuples preserved through wrap, including a duplicate")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("benchmark", type=Path)
     parser.add_argument("header_source", type=Path)
+    parser.add_argument("--profile-replay", type=Path)
+    parser.add_argument("--profile", type=Path)
     args = parser.parse_args()
-    run(args.benchmark.resolve(), args.header_source.resolve())
+    if bool(args.profile_replay) != bool(args.profile):
+        parser.error("--profile-replay and --profile are required together")
+    run(args.benchmark.resolve(), args.header_source.resolve(), args.profile_replay, args.profile)

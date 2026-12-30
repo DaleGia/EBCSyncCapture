@@ -24,8 +24,9 @@ inline PpsEpochMessage parse_epoch_message(const std::string &line, std::int64_t
     std::string version, trailing;
     PpsEpochMessage result;
     if (!(input >> version >> result.utc_seconds >> result.utc_nanoseconds >>
-          result.receipt_monotonic_ns >> result.uncertainty_ns) ||
-        version != "EBC-PPS-1" || (input >> trailing) ||
+          result.pulse_monotonic_ns >> result.receipt_monotonic_ns >> result.uncertainty_ns) ||
+        version != "EBC-PPS-2" || (input >> trailing) ||
+        result.pulse_monotonic_ns < 0 || result.pulse_monotonic_ns > result.receipt_monotonic_ns ||
         result.receipt_monotonic_ns < 0 || result.receipt_monotonic_ns > now_ns ||
         now_ns - result.receipt_monotonic_ns > 2 * kNsPerSecond) return {};
     result.valid = true;

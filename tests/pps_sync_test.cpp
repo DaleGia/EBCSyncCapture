@@ -41,16 +41,27 @@ struct LifecycleBackend : ebc::acquisition::Backend {
 
 int main() {
     const auto epoch_message = ebc::timing::parse_epoch_message(
-        "EBC-PPS-1 1700000000 250000000 9000000000 1000", 9'100'000'000LL);
-    require(epoch_message.valid && epoch_message.utc_nanoseconds == 250'000'000,
+        "EBC-PPS-2 1700000000 250000000 8800000000 9000000000 1000", 9'100'000'000LL);
+    require(epoch_message.valid && epoch_message.utc_nanoseconds == 250'000'000 &&
+                epoch_message.pulse_monotonic_ns == 8'800'000'000LL,
             "explicit pulse epoch parser preserves integer nanoseconds");
     require(!ebc::timing::parse_epoch_message("TPV 1700000000 0 9000000000 1000", 9'000'000'000LL).valid &&
-                !ebc::timing::parse_epoch_message("EBC-PPS-1 1 0 1 0", 4'000'000'000LL).valid,
+                !ebc::timing::parse_epoch_message("EBC-PPS-1 1 0 1 0", 1).valid &&
+                !ebc::timing::parse_epoch_message("EBC-PPS-2 1 0 1 2 0", 4'000'000'000LL).valid,
             "generic time reports and delayed FIFO input are rejected");
     PPSSync sync;
     sync.startSegment(7);
 
     constexpr std::int64_t epoch_seconds = 1'800'000'000;
+    require(sync.observeRisingEdge(5'000'000, 10'000'000'000LL).edgeAccepted,
+            "cold camera PPS edge received");
+    const auto stale_before_lock = sync.associateEpochDetailed(
+        {epoch_seconds - 1, 0, 10'200'000'000LL, 5'000, true, 9'000'000'000LL});
+    require(stale_before_lock.status == ebc::timing::AssociationStatus::NoCandidate &&
+                !stale_before_lock.anchor, "late previous pulse cannot seed a false lock");
+    require(sync.associateEpochDetailed({epoch_seconds, 0, 10'200'000'000LL, 5'000, true}).status ==
+                ebc::timing::AssociationStatus::InvalidMessage, "untagged epoch is invalid");
+    sync.startSegment(7);
     for (std::int64_t index = 0; index < 3; ++index) {
         const auto camera_us = 5'000'000 + index * 1'000'002;
         const auto monotonic_ns = 10'000'000'000LL + index * 1'000'000'000LL;
@@ -61,7 +72,7 @@ int main() {
                     "consecutive interval and jitter");
         }
         const ebc::timing::PpsEpochMessage message{
-            epoch_seconds + index, 0, monotonic_ns + 250'000'000, 5'000, true};
+            epoch_seconds + index, 0, monotonic_ns + 250'000'000, 5'000, true, monotonic_ns};
         const auto association = sync.associateEpochDetailed(message);
         require(association.status == ebc::timing::AssociationStatus::Matched &&
                     association.anchor &&
@@ -109,6 +120,9 @@ int main() {
     const auto duplicate = sync.observeRisingEdge(8'000'007, 13'100'000'000LL);
     require(!duplicate.edgeAccepted && duplicate.duplicateEdge, "duplicate camera edge rejected");
 
+    const auto out_of_order = sync.observeRisingEdge(9'000'007, 12'999'999'999LL);
+    require(!out_of_order.edgeAccepted && sync.latest().cameraTimestampUs == 8'000'007,
+            "a stale host receipt cannot advance the interval clock");
     const auto missed = sync.observeRisingEdge(10'000'011, 15'000'000'000LL);
     ebc::performance::Monitor dashboard;
     dashboard.set_integrity_counters(0, 0, missed.missedPulses);
@@ -127,7 +141,10 @@ int main() {
     constexpr std::int64_t stress_epoch_seconds = 1'900'000'000;
     std::uint64_t matched = 0;
     for (std::int64_t index = 0; index < 10'000; ++index) {
-        const auto camera_us = 20'000'000 + index * 1'000'002;
+        constexpr std::int64_t restart = 6501;
+        if (index == restart) sync.startSegment(10);
+        const auto camera_us = index < restart ? 20'000'000 + index * 1'000'002 :
+            50'000 + (index - restart) * 1'000'002;
         const auto monotonic_ns = 30'000'000'000LL + index * 1'000'000'000LL;
         if (index == 1003) continue;
         const auto edge = sync.observeRisingEdge(camera_us, monotonic_ns);
@@ -139,29 +156,31 @@ int main() {
         }
         if (index == 555) {
             const auto late = sync.associateEpochDetailed(
-                {stress_epoch_seconds + index, 0, monotonic_ns + 950'000'000, 5'000, true});
+                {stress_epoch_seconds + index, 0, monotonic_ns + 950'000'000, 5'000, true, monotonic_ns});
             require(late.status == ebc::timing::AssociationStatus::NoCandidate && !late.anchor,
                     "late trusted-source message outside latency bounds rejected");
             continue;
         }
         if (index == 556) {
             const auto previous = sync.associateEpochDetailed(
-                {stress_epoch_seconds + index - 1, 0, monotonic_ns + 200'000'000, 5'000, true});
-            require(previous.status == ebc::timing::AssociationStatus::ClockRejected && !previous.anchor,
+                {stress_epoch_seconds + index - 1, 0, monotonic_ns + 200'000'000, 5'000, true, monotonic_ns - 1'000'000'000LL});
+            require(previous.status == ebc::timing::AssociationStatus::NoCandidate && !previous.anchor,
                     "stale previous epoch cannot consume the next edge");
         }
         const auto association = sync.associateEpochDetailed(
             {stress_epoch_seconds + index, 0, monotonic_ns + 250'000'000,
-             5'000, true});
+             5'000, true, monotonic_ns});
         require(association.status == ebc::timing::AssociationStatus::Matched &&
                     association.anchor &&
+                    association.anchor->segment == (index < restart ? 9 : 10) &&
+                    association.anchor->camera_us == camera_us &&
                     association.anchor->utc_ns ==
                         (stress_epoch_seconds + index) *
                             ebc::timing::kNsPerSecond,
                 "stress epoch associated with the correct edge");
         if (index % 211 == 0) {
             const auto repeated = sync.associateEpochDetailed(
-                {stress_epoch_seconds + index, 0, monotonic_ns + 250'000'001, 5'000, true});
+                {stress_epoch_seconds + index, 0, monotonic_ns + 250'000'001, 5'000, true, monotonic_ns});
             require(repeated.status == ebc::timing::AssociationStatus::DuplicateEpoch && !repeated.anchor,
                     "duplicate message does not create a second anchor");
         }
