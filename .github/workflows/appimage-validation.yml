@@ -148,9 +148,11 @@ jobs:
           # fixture with the pre-optimization detector on the same runner.
           baseline=e8f649f91d99d69c0cfa99e2f718338a2b2454d6
           git fetch --no-tags --depth=1 origin "$baseline"
-          detector=src/detection/spatiotemporal.hpp
-          trap 'git restore -- "$detector"' EXIT
-          git show "$baseline:$detector" > "$detector"
+          detectors=(src/detection/spatiotemporal.hpp src/detection/lunar_flash.hpp)
+          trap 'git restore -- "${detectors[@]}"' EXIT
+          for detector in "${detectors[@]}"; do
+            git show "$baseline:$detector" > "$detector"
+          done
           cmake --build build/app --parallel 2 --target "${targets[@]}"
       - name: Compare detection decisions and saved source rows
         run: |
