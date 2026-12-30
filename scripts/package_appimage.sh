@@ -119,8 +119,8 @@ export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "$repo" log -1 --format=
 export ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1
 export LC_ALL=C TZ=UTC
 # Package layout and timestamps are independent of the staging directory.
-find "$stage" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
 sort -o "$inventory" -u "$inventory"
+find "$stage" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
 "$tool" --no-appstream --runtime-file "$runtime" \
     --mksquashfs-opt -processors --mksquashfs-opt 1 "$stage" "$tmp/EBCSyncCapture.AppImage"
 install -m755 -- "$tmp/EBCSyncCapture.AppImage" "$output"
