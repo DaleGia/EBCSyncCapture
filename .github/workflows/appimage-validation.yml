@@ -148,7 +148,7 @@ jobs:
             echo '### Synthetic production pipeline'
             echo
             echo '```text'
-            rg --no-filename 'Throughput benchmark:|Live processing summary:' benchmark-results/*.txt
+            grep -hE 'Throughput benchmark:|Live processing summary:' benchmark-results/*.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
