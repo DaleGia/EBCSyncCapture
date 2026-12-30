@@ -2,12 +2,14 @@
 set -eu
 
 with_gpsd=0
-if [ "${1:-}" = "--with-gpsd" ]; then
-    with_gpsd=1
-elif [ "$#" -ne 0 ]; then
-    echo "usage: $0 [--with-gpsd]" >&2
-    exit 2
-fi
+assume_yes=
+for argument do
+    case "$argument" in
+        --with-gpsd) with_gpsd=1 ;;
+        --yes) assume_yes=--yes ;;
+        *) echo "usage: $0 [--with-gpsd] [--yes]" >&2; exit 2 ;;
+    esac
+done
 
 . /etc/os-release
 case "${VERSION_ID:-}" in
@@ -28,9 +30,10 @@ packages="
 
 sudo apt-get update
 # shellcheck disable=SC2086
-sudo apt-get install --no-install-recommends $packages
+sudo apt-get install ${assume_yes:+$assume_yes} --no-install-recommends $packages
 if [ "$with_gpsd" -eq 1 ]; then
-    sudo apt-get install --no-install-recommends gpsd gpsd-clients
+    # shellcheck disable=SC2086
+    sudo apt-get install ${assume_yes:+$assume_yes} --no-install-recommends gpsd gpsd-clients
     echo "Build dependencies and optional GPSD packages installed."
 else
     echo "Build dependencies installed. GPSD packages and service configuration were left alone."
