@@ -176,6 +176,16 @@ jobs:
             grep -HE 'Throughput benchmark:|Live processing summary:|Science stage timings:' benchmark-results/*.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: Record paced acquisition and verify complete or missing source ranges
+        run: |
+          .venv/bin/python offline/benchmark_combined_capture.py \
+            build/optimized/EBCSyncCapture benchmark-results/combined \
+            | tee benchmark-results/combined-summary.md
+          {
+            echo '### Combined acquisition, detection and HDF5'
+            echo
+            cat benchmark-results/combined-summary.md
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
