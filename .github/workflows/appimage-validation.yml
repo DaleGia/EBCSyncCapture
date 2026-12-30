@@ -10,6 +10,8 @@ on:
       - 'EBCSyncCapture.*'
       - 'src/**'
       - 'scripts/build_openeb.sh'
+      - 'scripts/build_appimage_runtime.sh'
+      - 'scripts/collect_appimage_sources.py'
       - 'scripts/package_appimage.sh'
       - 'scripts/setup_ubuntu.sh'
       - 'packaging/appimage/**'
@@ -35,6 +37,7 @@ jobs:
       - name: Bootstrap a clean Ubuntu package archive environment
         run: |
           apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get upgrade --yes
           apt-get install --yes --no-install-recommends ca-certificates git sudo
       - uses: actions/checkout@v4
         with:
@@ -47,7 +50,9 @@ jobs:
       - name: Install build and packaging dependencies
         run: |
           ./scripts/setup_ubuntu.sh --yes
-          sudo apt-get install --yes --no-install-recommends file squashfs-tools
+          sudo apt-get install --yes --no-install-recommends file squashfs-tools \
+            gcc binutils make libc6-dev patch meson autoconf automake libtool pkg-config \
+            libzstd-dev zlib1g-dev xz-utils
       - name: Build on the oldest target
         run: |
           EBC_OPENEB_HDF5_DISABLED=ON ./scripts/build_openeb.sh
@@ -55,17 +60,16 @@ jobs:
             -DEBC_BUILD_OFFLINE=OFF -DEBC_BUILD_CAMERA_TOOLS=OFF -DBUILD_TESTING=OFF \
             -DCMAKE_PREFIX_PATH="$PWD/.local/metavision-4.6.2"
           cmake --build build/app --parallel 2 --target EBCSyncCapture
-      - name: Download and verify the pinned packaging tools
+      - name: Build and audit the pinned AppImage runtime
+        run: ./scripts/build_appimage_runtime.sh build/appimage-artifact/runtime
+      - name: Download and verify the pinned packaging tool
         run: |
           mkdir -p build/packaging
           cd build/packaging
           curl --fail --location --retry 3 --output appimagetool-x86_64.AppImage \
             https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
-          curl --fail --location --retry 3 --output runtime-x86_64 \
-            https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64
           sha256sum --check <<'SUMS'
           ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  appimagetool-x86_64.AppImage
-          2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d  runtime-x86_64
           SUMS
           chmod +x appimagetool-x86_64.AppImage
       - name: Build two independently staged images and verify reproducibility
@@ -74,7 +78,7 @@ jobs:
           mkdir -p "$metadata"
           inputs=(build/app/EBCSyncCapture "$PWD/.local/metavision-4.6.2"
                   "$(qmake6 -query QT_INSTALL_PLUGINS)" build/packaging/appimagetool-x86_64.AppImage
-                  build/packaging/runtime-x86_64)
+                  "$metadata/runtime/runtime-x86_64")
           image="$metadata/EBCSyncCapture-x86_64.AppImage"
           repeat_image=build/packaging/repeat.AppImage
           ./scripts/package_appimage.sh "${inputs[@]}" "$image"
@@ -103,6 +107,7 @@ jobs:
             build/appimage-artifact/reproducibility.txt
             build/appimage-artifact/build-packages.tsv
             build/appimage-artifact/licenses
+            build/appimage-artifact/runtime
           if-no-files-found: error
           retention-days: 7
 
@@ -128,22 +133,10 @@ jobs:
           cp docs/APPIMAGE.md release-preparation/
           git archive --prefix=EBCSyncCapture/ HEAD | gzip -n > release-preparation/EBCSyncCapture-source.tar.gz
           git -C openeb archive --prefix=OpenEB/ HEAD | gzip -n > release-preparation/OpenEB-source.tar.gz
+          cp -r appimage-input/runtime release-preparation/
           cd release-preparation
-          runtime_ref=dd6cebedcbddde9c82f89b011e8e1d40b6e43868
-          curl --fail --location --retry 3 --output AppImage-runtime-source.tar.gz \
-            "https://codeload.github.com/AppImage/type2-runtime/tar.gz/$runtime_ref"
-          tar -xOf AppImage-runtime-source.tar.gz "type2-runtime-$runtime_ref/LICENSE" > licenses/AppImage-type2-runtime
-          curl --fail --location --retry 3 --output fuse-3.15.0.tar.xz \
-            https://github.com/libfuse/libfuse/releases/download/fuse-3.15.0/fuse-3.15.0.tar.xz
-          curl --fail --location --retry 3 --output squashfuse-0.5.2.tar.gz \
-            https://github.com/vasi/squashfuse/archive/0.5.2.tar.gz
-          sha256sum --check <<'SUMS'
-          70589cfd5e1cff7ccd6ac91c86c01be340b227285c5e200baa284e401eea2ca0  fuse-3.15.0.tar.xz
-          db0238c5981dabbd80ee09ae15387f390091668ca060a7bc38047912491443d3  squashfuse-0.5.2.tar.gz
-          SUMS
-          printf '%s\n' "$runtime_ref" > appimage-runtime-revision.txt
-          printf '%s\n' 'The upstream runtime statically links dependencies from Alpine. Review exact versions and source for those components before release.' \
-            'Upstream build record https://github.com/AppImage/type2-runtime/actions/runs/20037536435' \
+          sha256sum --check <(sed 's@  runtime-x86_64$@  runtime/runtime-x86_64@' runtime/runtime-SHA256SUMS)
+          printf '%s\n' 'The runtime link map identifies the embedded static libraries.' \
             'The IDS vendor plugin is a separate host install.' > release-review.txt
       - name: Collect exact third-party Ubuntu sources through signed APT indexes
         run: |
@@ -155,11 +148,14 @@ jobs:
           SOURCES
           sudo apt-get -o "Dir::Etc::sourcelist=$list" -o Dir::Etc::sourceparts=- update
           python3 scripts/collect_appimage_sources.py release-preparation/source-provenance.tsv \
-            "$list" release-preparation/ubuntu-sources | tee release-preparation/source-collection.log
+            "$list" release-preparation/ubuntu-sources \
+            --additional-manifest release-preparation/runtime/runtime-source-provenance.tsv \
+            | tee release-preparation/source-collection.log
           (
             cd release-preparation
             find . -type f ! -name SOURCE-SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SOURCE-SHA256SUMS
           )
+          test ! -s release-preparation/ubuntu-sources/source-gaps.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -228,6 +224,19 @@ jobs:
           mkdir -p build/optimized
           cp build/app/EBCSyncCapture build/app/offline/native/ebc_scientific_async_writer_demo build/optimized
 
+          # Isolate the writer change from the detector change.
+          writer_baseline=d99ad649699d218ce2d111f3152387b30dd846e9
+          git fetch --no-tags --depth=1 origin "$writer_baseline"
+          writers=(src/recording/scientific_writer.hpp src/recording/scientific_async_writer.hpp)
+          trap 'git restore -- "${writers[@]}"' EXIT
+          for writer in "${writers[@]}"; do
+            git show "$writer_baseline:$writer" > "$writer"
+          done
+          cmake --build build/app --parallel 2 --target EBCSyncCapture
+          mkdir -p build/writer-baseline
+          cp build/app/EBCSyncCapture build/writer-baseline/
+          git restore -- "${writers[@]}"
+
           # The paired reference uses the same build, instrumentation and
           # fixture with the pre-optimization detector on the same runner.
           baseline=e8f649f91d99d69c0cfa99e2f718338a2b2454d6
@@ -262,13 +271,18 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Record paced acquisition and verify complete or missing source ranges
         run: |
-          .venv/bin/python offline/benchmark_combined_capture.py \
-            build/optimized/EBCSyncCapture benchmark-results/combined \
-            | tee benchmark-results/combined-summary.md
+          for variant in writer-baseline optimized; do
+            .venv/bin/python offline/benchmark_combined_capture.py \
+              "build/$variant/EBCSyncCapture" "benchmark-results/combined-$variant" \
+              | tee "benchmark-results/combined-$variant.md"
+          done
           {
             echo '### Combined acquisition, detection and HDF5'
             echo
-            cat benchmark-results/combined-summary.md
+            for variant in writer-baseline optimized; do
+              printf '\n#### %s\n\n' "$variant"
+              cat "benchmark-results/combined-$variant.md"
+            done
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
