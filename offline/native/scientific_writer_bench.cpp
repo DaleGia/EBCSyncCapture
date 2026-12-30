@@ -1,4 +1,4 @@
-#include "recording/scientific_writer.hpp"
+#include "recording/scientific_async_writer.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -10,6 +10,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 using ebc::acquisition::BlockMetadata;
@@ -41,21 +42,37 @@ int compression(const char *text) {
 
 int main(int argc, char **argv) {
     try {
-        if (argc != 4) {
+        const bool asynchronous = argc == 5 && std::string(argv[4]) == "--async";
+        if (argc != 4 && !asynchronous) {
             throw std::runtime_error(
-                "usage: scientific_writer_bench OUTPUT EVENT_COUNT COMPRESSION");
+                "usage: scientific_writer_bench OUTPUT EVENT_COUNT COMPRESSION [--async]");
         }
         const auto event_count = number(argv[2]);
         const auto compression_level = compression(argv[3]);
         constexpr std::uint16_t width = 1280;
         constexpr std::uint16_t height = 720;
-        constexpr std::uint64_t events_per_callback = 65'536;
+        const std::uint64_t events_per_callback = asynchronous ? 512 : 65'536;
+        constexpr auto benchmark_metadata = R"({"purpose":"synthetic-throughput"})";
 
         const auto start = std::chrono::steady_clock::now();
-        ebc::recording::scientific::Writer writer(argv[1], width, height,
-                                                   compression_level);
-        writer.set_observation_metadata(R"({"purpose":"synthetic-throughput"})");
-        writer.add_segment(0, 0, 0, 0, event_count);
+        std::unique_ptr<ebc::recording::ScientificAsyncWriter> async;
+        std::unique_ptr<ebc::recording::scientific::Writer> sync;
+        const auto require_queued = [&](bool submitted) {
+            if (!submitted) throw std::runtime_error("benchmark writer: " + async->error());
+        };
+        if (asynchronous) {
+            // Offline producer throttling leaves space for the next complete
+            // block and segment markers. Acquisition never uses this wait.
+            ebc::recording::ScientificWriterInitialMetadata metadata;
+            metadata.observation_json = benchmark_metadata;
+            async = std::make_unique<ebc::recording::ScientificAsyncWriter>(
+                argv[1], width, height, 4096, 64ULL << 20, compression_level, std::move(metadata));
+            require_queued(async->try_begin_segment(0, 0, 0, 0));
+        } else {
+            sync = std::make_unique<ebc::recording::scientific::Writer>(argv[1], width, height, compression_level);
+            sync->set_observation_metadata(benchmark_metadata);
+            sync->add_segment(0, 0, 0, 0, event_count);
+        }
         std::uint64_t sequence = 0;
         for (std::uint64_t first = 0; first < event_count;
              first += events_per_callback, ++sequence) {
@@ -72,13 +89,27 @@ int main(int argc, char **argv) {
             }
             const auto first_camera_us = events.front().camera_us;
             const auto last_camera_us = events.back().camera_us;
-            writer.append(std::make_shared<const EventBlock>(
+            auto block = std::make_shared<const EventBlock>(
                 BlockMetadata{0, sequence, first, first_camera_us, last_camera_us,
                               1'000'000'000 + static_cast<std::int64_t>(sequence),
                               width, height},
-                std::move(events)));
+                std::move(events));
+            if (asynchronous) {
+                while (async->metrics().queued_commands >= 2048 && !async->failed())
+                    std::this_thread::sleep_for(std::chrono::microseconds(200));
+                require_queued(async->try_block(std::move(block)));
+            } else {
+                sync->append(block);
+            }
         }
-        writer.finalize();
+        if (asynchronous) {
+            require_queued(async->try_end_segment(0, event_count));
+            require_queued(async->close());
+            if (async->metrics().written_events != event_count)
+                throw std::runtime_error("benchmark writer finalized with an incorrect event count");
+        } else {
+            sync->finalize();
+        }
         const auto elapsed = std::chrono::duration<double>(
                                  std::chrono::steady_clock::now() - start)
                                  .count();
