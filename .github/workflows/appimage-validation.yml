@@ -27,10 +27,15 @@ jobs:
   package:
     name: Build x86-64 AppImage on Ubuntu 22.04
     runs-on: ubuntu-22.04
+    container: ubuntu:22.04
     timeout-minutes: 35
     env:
       EBC_BUILD_JOBS: 2
     steps:
+      - name: Bootstrap a clean Ubuntu package archive environment
+        run: |
+          apt-get update
+          apt-get install --yes --no-install-recommends ca-certificates git sudo
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
