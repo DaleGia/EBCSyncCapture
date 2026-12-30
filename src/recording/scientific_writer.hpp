@@ -131,9 +131,9 @@ public:
                     "segment requested_begin_camera_us requested_end_camera_us_exclusive available_end_camera_us_exclusive first_source_index last_source_index_exclusive integrity_flags termination_code candidate_count");
 
         data_ = std::make_unique<Table<std::uint16_t, 3>>(
-            *file_, "events/data", H5T_NATIVE_USHORT, 32768, compression);
+            *file_, "events/data", H5T_NATIVE_USHORT, event_chunk_rows, compression);
         blocks_ = std::make_unique<Table<std::int64_t, 7>>(
-            *file_, "events/blocks", H5T_NATIVE_LLONG, 512);
+            *file_, "events/blocks", H5T_NATIVE_LLONG, index_chunk_rows);
         external_triggers_ = std::make_unique<Table<std::int64_t, 5>>(
             *file_, "events/external_triggers", H5T_NATIVE_LLONG, 256);
         segments_ = std::make_unique<Table<std::int64_t, 5>>(
@@ -245,6 +245,20 @@ public:
         state->closed = true;
     }
 
+    // Used by the asynchronous continuous recorder. No event references
+    // are retained. Index and timing rows keep their original boundaries.
+    void begin_event_batch() {
+        batch_events_.reserve(event_chunk_rows);
+        batch_blocks_.reserve(index_chunk_rows);
+        batch_system_.reserve(maximum_batch_receipts);
+        batching_ = true;
+    }
+
+    void end_event_batch() {
+        flush_event_batch();
+        batching_ = false;
+    }
+
     void append(const EventBlockRef &block) {
         if (!block) {
             throw std::invalid_argument("cannot append a null event block");
@@ -295,20 +309,33 @@ public:
                    events[end].camera_us - base <= 65'535) {
                 ++end;
             }
-            packed_.clear();
-            packed_.reserve(end - begin);
+            const bool stage = batching_ && end - begin <= event_chunk_rows;
+            if (batching_ && (!stage || end - begin > event_chunk_rows - batch_events_.size() ||
+                              batch_blocks_.size() == index_chunk_rows)) {
+                flush_event_batch();
+            }
+            auto &packed = stage ? batch_events_ : packed_;
+            if (!stage) {
+                packed.clear();
+                packed.reserve(end - begin);
+            }
             for (std::size_t index = begin; index < end; ++index) {
                 const auto &event = events[index];
-                packed_.push_back({event.x,
+                packed.push_back({event.x,
                                    static_cast<std::uint16_t>(event.y |
                                                               (event.polarity << 15)),
                                    static_cast<std::uint16_t>(event.camera_us - base)});
             }
-            data_->append(packed_.data(), packed_.size());
-            blocks_->add({to_i64(block->metadata().segment), to_i64(event_offset_),
-                          to_i64(block->metadata().first_event_index + begin),
-                          to_i64(end - begin), base,
-                          coverage_begin_us, coverage_end_us});
+            const Table<std::int64_t, 7>::Row row{
+                to_i64(block->metadata().segment), to_i64(event_offset_),
+                to_i64(block->metadata().first_event_index + begin),
+                to_i64(end - begin), base, coverage_begin_us, coverage_end_us};
+            if (stage) {
+                batch_blocks_.push_back(row);
+            } else {
+                data_->append(packed.data(), packed.size());
+                blocks_->add(row);
+            }
             event_offset_ += end - begin;
             begin = end;
         }
@@ -365,8 +392,14 @@ public:
             if (timing::host_receipt_step(monotonic_delta, utc_delta))
                 host_steps_->add({to_i64(segment), to_i64(source_index), monotonic_delta, utc_delta});
         }
-        system_->add({to_i64(segment), to_i64(source_index), to_i64(count),
-                      last_camera_us, receipt_monotonic_ns, receipt_utc_ns});
+        const Table<std::int64_t, 6>::Row row{to_i64(segment), to_i64(source_index),
+            to_i64(count), last_camera_us, receipt_monotonic_ns, receipt_utc_ns};
+        if (batching_) {
+            if (batch_system_.size() == maximum_batch_receipts) flush_event_batch();
+            batch_system_.push_back(row);
+        } else {
+            system_->add(row);
+        }
         last_system_receipt_ = std::make_pair(receipt_monotonic_ns, receipt_utc_ns);
     }
 
@@ -607,6 +640,19 @@ public:
     }
 
 private:
+    static constexpr std::size_t event_chunk_rows = 32768;
+    static constexpr std::size_t index_chunk_rows = 512;
+    static constexpr std::size_t maximum_batch_receipts = 64;
+
+    void flush_event_batch() {
+        data_->append(batch_events_.data(), batch_events_.size());
+        blocks_->append(batch_blocks_.data(), batch_blocks_.size());
+        system_->append(batch_system_.data(), batch_system_.size());
+        batch_events_.clear();
+        batch_blocks_.clear();
+        batch_system_.clear();
+    }
+
     void require_write_space(std::size_t bytes) {
         const auto now = std::chrono::steady_clock::now();
         if (bytes > write_budget_ || now >= next_space_check_) {
@@ -820,7 +866,11 @@ private:
     std::unique_ptr<Table<std::int64_t, 2>> window_candidates_;
     std::unique_ptr<Table<std::int64_t, 5>> missing_coverage_;
     std::uint64_t window_count_{0};
-    std::vector<std::array<std::uint16_t, 3>> packed_;
+    std::vector<Table<std::uint16_t, 3>::Row> packed_;
+    std::vector<Table<std::uint16_t, 3>::Row> batch_events_;
+    std::vector<Table<std::int64_t, 7>::Row> batch_blocks_;
+    std::vector<Table<std::int64_t, 6>::Row> batch_system_;
+    bool batching_{false};
     std::vector<SegmentState> segment_states_;
     std::vector<std::int64_t> camera_configuration_revisions_;
     std::vector<std::int64_t> filter_configuration_revisions_;

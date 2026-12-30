@@ -462,7 +462,11 @@ private:
                     std::this_thread::sleep_for(writer_test_stall_);
                     writer_test_stall_ = {};
                 }
-                process(command);
+                if (command.type == CommandType::ContinuousBlock) {
+                    write_continuous_batch(command);
+                } else {
+                    process(command);
+                }
                 std::lock_guard<std::mutex> guard(mutex_);
                 in_flight_bytes_ = 0;
                 in_flight_ns_.reset();
@@ -489,6 +493,41 @@ private:
             queue_.clear();
             bytes_ = 0;
         }
+    }
+
+    void write_continuous_batch(Command &command) {
+        constexpr std::size_t maximum_blocks = 64;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1);
+        std::uint64_t events = 0;
+        writer_->begin_event_batch();
+        for (std::size_t block = 0; ; ++block) {
+            writer_->append(command.block);
+            const auto &meta = command.block->metadata();
+            if (command.include_timing_receipt) {
+                writer_->add_system_receipt(meta.segment, meta.first_event_index,
+                    command.event_count, command.block->last_camera_us(),
+                    meta.receipt_monotonic_ns, meta.receipt_system_utc_ns);
+            }
+            events += command.event_count;
+            if (block + 1 == maximum_blocks) break;
+
+            std::unique_lock<std::mutex> guard(mutex_);
+            condition_.wait_until(guard, deadline, [this] {
+                return closed_ || failed_ || !queue_.empty();
+            });
+            if (failed_ || queue_.empty() || queue_.front().type != CommandType::ContinuousBlock)
+                break;
+            if (std::chrono::steady_clock::now() >= deadline) break;
+            command = std::move(queue_.front());
+            queue_.pop_front();
+            bytes_ -= command.bytes;
+            in_flight_bytes_ = command.bytes;
+        }
+        writer_->end_event_batch();
+        std::lock_guard<std::mutex> guard(mutex_);
+        written_events_ += events;
+        last_written_ = performance::StageSample{command.block->metadata().segment,
+            command.block->last_camera_us(), steady_ns(), written_events_};
     }
 
     void process(const Command &command) {
@@ -542,20 +581,7 @@ private:
             write_window(command.window, false);
             break;
         case CommandType::ContinuousBlock:
-            writer_->append(command.block);
-            if (command.include_timing_receipt) {
-                const auto &meta = command.block->metadata();
-                writer_->add_system_receipt(meta.segment, meta.first_event_index,
-                    command.event_count, command.block->last_camera_us(),
-                    meta.receipt_monotonic_ns, meta.receipt_system_utc_ns);
-            }
-            {
-                std::lock_guard<std::mutex> guard(mutex_);
-                written_events_ += command.event_count;
-                last_written_ = performance::StageSample{command.block->metadata().segment,
-                    command.block->last_camera_us(), steady_ns(), written_events_};
-            }
-            break;
+            throw std::logic_error("continuous block bypassed batch writer");
         case CommandType::EndSegment:
             writer_->end_segment(command.segment, command.last_source);
             break;

@@ -56,6 +56,10 @@ def check_events(path, complete, rate, offered, pattern, codec):
         assert data.compression == (None if codec == "none" else "gzip")
         if codec != "none":
             assert data.compression_opts == int(codec)
+        receipts = handle["timing/system"]
+        # In this fixture each acquisition block fits in one HDF5 index row.
+        # Require its timing receipt even in the deliberately aborted output.
+        assert len(receipts) == len(blocks)
         for start in range(0, len(blocks), 1024):
             segment, offset, source, count, base, begin, end = blocks[start:start + 1024].astype(np.int64).T
             assert np.all(segment == 0) and np.all(count > 0)
@@ -66,6 +70,10 @@ def check_events(path, complete, rate, offered, pattern, codec):
             first_times = source * 1_000_000 // rate
             last_times = (source + count - 1) * 1_000_000 // rate
             assert np.all(first_times >= begin) and np.all(last_times <= end)
+            receipt = receipts[start:start + 1024]
+            np.testing.assert_array_equal(receipt[:, :4].T, (segment, source, count, last_times))
+            assert np.all(receipt[:, 4] >= 0) and np.all(np.diff(receipt[:, 4]) >= 0)
+            assert np.all(receipt[:, 5] > 0)
             for next_source, next_end in zip(source.tolist(), (source + count).tolist()):
                 if next_source > source_end:
                     missing.append([source_end, next_source])

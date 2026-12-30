@@ -215,6 +215,14 @@ with no compression, deflate level 1, and deflate level 6. A seventh case gates
 the production writer with a 1.5 s injected delay so the writer queue reaches
 its limit deterministically.
 
+The continuous writer batches consecutive queue commands for up to 64 blocks and
+waits at most 1 ms to coalesce them. Its staging buffers hold up to one packed
+event chunk, one index chunk and 64 timing receipts, approximately 223 KiB.
+It retains the original packet index and receipt boundaries. Published writer
+counters advance after the HDF5 appends succeed. An explicit queue abort can
+retain an already in-flight batch in the incomplete file. The index and the
+incomplete marker govern recovery after a write failure.
+
 The checker decodes the packed HDF5 index and compares every indexed row to
 the independently regenerated source pattern. For a complete recording it
 requires all offered source indices exactly once. For an incomplete one, the
