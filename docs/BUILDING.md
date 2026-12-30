@@ -180,9 +180,11 @@ streaming. Use Settings to save a launch mode and arm it at startup with
 `--record-from-settings`. The same settings file and detection profile format
 are used by the desktop and command line.
 
-To build the acquisition executable without Qt or a windowing dependency,
-configure with `-DEBC_BUILD_DESKTOP=OFF`. A desktop build can also run with
-`--headless`, for example:
+Configure with `-DEBC_BUILD_DESKTOP=OFF` to build the acquisition executable
+without the Qt 6 frontend. The executable runs without a display. Some
+OpenEB builds link OpenCV HighGUI, which can still load its own Qt 5 or GTK
+runtime indirectly. The hardware-independent build above also omits OpenEB.
+A desktop build can run with `--headless`, for example:
 
 ```sh
 ./build/Release/EBCSyncCapture --headless --continuous-hdf5 /observations/unique.h5

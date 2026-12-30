@@ -93,6 +93,18 @@ an idle camera, use `--start-preview --auto-exit-ms 5000` instead of the replay
 arguments, confirm that the camera appears in Capture, and verify that it can
 be opened again after exit.
 
+## Prototype verification
+
+The 106 MiB image was built on Ubuntu Base 22.04.5 x86-64 with GCC 11.4,
+Qt 6.2.4 and OpenEB 4.6.2. It launched and shut down via extraction on
+isolated Ubuntu Base 22.04.5 and 24.04.5 runtimes. Both Qt sessions painted
+replay frames with a 200 ms rendering delay and finalized 9,600 exact
+full-sensor events. Source indices, event tuples, timing tables and all 47
+simulated PID decisions matched across both outputs.
+
+Physical USB, desktop-session and public release checks are tracked in
+[issue #21](https://github.com/DaleGia/EBCSyncCapture/issues/21).
+
 ## Distribution review
 
 The project is GPLv3, OpenEB supplies its Apache 2.0 license, and the open-source
