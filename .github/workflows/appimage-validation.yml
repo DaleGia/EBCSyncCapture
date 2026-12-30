@@ -40,6 +40,10 @@ jobs:
         with:
           persist-credentials: false
           submodules: true
+      - name: Trust the checked-out paths inside the build container
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE/openeb"
       - name: Install build and packaging dependencies
         run: |
           ./scripts/setup_ubuntu.sh --yes
