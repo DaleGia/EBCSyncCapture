@@ -29,9 +29,17 @@ def main():
     parser.add_argument("manifest", type=Path)
     parser.add_argument("sources_list", type=Path, help="APT sources list with signed deb-src indexes")
     parser.add_argument("output", type=Path)
+    parser.add_argument("--additional-manifest", type=Path, action="append", default=[],
+                        help="include another manifest, such as the static runtime link inputs")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
-    packages, unresolved = sources_from_manifest(args.manifest)
+    packages = set()
+    unresolved = []
+    for manifest in (args.manifest, *args.additional_manifest):
+        sources, gaps = sources_from_manifest(manifest)
+        packages.update(sources)
+        unresolved.extend(gaps)
+    packages = sorted(packages)
     if not packages:
         raise ValueError("source manifest contains no Ubuntu packages")
     apt = ["apt-get", "-o", f"Dir::Etc::sourcelist={args.sources_list.resolve()}", "-o",

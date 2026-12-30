@@ -30,6 +30,13 @@ licenses="$stage/usr/share/ebcsynccapture/licenses"
 mkdir -p "$licenses"
 install -m644 "$repo/LICENSE" "$licenses/EBCSyncCapture"
 install -m644 "$sdk/share/metavision/licensing/LICENSE_OPEN" "$licenses/OpenEB"
+runtime_dir=$(dirname "$runtime")
+if [[ -f "$runtime_dir/runtime-source-provenance.tsv" ]]; then
+    (cd "$runtime_dir" && sha256sum --check runtime-SHA256SUMS)
+    install -m644 "$runtime_dir"/licenses/AppImage-* "$licenses/"
+    install -m644 "$runtime_dir/runtime-source-provenance.tsv" \
+        "$stage/usr/share/ebcsynccapture/"
+fi
 install -m644 "$qt_plugins/platforms/"libq{offscreen,xcb}.so "$stage/usr/plugins/platforms/"
 install -m644 "$hal/"lib{hal_plugin_prophesee,metavision_psee_hw_layer}.so "$bundled_hal/"
 export LD_LIBRARY_PATH="$sdk/lib:$hal${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"

@@ -21,22 +21,20 @@ cmake -S . -B build/appimage -DCMAKE_BUILD_TYPE=Release \
 cmake --build build/appimage --target EBCSyncCapture --parallel 2
 ```
 
-Use [appimagetool release 1.9.1](https://github.com/AppImage/appimagetool/releases/tag/1.9.1)
-and the [20251108 x86-64 type 2 runtime](https://github.com/AppImage/type2-runtime/releases/tag/20251108).
-The tested download checksums are:
-
-| File | SHA-256 |
-| --- | --- |
-| `appimagetool-x86_64.AppImage` | `ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0` |
-| `runtime-x86_64` | `2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d` |
-
-Place both in `build/appimage`, make appimagetool executable, and install the
-Ubuntu `file` and `squashfs-tools` packages. Then run:
+Download [appimagetool release 1.9.1](https://github.com/AppImage/appimagetool/releases/tag/1.9.1)
+as `build/appimage/appimagetool-x86_64.AppImage` and verify its SHA-256 is
+`ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0`.
+The embedded type 2 runtime is built from pinned source on Ubuntu 22.04.
+Install the packaging dependencies and build it into a new directory.
 
 ```sh
+sudo apt-get install file squashfs-tools gcc binutils make libc6-dev patch meson \
+  ninja-build autoconf automake libtool pkg-config libzstd-dev zlib1g-dev xz-utils
+chmod +x build/appimage/appimagetool-x86_64.AppImage
+./scripts/build_appimage_runtime.sh build/appimage/runtime
 ./scripts/package_appimage.sh build/appimage/EBCSyncCapture "$sdk" \
   "$(qmake6 -query QT_INSTALL_PLUGINS)" build/appimage/appimagetool-x86_64.AppImage \
-  build/appimage/runtime-x86_64 build/EBCSyncCapture-x86_64.AppImage
+  build/appimage/runtime/runtime-x86_64 build/EBCSyncCapture-x86_64.AppImage
 ```
 
 The script creates a fresh AppDir, checks each ELF dependency, and uses the
@@ -156,18 +154,19 @@ inputs and tools on one runner. Independent rebuilds of the binaries and
 libraries need their own reproducibility checks.
 
 The release-preparation artifact includes source archives for EBCSyncCapture,
-the pinned OpenEB SDK and the pinned AppImage runtime, plus the libfuse and
-squashfuse releases used by the upstream runtime build. `source-provenance.tsv`
-maps each packaged ELF file to its source origin and records exact Ubuntu
-binary and source versions. The collector retrieves exact Debian source
-archives using signed Ubuntu APT indexes and records missing or unresolved
-entries in `source-gaps.txt`. The bundle includes notices, a source checksum
-manifest, and the upstream runtime build record for reviewing the remaining
-Alpine static dependencies. [Ubuntu APT exact source retrieval](https://manpages.ubuntu.com/manpages/jammy/man8/apt-get.8.html)
+OpenEB, the type 2 runtime, libfuse and squashfuse. The Jammy build uses
+the upstream runtime revision, versions and libfuse compatibility patch.
+It links against Jammy glibc, the GCC runtime, zlib and zstd. The runtime
+artifact includes its link map, relinkable runtime object, compile recipe
+in the EBCSyncCapture source archive, and license notices. The workflow
+collects the exact Ubuntu source packages listed by the linker and the
+AppDir ELF inventory using signed Ubuntu APT indexes. The collection
+check fails if any exact source version is missing and the diagnostic
+artifact records the gaps. [Ubuntu APT exact source retrieval](https://manpages.ubuntu.com/manpages/jammy/man8/apt-get.8.html)
 
-The artifact is for release validation. Close source gaps and verify the
-remaining upstream runtime dependencies before distributing a public
-binary. Issue #21 tracks these checks and physical camera testing.
+The packaged replay tests exercise the XCB desktop through extraction.
+Use the versioned release candidate for standalone physical Ubuntu camera
+validation. Issue #21 tracks public distribution and the host acceptance checks.
 
 ## Distribution review
 
