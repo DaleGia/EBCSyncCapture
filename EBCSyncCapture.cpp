@@ -738,6 +738,10 @@ public:
 
     bool scientific_finalized() const { return !last_scientific_failed_; }
 
+    bool processing_succeeded() const {
+        return callback_failures_.load() == 0 && processing_failures_.load() == 0;
+    }
+
     void set_accumulation_time(std::uint32_t accumulation_us) {
         std::lock_guard<std::mutex> guard(frame_mutex_);
         frame_generator_.set_accumulation_time_us(accumulation_us);
@@ -1432,7 +1436,7 @@ private:
             }, [this](auto segment, auto boundary, auto source, auto event_time, auto serialized_end) {
                 return profiles_.apply_at(segment, boundary, source, event_time, serialized_end,
                     [this](ebc::recording::ProfileRevision revision) {
-                        profile_audit_sink_(revision);
+                        if (profile_audit_sink_) profile_audit_sink_(revision);
                         if (has_scientific_writer() && !scientific_writer_->try_profile_revision(std::move(revision)))
                             throw std::runtime_error("scientific writer rejected detection configuration history");
                     });
@@ -3150,6 +3154,7 @@ void benchmark_throughput(const std::string &scenario) {
               << " drain_wall_s=" << seconds(completed - feeding_completed)
               << " max_schedule_late_us=" << maximum_schedule_late_us << std::endl;
     if (submitted != count) throw std::runtime_error("throughput benchmark interrupted");
+    if (!science.processing_succeeded()) throw std::runtime_error("callback or science worker failed during benchmark");
 }
 
 // Offline fixture for the live science consumer and PID decision code. The
