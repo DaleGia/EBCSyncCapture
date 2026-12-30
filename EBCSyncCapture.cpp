@@ -477,7 +477,8 @@ public:
                    std::function<void(const ebc::acquisition::EventBlockRef &)>
                        observation_audit_sink,
                    ebc::profiles::LiveProfiles &profiles,
-                   std::function<void(const ebc::recording::ProfileRevision &)> profile_audit_sink)
+                   std::function<void(const ebc::recording::ProfileRevision &)> profile_audit_sink,
+                   bool measure_work = false)
         : frame_generator_(frame_generator), preview_enabled_(preview_enabled),
           pool_(event_pool_bytes, events_per_slot),
           preview_queue_(preview_queue_blocks, preview_queue_bytes),
@@ -493,6 +494,7 @@ public:
           raw_gap_sink_(std::move(raw_gap_sink)),
           observation_audit_sink_(std::move(observation_audit_sink)),
           profiles_(profiles), profile_audit_sink_(std::move(profile_audit_sink)),
+          measure_work_(measure_work),
           scientific_writer_(scientific_output
                                  ? std::make_shared<Writer>(
                                        *scientific_output, width, height, writer_queue_commands,
@@ -859,6 +861,15 @@ public:
                   << " warning=" << static_cast<int>(performance.warning)
                   << " transport_loss=unknown"
                   << std::endl;
+        if (measure_work_ && science_pipeline_) {
+            const auto times = science_pipeline_->work_times();
+            const auto ms = [](auto elapsed) { return std::chrono::duration<double, std::milli>(elapsed).count(); };
+            std::cout << "Science stage timings: history_ms=" << ms(times.history)
+                      << " lunar_input_ms=" << ms(times.lunar_input)
+                      << " detector_ms=" << ms(times.detector)
+                      << " lunar_confirmation_ms=" << ms(times.lunar_confirmation)
+                      << " windows_ms=" << ms(times.windows) << std::endl;
+        }
         if (upstream_failure || preview.rejected_events != 0 || !scientific_ok) {
             std::cerr << "Live processing integrity warning: callback_failures="
                       << callback_failures_.load()
@@ -1454,7 +1465,7 @@ private:
             }, ebc::profiles::lunar_confirmation(profile), [this](const auto &flash) {
                 if (has_scientific_writer() && !scientific_writer_->try_lunar_flash(flash))
                     throw std::runtime_error("scientific writer rejected lunar confirmation");
-            });
+            }, measure_work_);
     }
 
     void register_pps_segment(const ebc::acquisition::EventBlockRef &block) {
@@ -1578,6 +1589,7 @@ private:
         observation_audit_sink_;
     ebc::profiles::LiveProfiles &profiles_;
     std::function<void(const ebc::recording::ProfileRevision &)> profile_audit_sink_;
+    const bool measure_work_;
     std::shared_ptr<Writer> scientific_writer_;
     std::shared_ptr<ebc::processing::LiveSciencePipeline> science_pipeline_;
     std::shared_ptr<ebc::processing::LiveSciencePipeline> published_pipeline_;
@@ -3124,7 +3136,7 @@ void benchmark_throughput(const std::string &scenario) {
     ebc::profiles::LiveProfiles profiles(ebc::profiles::defaults().front(), width, height,
                                          LiveProcessing::required_history_us);
     LiveProcessing science(width, height, frames, preview, true, std::nullopt, false, -1,
-        {}, {}, nullptr, {}, {}, {}, {}, profiles, {});
+        {}, {}, nullptr, {}, {}, {}, {}, profiles, {}, true);
     science.start_performance([] { return LiveProcessing::RawStatus{}; }, [] { return 0; });
 
     std::uint64_t submitted = 0;

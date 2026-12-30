@@ -7,6 +7,7 @@
 #include "recording/triggered_windows.hpp"
 #include "performance/overload.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -32,6 +33,10 @@ public:
     using GapSink = std::function<void(const performance::DetectionGap &)>;
     using LunarSink = std::function<void(const detection::LunarFlash &)>;
     using MeteorSink = std::function<void(const detection::MeteorTrack &)>;
+    struct WorkTimes {
+        std::chrono::nanoseconds history{}, lunar_input{}, detector{}, lunar_confirmation{}, windows{};
+    };
+
     struct Settings {
         detection::Profile detector;
         std::int64_t pre_us;
@@ -51,7 +56,8 @@ public:
                         SegmentBeginSink segment_begin_sink = {},
                         SegmentEndSink segment_end_sink = {}, ProfileBoundary profile_boundary = {},
                         bool meteor = false, MeteorSink meteor_sink = {}, GapSink gap_sink = {},
-                        std::optional<detection::LunarConfirmationConfig> lunar = {}, LunarSink lunar_sink = {})
+                        std::optional<detection::LunarConfirmationConfig> lunar = {}, LunarSink lunar_sink = {},
+                        bool measure_work = false)
         : ring_(history_us, maximum_ring_bytes),
           recorder_(ring_, recording::TriggerWindowConfiguration{
                                profile.bin_us, profile.bin_origin_us,
@@ -61,7 +67,7 @@ public:
           segment_begin_sink_(std::move(segment_begin_sink)),
           segment_end_sink_(std::move(segment_end_sink)),
           meteor_sink_(std::move(meteor_sink)), gap_sink_(std::move(gap_sink)),
-          lunar_sink_(std::move(lunar_sink)),
+          lunar_sink_(std::move(lunar_sink)), measure_work_(measure_work),
           tracker_(meteor_config_, [this](const auto &track) {
               if (track.confirmed && meteor_sink_) meteor_sink_(track);
           }),
@@ -124,7 +130,7 @@ public:
 
         segment_ = metadata.segment;
         have_segment_ = true;
-        const bool retained = ring_.append(block);
+        const bool retained = timed(work_times_.history, [&] { return ring_.append(block); });
         if (skip_detection || continuous_fallback_) {
             if (lunar_) lunar_->flush();
             if (!pending_detection_gap_ && meteor_enabled_)
@@ -133,9 +139,9 @@ public:
         } else {
             flush_detection_gap();
             current_block_ = block;
-            if (lunar_) lunar_->consume(block, true);
+            if (lunar_) timed(work_times_.lunar_input, [&] { lunar_->consume(block, true); });
             try {
-                detector_.consume(block);
+                timed(work_times_.detector, [&] { detector_.consume(block); });
             } catch (...) {
                 current_block_.reset();
                 if (lunar_) lunar_->flush();
@@ -144,7 +150,7 @@ public:
             current_block_.reset();
             if (lunar_) {
                 lunar_inhibition_ |= lunar_->detection_active();
-                lunar_->settle();
+                timed(work_times_.lunar_confirmation, [&] { lunar_->settle(); });
             }
         }
         observed_end_exclusive_us_ = exclusive_after(metadata.software_coverage_end_us);
@@ -153,17 +159,19 @@ public:
         const auto watermark_exclusive = metadata.software_coverage_end_us;
         last_source_index_exclusive_ = block->end_event_index();
         last_sequence_ = metadata.sequence;
-        if (stream_windows_) {
-            const auto bin_us = detector_.profile().bin_us;
-            const auto rounded_pre = pre_trigger_us_ == 0 ? 0 :
-                (1 + (pre_trigger_us_ - 1) / bin_us) * bin_us;
-            const auto lookback = rounded_pre + bin_us *
-                (meteor_enabled_ ? meteor_config_.maximum_confirmation_bins + 1 : 1);
-            const auto safe_end = std::max<std::int64_t>(0, finalized_bin_end_us_ - lookback);
-            emit(recorder_.stream_through(segment_, watermark_exclusive, safe_end));
-        } else {
-            emit(recorder_.complete_through(segment_, watermark_exclusive));
-        }
+        timed(work_times_.windows, [&] {
+            if (stream_windows_) {
+                const auto bin_us = detector_.profile().bin_us;
+                const auto rounded_pre = pre_trigger_us_ == 0 ? 0 :
+                    (1 + (pre_trigger_us_ - 1) / bin_us) * bin_us;
+                const auto lookback = rounded_pre + bin_us *
+                    (meteor_enabled_ ? meteor_config_.maximum_confirmation_bins + 1 : 1);
+                const auto safe_end = std::max<std::int64_t>(0, finalized_bin_end_us_ - lookback);
+                emit(recorder_.stream_through(segment_, watermark_exclusive, safe_end));
+            } else {
+                emit(recorder_.complete_through(segment_, watermark_exclusive));
+            }
+        });
         if (!retained) {
             ++ring_rejected_blocks_seen_;
         }
@@ -203,6 +211,8 @@ public:
         }
         continuous_fallback_ = true;
     }
+
+    WorkTimes work_times() const noexcept { return work_times_; }
 
     std::uint64_t skipped_detection_bins() const noexcept { return skipped_detection_bins_; }
 
@@ -245,6 +255,17 @@ public:
     }
 
 private:
+    template <typename F>
+    auto timed(std::chrono::nanoseconds &total, F action) -> decltype(action()) {
+        if (!measure_work_) return action();
+        struct Sample {
+            std::chrono::nanoseconds &total;
+            std::chrono::steady_clock::time_point started{std::chrono::steady_clock::now()};
+            ~Sample() { total += std::chrono::steady_clock::now() - started; }
+        } sample{total};
+        return action();
+    }
+
     void configure_lunar(const std::optional<detection::LunarConfirmationConfig> &configuration) {
         if (!configuration) {
             if (lunar_) {
@@ -375,6 +396,8 @@ private:
     MeteorSink meteor_sink_;
     GapSink gap_sink_;
     LunarSink lunar_sink_;
+    const bool measure_work_;
+    WorkTimes work_times_;
     std::optional<detection::LunarFlashConfirmer> lunar_;
     acquisition::EventBlockRef current_block_;
     bool lunar_inhibition_{false};

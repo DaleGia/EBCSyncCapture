@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
-#include <map>
+#include <unordered_map>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -375,6 +375,7 @@ private:
         std::int64_t first_us{std::numeric_limits<std::int64_t>::max()};
         std::int64_t last_us{0};
         std::uint64_t first_source{std::numeric_limits<std::uint64_t>::max()};
+        bool visited{false};
     };
 
     void ensure_geometry(std::uint16_t width, std::uint16_t height) {
@@ -408,11 +409,15 @@ private:
         if (!have_bin_) {
             return;
         }
-        std::map<std::size_t, PixelStats> points;
+        points_.clear();
+        ordered_pixels_.clear();
+        pending_pixels_.clear();
         for (const auto &supported : supported_) {
             const auto key = static_cast<std::size_t>(supported.event.y) * width_ +
                              supported.event.x;
-            auto &point = points[key];
+            auto [entry, inserted] = points_.try_emplace(key);
+            if (inserted) ordered_pixels_.push_back(key);
+            auto &point = entry->second;
             ++point.count;
             supported.event.polarity ? ++point.on : ++point.off;
             point.first_us = std::min(point.first_us, supported.event.camera_us);
@@ -420,13 +425,24 @@ private:
             point.first_source = std::min(point.first_source, supported.source_index);
         }
 
-        std::map<std::size_t, bool> visited;
-        for (const auto &entry : points) {
-            if (visited[entry.first]) {
-                continue;
+        // The first pixel of each component still determines emission order.
+        // Neighbour traversal follows the original dy/dx order.
+        std::sort(ordered_pixels_.begin(), ordered_pixels_.end());
+        if (offset_radius_ != profile_.cluster_radius_px) {
+            offset_radius_ = profile_.cluster_radius_px;
+            cluster_offsets_.clear();
+            for (int dy = -offset_radius_; dy <= offset_radius_; ++dy) {
+                for (int dx = -offset_radius_; dx <= offset_radius_; ++dx) {
+                    if ((dx != 0 || dy != 0) && dx * dx + dy * dy <= offset_radius_ * offset_radius_)
+                        cluster_offsets_.emplace_back(dx, dy);
+                }
             }
-            std::vector<std::size_t> pending{entry.first};
-            visited[entry.first] = true;
+        }
+        for (const auto first_key : ordered_pixels_) {
+            auto &first = points_.at(first_key);
+            if (first.visited) continue;
+            pending_pixels_.push_back(first_key);
+            first.visited = true;
             std::size_t count = 0;
             std::size_t unique = 0;
             std::size_t on = 0;
@@ -436,10 +452,10 @@ private:
             auto onset = std::numeric_limits<std::int64_t>::max();
             std::int64_t last = 0;
             auto first_source = std::numeric_limits<std::uint64_t>::max();
-            while (!pending.empty()) {
-                const auto key = pending.back();
-                pending.pop_back();
-                const auto &point = points.at(key);
+            while (!pending_pixels_.empty()) {
+                const auto key = pending_pixels_.back();
+                pending_pixels_.pop_back();
+                const auto &point = points_.at(key);
                 const auto x = static_cast<int>(key % width_);
                 const auto y = static_cast<int>(key / width_);
                 count += point.count;
@@ -451,25 +467,15 @@ private:
                 onset = std::min(onset, point.first_us);
                 last = std::max(last, point.last_us);
                 first_source = std::min(first_source, point.first_source);
-                for (int dy = -profile_.cluster_radius_px;
-                     dy <= profile_.cluster_radius_px; ++dy) {
-                    for (int dx = -profile_.cluster_radius_px;
-                         dx <= profile_.cluster_radius_px; ++dx) {
-                        if ((dx == 0 && dy == 0) ||
-                            dx * dx + dy * dy >
-                                profile_.cluster_radius_px * profile_.cluster_radius_px) {
-                            continue;
-                        }
-                        const auto nx = x + dx;
-                        const auto ny = y + dy;
-                        if (nx < 0 || ny < 0 || nx >= width_ || ny >= height_) {
-                            continue;
-                        }
-                        const auto neighbour = static_cast<std::size_t>(ny) * width_ + nx;
-                        if (points.count(neighbour) && !visited[neighbour]) {
-                            visited[neighbour] = true;
-                            pending.push_back(neighbour);
-                        }
+                for (const auto &[dx, dy] : cluster_offsets_) {
+                    const auto nx = x + dx;
+                    const auto ny = y + dy;
+                    if (nx < 0 || ny < 0 || nx >= width_ || ny >= height_) continue;
+                    const auto neighbour = static_cast<std::size_t>(ny) * width_ + nx;
+                    const auto at = points_.find(neighbour);
+                    if (at != points_.end() && !at->second.visited) {
+                        at->second.visited = true;
+                        pending_pixels_.push_back(neighbour);
                     }
                 }
             }
@@ -514,6 +520,11 @@ private:
     bool skipping_{false};
     std::optional<std::pair<std::uint64_t, std::int64_t>> rejected_bin_;
     std::vector<Supported> supported_;
+    std::unordered_map<std::size_t, PixelStats> points_;
+    std::vector<std::size_t> ordered_pixels_;
+    std::vector<std::size_t> pending_pixels_;
+    std::vector<std::pair<int, int>> cluster_offsets_;
+    int offset_radius_{0};
     Metrics metrics_;
     std::uint16_t width_{0};
     std::uint16_t height_{0};
