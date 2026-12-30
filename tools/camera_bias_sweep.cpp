@@ -5,6 +5,8 @@
 #include <metavision/hal/facilities/i_events_stream_decoder.h>
 #include <metavision/hal/facilities/i_geometry.h>
 #include <metavision/hal/facilities/i_ll_biases.h>
+#include <metavision/hal/facilities/i_monitoring.h>
+#include <metavision/hal/facilities/i_hw_identification.h>
 #include <metavision/sdk/base/events/event_cd.h>
 
 #include <algorithm>
@@ -16,6 +18,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -36,7 +39,10 @@ struct Options {
     int settle_ms{500};
     int settle_bin_ms{100};
     int measure_ms{1000};
+    int warmup_ms{250};
     bool confirm_writes{false};
+    bool baseline_only{false};
+    bool upper_first{false};
 };
 
 int positive_integer(const std::string &value, const char *name) {
@@ -56,11 +62,20 @@ Options parse_options(int argc, char **argv) {
             options.confirm_writes = true;
             continue;
         }
+        if (argument == "--baseline-only") {
+            options.baseline_only = true;
+            continue;
+        }
+        if (argument == "--upper-first") {
+            options.upper_first = true;
+            continue;
+        }
         if (argument == "--help") {
             std::cout
                 << "Usage: ebc_camera_bias_sweep --bias bias_diff_on|bias_diff_off "
                    "--confirm-writes [--offset N] [--settle-ms N] "
-                   "[--settle-bin-ms N] [--measure-ms N]\n"
+                   "[--settle-bin-ms N] [--measure-ms N] [--warmup-ms N] [--upper-first]\n"
+                   "Use --baseline-only to measure the current settings without writes.\n"
                    "\n"
                    "Runs a conservative, continuously streamed contrast-bias sweep. Values are\n"
                    "restricted to the camera-reported recommended range. Every original bias is\n"
@@ -82,6 +97,8 @@ Options parse_options(int argc, char **argv) {
             options.settle_bin_ms = positive_integer(value, "settle-bin-ms");
         } else if (argument == "--measure-ms") {
             options.measure_ms = positive_integer(value, "measure-ms");
+        } else if (argument == "--warmup-ms") {
+            options.warmup_ms = positive_integer(value, "warmup-ms");
         } else {
             throw std::invalid_argument("unknown argument: " + argument);
         }
@@ -112,7 +129,7 @@ public:
     void restore_and_verify() {
         std::vector<std::string> failures;
         for (const auto &item : originals_) {
-            if (!biases_.set(item.first, item.second)) {
+            if (biases_.get(item.first) != item.second && !biases_.set(item.first, item.second)) {
                 failures.push_back(item.first + ":set_failed");
                 continue;
             }
@@ -139,7 +156,8 @@ private:
         bool success = true;
         for (const auto &item : originals_) {
             try {
-                success = biases_.set(item.first, item.second) && success;
+                if (biases_.get(item.first) != item.second)
+                    success = biases_.set(item.first, item.second) && success;
                 success = (biases_.get(item.first) == item.second) && success;
             } catch (...) {
                 success = false;
@@ -232,13 +250,23 @@ void pump_for(Metavision::I_EventsStream &stream, Metavision::I_EventsStreamDeco
 }
 
 void set_and_verify(Metavision::I_LL_Biases &biases, const std::string &name, int value) {
-    if (!biases.set(name, value)) {
+    if (biases.get(name) != value && !biases.set(name, value)) {
         throw std::runtime_error("camera rejected " + name + "=" + std::to_string(value));
     }
     const int readback = biases.get(name);
     if (readback != value) {
         throw std::runtime_error(name + " readback mismatch: requested " + std::to_string(value) +
                                  ", got " + std::to_string(readback));
+    }
+}
+
+template <typename Read>
+void telemetry(const std::string &key, Read read) {
+    try {
+        const auto value = read();
+        std::cout << key << '=' << value << '\n';
+    } catch (const std::exception &) {
+        std::cout << key << "=unavailable\n";
     }
 }
 
@@ -256,11 +284,15 @@ int main(int argc, char **argv) {
         auto *stream = device->get_facility<Metavision::I_EventsStream>();
         auto *decoder = device->get_facility<Metavision::I_EventsStreamDecoder>();
         auto *cd = device->get_facility<Metavision::I_EventDecoder<Metavision::EventCD>>();
+        auto *monitor = device->get_facility<Metavision::I_Monitoring>();
         if (!biases || !geometry || !stream || !decoder || !cd) {
             throw std::runtime_error("camera lacks a required bias, geometry, stream, or decoder facility");
         }
 
         const auto originals = biases->get_all_biases();
+        if (auto *id = device->get_facility<Metavision::I_HW_Identification>())
+            std::cout << "sweep.serial=" << id->get_serial() << '\n';
+        std::cout << "sweep.monitoring_available=" << static_cast<bool>(monitor) << '\n';
         for (const auto &item : originals) {
             std::cout << "original." << item.first << '=' << item.second << '\n';
         }
@@ -278,7 +310,7 @@ int main(int argc, char **argv) {
                   << "sweep.recommended_min=" << recommended.first << '\n'
                   << "sweep.recommended_max=" << recommended.second << '\n';
 
-        if (!options.confirm_writes) {
+        if (!options.confirm_writes && !options.baseline_only) {
             std::cout << "sweep.performed=0\nsweep.reason=--confirm-writes-not-supplied\n";
             return 2;
         }
@@ -290,14 +322,18 @@ int main(int argc, char **argv) {
             std::max<std::int64_t>(recommended.first, lower_candidate));
         const int upper = static_cast<int>(
             std::min<std::int64_t>(recommended.second, upper_candidate));
-        if (lower == original || upper == original) {
+        if (!options.baseline_only && (lower == original || upper == original)) {
             throw std::runtime_error("offset does not provide test points on both sides of the original value");
         }
         // Bracket every changed measurement with a baseline and visit both directions.
-        const std::vector<int> sequence{original, lower, original, upper, original,
-                                        upper, original, lower, original};
+        const auto first_step = options.upper_first ? upper : lower;
+        const auto second_step = options.upper_first ? lower : upper;
+        const auto sequence = options.baseline_only ? std::vector<int>{original} :
+            std::vector<int>{original, first_step, original, second_step, original,
+                             second_step, original, first_step, original};
 
-        BiasRestoreGuard restore(*biases, originals);
+        std::optional<BiasRestoreGuard> restore;
+        if (!options.baseline_only) restore.emplace(*biases, originals);
         EventStats stats(geometry->get_width(), geometry->get_height());
         cd->add_event_buffer_callback(
             [&](const Metavision::EventCD *begin, const Metavision::EventCD *end) {
@@ -308,10 +344,13 @@ int main(int argc, char **argv) {
 
         stream->start();
         try {
-            pump_for(*stream, *decoder, std::chrono::milliseconds(250));
+            pump_for(*stream, *decoder, std::chrono::milliseconds(options.warmup_ms));
             std::cout << std::fixed << std::setprecision(3);
             for (std::size_t index = 0; index < sequence.size(); ++index) {
-                set_and_verify(*biases, options.bias, sequence[index]);
+                const auto prefix = "sample." + std::to_string(index);
+                if (monitor) telemetry(prefix + ".temperature_before_c",
+                                       [&] { return monitor->get_temperature(); });
+                if (!options.baseline_only) set_and_verify(*biases, options.bias, sequence[index]);
                 int settle_remaining = options.settle_ms;
                 std::size_t settle_index = 0;
                 while (settle_remaining > 0) {
@@ -331,7 +370,9 @@ int main(int argc, char **argv) {
                               << "settle." << index << '.' << settle_index
                               << ".off_rate_eps=" << (stats.off / settle_seconds) << '\n'
                               << "settle." << index << '.' << settle_index
-                              << ".total_rate_eps=" << (settle_total / settle_seconds) << '\n';
+                              << ".total_rate_eps=" << (settle_total / settle_seconds) << '\n'
+                              << "settle." << index << '.' << settle_index
+                              << ".busiest_16x9_cell_events=" << stats.busiest_grid_cell() << '\n';
                     settle_remaining -= bin_ms;
                     ++settle_index;
                 }
@@ -358,14 +399,21 @@ int main(int argc, char **argv) {
                           << "sample." << index << ".active_pixels=" << stats.active_pixels() << '\n'
                           << "sample." << index << ".busiest_16x9_cell_events="
                           << stats.busiest_grid_cell() << '\n';
+                if (monitor) {
+                    telemetry(prefix + ".temperature_after_c", [&] { return monitor->get_temperature(); });
+                    telemetry(prefix + ".illumination_lux", [&] { return monitor->get_illumination(); });
+                }
             }
             stream->stop();
         } catch (...) {
             stream->stop();
             throw;
         }
-        restore.restore_and_verify();
-        std::cout << "sweep.performed=1\nsweep.stream_restarted=0\n";
+        if (restore) restore->restore_and_verify();
+        else if (biases->get_all_biases() != originals)
+            throw std::runtime_error("camera bias readback changed during read-only baseline");
+        std::cout << "sweep.performed=1\nsweep.baseline_only=" << options.baseline_only
+                  << "\nsweep.stream_restarted=0\n";
         return 0;
     } catch (const std::exception &error) {
         std::cerr << "ebc_camera_bias_sweep: " << error.what() << '\n';
