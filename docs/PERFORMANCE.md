@@ -74,6 +74,19 @@ Pointing inhibition, restoration and complete PID-log replay are also checked.
 Calibrated Auto Track under physical overload remains an acceptance check for
 issues #13 and #8.
 
+On the covered IMX636, the 200 ms delayed-GUI fixture applied a 450 ms science
+stall in both recording policies. Preview shedding preceded the bias-pressure
+signal in both runs. Every logged decision kept its original target and made no
+bias writes in Preserve/Manual or Realtime/Locked. The HDF5 output matched
+3,357,453 and 2,742,195 original-event tuples, respectively, against simultaneous
+RAW. The runs retained approximately two seconds of history and reported zero
+software queue or pool rejection. Callback p99 was bounded by 32 µs in both
+runs. Hardware transport loss remained unknown.
+
+The slow-writer fixture recovered 3,039,648 contiguous events with preview
+disabled. The private 4 MiB full-disk run displayed a critical failure and
+retained incomplete HDF5. A fresh camera open verified all six bias readbacks.
+
 Failed HDF5 outputs stay under their partial name. After a terminal write
 failure, the detector and acquisition workers can continue without feeding
 the failed output. Native RAW continues through its separate writer.
