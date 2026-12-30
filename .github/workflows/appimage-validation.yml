@@ -11,6 +11,7 @@ on:
       - 'src/**'
       - 'scripts/build_openeb.sh'
       - 'scripts/package_appimage.sh'
+      - 'scripts/setup_ubuntu.sh'
       - 'packaging/appimage/**'
       - 'offline/**'
   workflow_dispatch:
@@ -32,7 +33,7 @@ jobs:
           submodules: true
       - name: Install build and packaging dependencies
         run: |
-          ./scripts/setup_ubuntu.sh
+          ./scripts/setup_ubuntu.sh --yes
           sudo apt-get install --yes --no-install-recommends file squashfs-tools
       - name: Build on the oldest target
         run: |
@@ -129,7 +130,7 @@ jobs:
           submodules: true
       - name: Build the headless application
         run: |
-          ./scripts/setup_ubuntu.sh
+          ./scripts/setup_ubuntu.sh --yes
           EBC_OPENEB_HDF5_DISABLED=ON ./scripts/build_openeb.sh
           cmake -S . -B build/app -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DEBC_BUILD_DESKTOP=OFF -DEBC_BUILD_OFFLINE=OFF -DEBC_BUILD_CAMERA_TOOLS=OFF \
