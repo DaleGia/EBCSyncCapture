@@ -11,9 +11,10 @@ the IDS plugin: a mismatched major ABI prevents camera discovery.
 - The current development host is Ubuntu 26.04.1 with GCC 15.2. This combination
   is outside the vendor-tested target and remains a compatibility experiment.
 
-Run `scripts/setup_ubuntu.sh` explicitly to install build dependencies. Pass
-`--with-gpsd` only when this computer should run the GPSD daemon. The script does
-not edit daemon configuration or install NTP configuration.
+Run `scripts/setup_ubuntu.sh` explicitly to install build dependencies. The
+default installs the GPSD client library headers for linking. Pass
+`--with-gpsd` to install the daemon and its command-line clients. The script
+leaves GPSD and NTP configuration files alone.
 
 ```sh
 ./scripts/setup_ubuntu.sh
@@ -22,6 +23,11 @@ git submodule update --init --recursive
 
 ## Offline Debug and Release builds
 
+Install `g++`, `cmake`, `libhdf5-dev`, `hdf5-tools`,
+`nlohmann-json3-dev`, `python3-dev` and `python3-venv` on a clean Ubuntu
+system. Neither OpenEB nor NanoGUI is needed for these builds. When OpenEB is
+already checked out, CMake can also use its pinned bundled JSON headers.
+
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
@@ -29,11 +35,17 @@ python -m pip install -r offline/requirements.txt
 
 for mode in Debug Release; do
   cmake -S . -B "build/$mode-offline" -DCMAKE_BUILD_TYPE="$mode" \
-    -DEBC_BUILD_APP=OFF -DEBC_BUILD_CAMERA_TOOLS=OFF
+    -DEBC_BUILD_APP=OFF -DEBC_BUILD_CAMERA_TOOLS=OFF \
+    -DPython_EXECUTABLE="$PWD/.venv/bin/python"
   cmake --build "build/$mode-offline" -j2
   ctest --test-dir "build/$mode-offline" --output-on-failure
 done
 ```
+
+GitHub Actions runs these tests for both configurations on Ubuntu 22.04 and
+24.04 without installing the camera stack or GPSD service. The two full-disk
+tests need private user and mount namespaces. CTest reports them as skipped
+when those namespaces are disabled.
 
 ## Camera stack and headless diagnostics
 
@@ -68,7 +80,10 @@ recording_test_dir=$(mktemp -d)
 
 The OpenEB build uses a small compatibility header for GCC 15/Boost 1.90 and
 disables OpenEB's system-wide udev-rule install. It does not modify the pinned
-submodule. On Ubuntu 26.04 this stack remains outside IDS's supported platform;
+submodule. Set `EBC_BUILD_JOBS` to bound compiler parallelism. Set
+`EBC_OPENEB_HDF5_DISABLED=ON` to build the SDK without the optional ECF
+submodule. The application's scientific HDF5 writer uses the system HDF5
+library independently. On Ubuntu 26.04 this stack remains outside IDS's supported platform;
 the 2026-12-27 hardware audit nevertheless built and streamed successfully.
 
 The diagnostic links directly to Metavision HAL so capability and lifecycle

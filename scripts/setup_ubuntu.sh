@@ -17,10 +17,13 @@ esac
 
 packages="
     build-essential cmake ninja-build pkg-config git curl ca-certificates
-    libopencv-dev libboost-all-dev libusb-1.0-0-dev
-    libprotobuf-dev protobuf-compiler libhdf5-dev hdf5-tools
+    libopencv-dev libusb-1.0-0-dev
+    libboost-program-options-dev libboost-filesystem-dev libboost-timer-dev
+    libboost-chrono-dev libboost-thread-dev
+    libprotobuf-dev protobuf-compiler libhdf5-dev hdf5-tools nlohmann-json3-dev
     libglew-dev libglfw3-dev libcanberra-gtk-module
-    libgps-dev gpsd-clients zenity
+    libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxext-dev libgl1-mesa-dev
+    libgps-dev zenity
     python3 python3-dev python3-venv
 "
 
@@ -28,7 +31,8 @@ sudo apt-get update
 # shellcheck disable=SC2086
 sudo apt-get install --no-install-recommends $packages
 if [ "$with_gpsd" -eq 1 ]; then
-    sudo apt-get install --no-install-recommends gpsd
+    sudo apt-get install --no-install-recommends gpsd gpsd-clients
+    echo "Build dependencies and optional GPSD packages installed."
+else
+    echo "Build dependencies installed. GPSD packages and service configuration were left alone."
 fi
-
-echo "Dependencies installed. No service or /etc configuration was changed by this script."

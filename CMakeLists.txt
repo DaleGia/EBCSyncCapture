@@ -21,8 +21,15 @@ target_include_directories(ebc_acquisition INTERFACE "${CMAKE_CURRENT_SOURCE_DIR
 
 add_library(ebc_json INTERFACE)
 target_compile_features(ebc_json INTERFACE cxx_std_17)
-target_include_directories(ebc_json INTERFACE
-    "${CMAKE_CURRENT_SOURCE_DIR}/openeb/utils/cpp/3rdparty/json")
+find_package(nlohmann_json 3.10 QUIET CONFIG)
+set(EBC_OPENEB_JSON_DIR "${CMAKE_CURRENT_SOURCE_DIR}/openeb/utils/cpp/3rdparty/json")
+if(TARGET nlohmann_json::nlohmann_json)
+    target_link_libraries(ebc_json INTERFACE nlohmann_json::nlohmann_json)
+elseif(EXISTS "${EBC_OPENEB_JSON_DIR}/nlohmann/json.hpp")
+    target_include_directories(ebc_json INTERFACE "${EBC_OPENEB_JSON_DIR}")
+else()
+    message(FATAL_ERROR "JSON headers are required. Install nlohmann-json3-dev or initialize the OpenEB submodule.")
+endif()
 
 find_package(Threads REQUIRED)
 
