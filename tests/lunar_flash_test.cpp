@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <vector>
@@ -199,6 +200,20 @@ int main() {
     require(tight.metrics().history_budget_evictions == 3 &&
                 tight_results.size() == 1 && tight_results[0].coverage_truncated &&
                 !tight_results[0].confirmed, "confirmation memory pressure has an explicit coverage result");
+
+    // The index borrows from immutable event blocks and releases the last
+    // reference when it has evicted every event from a block.
+    tight_cfg.maximum_history_events = 3;
+    LunarFlashConfirmer borrowed(tight_cfg);
+    auto input = block(0, 0, 0, 0, 1'999, rise());
+    std::weak_ptr<const EventBlock> retained = input;
+    borrowed.consume(input);
+    input.reset();
+    require(!retained.expired() && borrowed.metrics().history_budget_evictions == 5,
+            "partially retained block is still owned by lunar history");
+    borrowed.consume(block(0, 1, 8, 2'000, 5'999, tail()));
+    require(retained.expired() && borrowed.metrics().history_budget_evictions == 8,
+            "completed block retention releases the final reference");
 
     return EXIT_SUCCESS;
 }
