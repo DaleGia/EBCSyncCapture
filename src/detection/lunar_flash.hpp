@@ -115,6 +115,7 @@ public:
                 finalize_segment(exclusive_end(previous_coverage_end_), true);
                 for (auto &tile : tiles_) tile.clear();
                 history_.clear();
+                history_events_ = 0;
                 if (metadata.first_event_index != previous_source_end_) {
                     ++metrics_.input_gaps;
                     last_gap_end_us_ = metadata.software_coverage_begin_us;
@@ -139,16 +140,26 @@ public:
         previous_source_end_ = block->end_event_index();
         previous_coverage_end_ = metadata.software_coverage_end_us;
 
-        for (std::size_t index = 0; index < block->events().size(); ++index) {
-            const auto &event = block->events()[index];
-            while (history_.size() >= configuration_.maximum_history_events) {
-                history_begin_us_ = std::max(history_begin_us_,
-                                             exclusive_end(history_.front().event.camera_us));
-                evict_history_front();
-                ++metrics_.history_budget_evictions;
+        if (!block->events().empty()) {
+            history_.push_back({block});
+            const auto &events = block->events();
+            try {
+                for (std::size_t index = 0; index < events.size(); ++index) {
+                    const auto &event = events[index];
+                    tiles_[tile_of(event)].push_back({&event, metadata.first_event_index + index});
+                    ++history_.back().end;
+                    ++history_events_;
+                    while (history_events_ > configuration_.maximum_history_events) {
+                        history_begin_us_ = std::max(history_begin_us_,
+                            exclusive_end(oldest_event().camera_us));
+                        evict_history_front();
+                        ++metrics_.history_budget_evictions;
+                    }
+                }
+            } catch (...) {
+                if (history_.back().end == 0) history_.pop_back();
+                throw;
             }
-            history_.push_back({event, metadata.first_event_index + index});
-            tiles_[tile_of(event)].push_back(&history_.back());
         }
         deferred_ = defer;
         if (!deferred_) settle();
@@ -257,8 +268,14 @@ public:
 
 private:
     struct HistoricalEvent {
-        acquisition::Event event;
+        const acquisition::Event *event;
         std::uint64_t source_index;
+    };
+
+    struct HistoryBlock {
+        acquisition::EventBlockRef block;
+        std::size_t begin{0};
+        std::size_t end{0};
     };
 
     struct Pending {
@@ -319,8 +336,8 @@ private:
     }
 
     bool spatial_match(const HistoricalEvent &item, double x, double y) const {
-        const auto dx = static_cast<double>(item.event.x) - x;
-        const auto dy = static_cast<double>(item.event.y) - y;
+        const auto dx = static_cast<double>(item.event->x) - x;
+        const auto dy = static_cast<double>(item.event->y) - y;
         return dx * dx + dy * dy <=
                configuration_.radius_px * configuration_.radius_px;
     }
@@ -329,9 +346,16 @@ private:
         return (event.y / tile_size_) * tile_columns_ + event.x / tile_size_;
     }
 
+    const acquisition::Event &oldest_event() const {
+        const auto &front = history_.front();
+        return front.block->events()[front.begin];
+    }
+
     void evict_history_front() {
-        tiles_[tile_of(history_.front().event)].pop_front();
-        history_.pop_front();
+        tiles_[tile_of(oldest_event())].pop_front();
+        auto &front = history_.front();
+        if (++front.begin == front.end) history_.pop_front();
+        --history_events_;
     }
 
     template <typename Visitor>
@@ -346,9 +370,9 @@ private:
             for (int x = x0; x <= x1; ++x) {
                 const auto &tile = tiles_[y * tile_columns_ + x];
                 auto at = std::lower_bound(tile.begin(), tile.end(), begin,
-                    [](const HistoricalEvent *item, auto time) { return item->event.camera_us < time; });
-                for (; at != tile.end() && (*at)->event.camera_us < end; ++at) {
-                    if (spatial_match(**at, pending.seed_x, pending.seed_y)) visitor(**at);
+                    [](const HistoricalEvent &item, auto time) { return item.event->camera_us < time; });
+                for (; at != tile.end() && at->event->camera_us < end; ++at) {
+                    if (spatial_match(*at, pending.seed_x, pending.seed_y)) visitor(*at);
                 }
             }
         }
@@ -361,13 +385,13 @@ private:
         std::map<std::pair<std::uint16_t, std::uint16_t>, std::size_t> first_window_by_pixel;
         const auto earliest = std::max<std::int64_t>(0, pending.trigger_us - windows.back() + 1);
         visit_local(pending, earliest, exclusive_end(pending.trigger_us), [&](const auto &item) {
-            if (item.event.polarity == 0) return;
-            const auto age = pending.trigger_us - item.event.camera_us + 1;
+            if (item.event->polarity == 0) return;
+            const auto age = pending.trigger_us - item.event->camera_us + 1;
             const auto index = static_cast<std::size_t>(
                 std::lower_bound(windows.begin(), windows.end(), age) - windows.begin());
             ++result.counts[index];
             auto [at, inserted] = first_window_by_pixel.try_emplace(
-                std::make_pair(item.event.x, item.event.y), index);
+                std::make_pair(item.event->x, item.event->y), index);
             if (!inserted) at->second = std::min(at->second, index);
         });
 
@@ -437,18 +461,18 @@ private:
         const auto available_end = std::min(pending.deadline_us_exclusive,
                                             coverage_end_exclusive);
         visit_local(pending, pending.window_begin_us, available_end, [&](const auto &item) {
-            if (item.event.polarity == 0 && item.event.camera_us < pending.trigger_us) return;
-            if (item.event.polarity == 1) {
+            if (item.event->polarity == 0 && item.event->camera_us < pending.trigger_us) return;
+            if (item.event->polarity == 1) {
                 ++flash.on_events;
-                x_sum += item.event.x;
-                y_sum += item.event.y;
-                flash.onset_us = std::min(flash.onset_us, item.event.camera_us);
-                on_pixels.emplace(item.event.x, item.event.y);
+                x_sum += item.event->x;
+                y_sum += item.event->y;
+                flash.onset_us = std::min(flash.onset_us, item.event->camera_us);
+                on_pixels.emplace(item.event->x, item.event->y);
             } else {
                 ++flash.off_events;
             }
-            pixels.emplace(item.event.x, item.event.y);
-            flash.last_us = std::max(flash.last_us, item.event.camera_us);
+            pixels.emplace(item.event->x, item.event->y);
+            flash.last_us = std::max(flash.last_us, item.event->camera_us);
             flash.first_source_index = std::min(flash.first_source_index, item.source_index);
         });
         flash.unique_pixels = pixels.size();
@@ -483,19 +507,20 @@ private:
                                 ? coverage_end_exclusive - retention
                                 : 0;
         history_begin_us_ = std::max(history_begin_us_, cutoff);
-        while (!history_.empty() && history_.front().event.camera_us < cutoff) {
+        while (!history_.empty() && oldest_event().camera_us < cutoff) {
             evict_history_front();
         }
     }
 
     LunarConfirmationConfig configuration_;
     Sink sink_;
-    // Deque references survive pushes and removals at its ends. The
-    // spatial queues borrow references in the same source order.
+    // A tile borrows events from the referenced immutable blocks. Each
+    // tile entry is removed before its owning block can be released.
     static constexpr int tile_size_ = 16;
     int width_{0}, height_{0}, tile_columns_{0};
-    std::deque<HistoricalEvent> history_;
-    std::vector<std::deque<const HistoricalEvent *>> tiles_;
+    std::deque<HistoryBlock> history_;
+    std::size_t history_events_{0};
+    std::vector<std::deque<HistoricalEvent>> tiles_;
     std::vector<Pending> pending_;
     LunarMetrics metrics_;
     std::uint64_t next_id_{1};
