@@ -128,27 +128,50 @@ jobs:
         with:
           persist-credentials: false
           submodules: true
-      - name: Build the headless application
+      - name: Build the headless application and paired reference
         run: |
           ./scripts/setup_ubuntu.sh --yes
           EBC_OPENEB_HDF5_DISABLED=ON ./scripts/build_openeb.sh
+          python3 -m venv --system-site-packages .venv
+          sudo apt-get install --yes --no-install-recommends python3-numpy python3-h5py
+          .venv/bin/python -m pip install pybind11
           cmake -S . -B build/app -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DEBC_BUILD_DESKTOP=OFF -DEBC_BUILD_OFFLINE=OFF -DEBC_BUILD_CAMERA_TOOLS=OFF \
-            -DBUILD_TESTING=OFF -DCMAKE_PREFIX_PATH="$PWD/.local/metavision-4.6.2"
-          cmake --build build/app --parallel 2 --target EBCSyncCapture
-      - name: Measure paced input, processing and overload
+            -DEBC_BUILD_DESKTOP=OFF -DEBC_BUILD_CAMERA_TOOLS=OFF -DBUILD_TESTING=OFF \
+            -DPython_EXECUTABLE="$PWD/.venv/bin/python" \
+            -DCMAKE_PREFIX_PATH="$PWD/.local/metavision-4.6.2"
+          targets=(EBCSyncCapture ebc_scientific_async_writer_demo)
+          cmake --build build/app --parallel 2 --target "${targets[@]}"
+          mkdir -p build/optimized
+          cp build/app/EBCSyncCapture build/app/offline/native/ebc_scientific_async_writer_demo build/optimized
+
+          # The paired reference uses the same build, instrumentation and
+          # fixture with the pre-optimization detector on the same runner.
+          baseline=e8f649f91d99d69c0cfa99e2f718338a2b2454d6
+          git fetch --no-tags --depth=1 origin "$baseline"
+          detector=src/detection/spatiotemporal.hpp
+          trap 'git restore -- "$detector"' EXIT
+          git show "$baseline:$detector" > "$detector"
+          cmake --build build/app --parallel 2 --target "${targets[@]}"
+      - name: Compare detection decisions and saved source rows
         run: |
           mkdir benchmark-results
+          .venv/bin/python offline/native/compare_science_replay.py \
+            build/app/offline/native/ebc_scientific_async_writer_demo \
+            build/optimized/ebc_scientific_async_writer_demo | tee benchmark-results/parity.txt
+      - name: Measure paced input, processing and overload
+        run: |
           lscpu > benchmark-results/runner-cpu.txt
-          for scenario in sustained burst; do
-            /usr/bin/time -v build/app/EBCSyncCapture --benchmark-throughput "$scenario" \
-              2>&1 | tee "benchmark-results/$scenario.txt"
+          for build in app optimized; do
+            for scenario in sustained burst; do
+              /usr/bin/time -v "build/$build/EBCSyncCapture" --benchmark-throughput "$scenario" \
+                2>&1 | tee "benchmark-results/$build-$scenario.txt"
+            done
           done
           {
-            echo '### Synthetic production pipeline'
+            echo '### Paired synthetic production pipeline'
             echo
             echo '```text'
-            grep -hE 'Throughput benchmark:|Live processing summary:' benchmark-results/*.txt
+            grep -HE 'Throughput benchmark:|Live processing summary:|Science stage timings:' benchmark-results/*.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
@@ -156,4 +179,41 @@ jobs:
         with:
           name: paced-throughput-results
           path: benchmark-results
+          retention-days: 7
+
+  scientific-storage:
+    name: Scientific HDF5 throughput and exact readback
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    env:
+      OPENBLAS_NUM_THREADS: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build the production writer benchmark
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends libhdf5-dev python3-numpy python3-h5py
+          cmake -S offline/native -B build/storage -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/storage --parallel 2 --target ebc_scientific_writer_bench
+      - name: Benchmark and check each stored source index and tuple
+        run: |
+          mkdir storage-results
+          lscpu > storage-results/runner-cpu.txt
+          /usr/bin/python3 offline/native/bench_scientific.py build/storage/ebc_scientific_writer_bench \
+            --async-verify --events 10000000 --trials 1 --compression -1 1 6 \
+            | tee storage-results/throughput.csv
+          {
+            echo '### Verified scientific HDF5 storage'
+            echo
+            echo '```csv'
+            cat storage-results/throughput.csv
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: scientific-storage-results
+          path: storage-results
           retention-days: 7
