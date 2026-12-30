@@ -47,6 +47,17 @@ compiler and package versions, appimagetool version, and runtime checksum
 with each build. `SOURCE_DATE_EPOCH` sets the image filesystem timestamp and
 defaults to the source commit time.
 
+## Continuous integration
+
+The [AppImage validation workflow](../.github/workflows/appimage-validation.yml)
+builds on an Ubuntu 22.04 GitHub runner and tests the same image under Xvfb on
+Ubuntu 22.04 and 24.04. The smoke test checks that Qt loads the XCB plugin,
+paints preview frames, closes cleanly, and finalizes all 9,600 replay events
+with exact source indices, timestamps, coordinates and polarities. The build
+artifact includes a SHA-256 checksum, the source and SDK revisions, a package
+version manifest, the ELF dependency inventory, and available license notices.
+The workflow can also be run manually from GitHub Actions.
+
 ## Included libraries and host dependencies
 
 | Component | Source |
@@ -102,7 +113,7 @@ replay frames with a 200 ms rendering delay and finalized 9,600 exact
 full-sensor events. Source indices, event tuples, timing tables and all 47
 simulated PID decisions matched across both outputs.
 
-Physical USB, desktop-session and public release checks are tracked in
+Physical USB, operator desktop-session and public release checks are tracked in
 [issue #21](https://github.com/DaleGia/EBCSyncCapture/issues/21).
 
 ## Distribution review
