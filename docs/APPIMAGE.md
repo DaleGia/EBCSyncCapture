@@ -118,8 +118,9 @@ Physical USB, operator desktop-session and public release checks are tracked in
 
 ## Release preparation
 
-CI packages the same compiled input twice into fresh staging trees and
-compares the resulting AppImages byte for byte. The two hashes are in
+CI builds in a clean Ubuntu 22.04 container so that the artifact uses
+libraries from the Ubuntu archive. It packages the same compiled input twice
+into fresh staging trees and compares the resulting AppImages byte for byte. The two hashes are in
 `reproducibility.txt`. This tests reproducibility of packaging with pinned
 inputs and tools on one runner. Independent rebuilds of the binaries and
 libraries need their own reproducibility checks.

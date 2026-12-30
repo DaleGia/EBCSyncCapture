@@ -59,7 +59,9 @@ def main():
                 continue
             for url, filename, size, checksum, *_ in files:
                 report.write(f"{package}\t{filename}\t{size}\t{checksum}\t{url}\n")
-            destination = args.output / package
+            # Keep the exact Debian epoch in the manifest. GitHub artifact
+            # paths reject colons, including those in Debian version epochs.
+            destination = args.output / package.replace(":", "%3A")
             destination.mkdir()
             downloaded = subprocess.run([*apt, "--download-only", "--only-source", "source", package],
                                         cwd=destination, text=True, capture_output=True, timeout=180)
