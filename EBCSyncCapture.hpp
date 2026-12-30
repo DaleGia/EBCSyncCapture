@@ -68,7 +68,8 @@ public:
              int validationUiDelayMs = 0,
              std::optional<std::filesystem::path> ppsEpochFifo = std::nullopt,
              std::chrono::milliseconds validationHdf5Cycle = std::chrono::milliseconds{0},
-             bool validationReconnect = false, bool validationPps = false);
+             bool validationReconnect = false, bool validationPps = false,
+             std::optional<std::chrono::milliseconds> rawGap = std::nullopt);
 
 private:
     // Metavision::Camera cam; // create the camera
@@ -106,6 +107,7 @@ private:
     std::string rawInitialDetectionConfiguration;
     std::optional<ebc::recording::ProfileRevision> currentDetectionRevision;
     std::chrono::milliseconds rawCycle{0};
+    std::optional<std::chrono::milliseconds> rawGap;
     std::chrono::steady_clock::time_point nextRawCycle{};
     std::future<std::pair<bool, std::string>> recordingCompletion;
     void pollRecordingCompletion(bool wait = false);

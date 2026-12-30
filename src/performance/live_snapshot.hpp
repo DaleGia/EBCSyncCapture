@@ -12,6 +12,7 @@ namespace ebc::performance {
 struct LiveConfig {
     Config monitor;
     OverloadPolicy policy{OverloadPolicy::Preserve};
+    std::chrono::milliseconds report_interval{0};
 };
 
 struct ValidationStalls {

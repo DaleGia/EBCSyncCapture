@@ -22,6 +22,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <csignal>
 #include <cstddef>
 #include <ctime>
 #include <filesystem>
@@ -65,6 +66,12 @@
 
 namespace {
 
+volatile std::sig_atomic_t shutdown_requested = 0;
+
+void request_shutdown(int) {
+    shutdown_requested = 1;
+}
+
 void write_status_line(const std::string &line) {
     static std::mutex status_log_mutex;
     const std::lock_guard<std::mutex> guard(status_log_mutex);
@@ -81,6 +88,7 @@ struct ApplicationOptions {
     std::optional<std::filesystem::path> raw_recording_root;
     std::uintmax_t raw_reserve_bytes{1ULL << 30};
     std::chrono::milliseconds raw_cycle{0};
+    std::optional<std::chrono::milliseconds> raw_gap;
     ebc::recording::ObservationMetadata observing_metadata;
     std::optional<std::filesystem::path> detection_profile;
     ebc::performance::LiveConfig performance;
@@ -202,6 +210,11 @@ ApplicationOptions parse_options(int argc, char **argv) {
                         value.get<std::int64_t>() > 1000)
                         throw std::invalid_argument("recovery_samples must be in 1..1000");
                     options.performance.monitor.recovery_samples = value.get<std::size_t>();
+                } else if (entry.key() == "report_interval_ms") {
+                    if (!value.is_number_integer() || value.get<std::int64_t>() < 1000 ||
+                        value.get<std::int64_t>() > 60000)
+                        throw std::invalid_argument("report_interval_ms must be in 1000..60000");
+                    options.performance.report_interval = std::chrono::milliseconds(value.get<std::int64_t>());
                 } else {
                     throw std::invalid_argument("unknown performance option " + entry.key());
                 }
@@ -234,16 +247,19 @@ ApplicationOptions parse_options(int argc, char **argv) {
             if (argument == "--filter") options.observing_metadata.filter = value;
             continue;
         }
-        if (argument == "--raw-reserve-bytes" || argument == "--raw-cycle-ms") {
+        if (argument == "--raw-reserve-bytes" || argument == "--raw-cycle-ms" || argument == "--raw-gap-ms") {
             if (index + 1 >= argc) throw std::invalid_argument("missing RAW option value");
             const std::string value = argv[++index];
             if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos)
                 throw std::invalid_argument("RAW option must be a nonnegative integer");
             const auto number = std::stoull(value);
             if (argument == "--raw-reserve-bytes") options.raw_reserve_bytes = number;
-            else {
+            else if (argument == "--raw-cycle-ms") {
                 if (number < 100 || number > 60'000) throw std::invalid_argument("RAW cycle must be 100..60000 ms");
                 options.raw_cycle = std::chrono::milliseconds(number);
+            } else {
+                if (number > 60'000) throw std::invalid_argument("RAW gap must be 0..60000 ms");
+                options.raw_gap = std::chrono::milliseconds(number);
             }
             continue;
         }
@@ -311,7 +327,7 @@ ApplicationOptions parse_options(int argc, char **argv) {
                 "[--continuous-hdf5 UNIQUE_OUTPUT.h5] "
                 "[--hdf5-compression none|0..9] [--performance-config CONFIG.json] "
                 "[--raw-recording-root EXISTING_DIRECTORY] "
-                "[--raw-reserve-bytes BYTES] [--raw-cycle-ms INTERVAL] "
+                "[--raw-reserve-bytes BYTES] [--raw-cycle-ms INTERVAL] [--raw-gap-ms INTERVAL] "
                 "[--target NAME] [--telescope NAME] [--filter NAME] "
                 "[--bias-mode manual|locked|auto-tune|auto-track] [--bias-calibration FILE.json] "
                 "[--pid-log FILE.csv] [--pps-epoch-fifo PATH] [--record-from-settings] "
@@ -321,9 +337,9 @@ ApplicationOptions parse_options(int argc, char **argv) {
         std::size_t consumed = 0;
         const auto milliseconds = std::stoll(value, &consumed);
         if (consumed != value.size() || milliseconds <= 0 ||
-            milliseconds > 3'600'000) {
+            milliseconds > 86'400'000) {
             throw std::invalid_argument(
-                "--auto-exit-ms must be between 1 and 3600000");
+                "--auto-exit-ms must be between 1 and 86400000");
         }
         options.auto_exit = std::chrono::milliseconds{milliseconds};
         have_auto_exit = true;
@@ -349,6 +365,8 @@ ApplicationOptions parse_options(int argc, char **argv) {
         throw std::invalid_argument("HDF5 cycling requires simultaneous RAW and a bounded auto-exit");
     if (options.raw_cycle.count() && (!options.raw_recording_root || options.auto_exit.count() == 0))
         throw std::invalid_argument("RAW cycling requires --raw-recording-root and --auto-exit-ms");
+    if (options.raw_gap && !options.raw_cycle.count())
+        throw std::invalid_argument("--raw-gap-ms requires --raw-cycle-ms");
     if (options.hdf5_compression && !options.scientific_hdf5 && !options.use_recording_settings)
         throw std::invalid_argument("--hdf5-compression requires an HDF5 recording mode");
     if ((options.validation_stalls.science.count() || options.validation_stalls.writer.count() ||
@@ -996,6 +1014,26 @@ private:
         snapshot.preview_shed = actions.shed_preview;
         snapshot.realtime_skip = skip_detection_.load();
         snapshot.continuous_fallback = fallback_active_.load();
+        if (performance_config_.report_interval.count() && now >= next_performance_report_ns_) {
+            next_performance_report_ns_ = now +
+                std::chrono::duration_cast<std::chrono::nanoseconds>(performance_config_.report_interval).count();
+            const auto &metrics = snapshot.metrics;
+            const auto segment = metrics.latest_received ? static_cast<std::int64_t>(metrics.latest_received->segment) : -1;
+            const auto time = metrics.latest_received ? metrics.latest_received->camera_us : -1;
+            const auto report = nlohmann::json{
+                {"monotonic_ns", now}, {"segment", segment}, {"camera_us", time},
+                {"received_events", source.events}, {"incoming_eps", metrics.incoming_events_per_second},
+                {"processed_eps", metrics.processed_events_per_second}, {"written_eps", metrics.written_events_per_second},
+                {"rss_bytes", snapshot.rss_bytes}, {"queue_fill", metrics.maximum_queue_fill},
+                {"lag_us", metrics.processing_lag_us.value_or(-1)}, {"history_us", metrics.retained_history_us},
+                {"pool_peak_bytes", snapshot.pool.high_water_bytes},
+                {"science_queue_peak_bytes", snapshot.science.high_water_bytes},
+                {"raw_queue_peak_bytes", snapshot.raw.high_water_bytes},
+                {"software_drops", metrics.software_dropped_events}, {"skipped_bins", metrics.skipped_detection_bins},
+                {"stream_stalled", metrics.stream_stalled}, {"failed", failed},
+                {"warning", static_cast<int>(metrics.warning)}, {"raw_active", raw_active}};
+            write_status_line("Performance sample " + report.dump());
+        }
         if (snapshot.metrics.warning != previous_warning_ || old_preview != snapshot.preview_shed ||
             snapshot.realtime_skip != previous_skip_ ||
             snapshot.metrics.recording_integrity != previous_integrity_ ||
@@ -1540,6 +1578,7 @@ private:
     std::uint64_t previous_disk_scientific_generation_{0};
     std::uint64_t previous_disk_bytes_{0};
     std::int64_t previous_performance_ns_{0};
+    std::int64_t next_performance_report_ns_{0};
     std::int64_t recording_started_ns_{0};
     std::int64_t peak_sampled_lag_us_{0};
     std::clock_t previous_cpu_{0};
@@ -1615,11 +1654,13 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
                          int validationUiDelayMs,
                          std::optional<std::filesystem::path> ppsEpochFifo,
                          std::chrono::milliseconds validationHdf5Cycle,
-                         bool validationReconnect, bool validationPps)
+                         bool validationReconnect, bool validationPps,
+                         std::optional<std::chrono::milliseconds> rawGap)
 {
     this->observingMetadata = std::move(observingMetadata);
     this->rawReserveBytes = rawReserveBytes;
     this->rawCycle = rawCycle;
+    this->rawGap = rawGap;
     this->accumulationTimeUs = settings.preview_window_us;
     this->fps = settings.preview_fps;
     this->controlScreen.tabs->setActiveTab(settings.selected_tab);
@@ -1906,6 +1947,10 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
          next_update = std::chrono::steady_clock::time_point{},
          validation_tab = 0,
          next_detail_update = std::chrono::steady_clock::time_point{}]() mutable {
+            if (shutdown_requested) {
+                nanogui::leave();
+                return;
+            }
             recover_camera();
             this->updateTimingGUI();
             if (profile_window->visible()) profile_window->refresh();
@@ -2998,9 +3043,16 @@ void EBCSyncCapture::updateTimingGUI()
 {
     this->pollRecordingCompletion();
     if (this->rawCycle.count() && std::chrono::steady_clock::now() >= this->nextRawCycle) {
-        if (this->isRecordingEnabled.load()) this->stopRecording("scheduled validation cycle");
-        else if (!this->recordingCompletion.valid()) this->startRecording();
-        this->nextRawCycle = std::chrono::steady_clock::now() + this->rawCycle;
+        auto delay = this->rawCycle;
+        if (this->isRecordingEnabled.load()) {
+            this->stopRecording("scheduled validation cycle");
+            delay = this->rawGap.value_or(this->rawCycle);
+        } else if (!this->recordingCompletion.valid()) {
+            this->startRecording();
+        } else if (this->rawGap) {
+            delay = std::chrono::milliseconds(200);
+        }
+        this->nextRawCycle = std::chrono::steady_clock::now() + delay;
         this->updateGUI();
     }
     if (this->isRecordingEnabled.load()) {
@@ -3388,6 +3440,8 @@ int main(int argc, char **argv)
         apply_recording_settings(options, settings);
         if (!options.performance_explicit && settings.overload_policy == "realtime")
             options.performance.policy = ebc::performance::OverloadPolicy::Realtime;
+        std::signal(SIGINT, request_shutdown);
+        std::signal(SIGTERM, request_shutdown);
         EBCSyncCapture application;
         application.run(options.auto_exit, options.start_preview,
                         options.start_detection, options.scientific_hdf5,
@@ -3397,7 +3451,7 @@ int main(int argc, char **argv)
                         options.hdf5_compression.value_or(1), options.performance,
                         options.validation_stalls, options.bias_calibration, options.bias_mode, options.pid_log,
                         std::move(settings), options.validation_ui_delay_ms, options.pps_epoch_fifo, options.validation_hdf5_cycle,
-                        options.validation_reconnect, options.validation_pps);
+                        options.validation_reconnect, options.validation_pps, options.raw_gap);
         return EXIT_SUCCESS;
     }
     catch (const std::exception &error)

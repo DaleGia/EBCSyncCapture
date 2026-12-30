@@ -59,3 +59,24 @@ The connected camera has no lens and the sensor is covered. The receiver has
 no satellite view and supplies no PPS. The confirmed `LIFEBC_7.raw`
 observation was unavailable in the searched project and observation locations.
 Track the field checks in [issue #18](https://github.com/DaleGia/EBCSyncCapture/issues/18).
+
+## Bounded on-camera endurance
+
+Run the live application with a continuous camera connection, default detection,
+locked biases and preview off. The supervisor rotates RAW every 31 seconds with
+a short gap for application verification, then independently reopens each closed
+observation. It keeps the latest verified observation and retains certificates,
+timing segment tables and five-second telemetry for the full run.
+
+```sh
+systemd-inhibit --what=sleep:idle --mode=block \
+  python offline/run_endurance.py BUILD/EBCSyncCapture BUILD/ebc_validate_raw \
+  build/endurance-18 --duration-seconds 43200 --cycle-seconds 31 --budget-mib 4096
+```
+
+Use a new output directory and the same SDK/plugin environment as the app. The
+supervisor requests a normal shutdown at its storage budget or a 10 GiB
+filesystem reserve. `progress.json` can be read while the test runs and
+`report.md` records the outcome. Budget checks poll allocation every two
+seconds. Separate RAW windows leave deliberate file gaps, and the test cannot
+measure hardware transport loss when the camera exposes no loss counter.
