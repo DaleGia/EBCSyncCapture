@@ -133,7 +133,7 @@ USB permissions.
 | Injected transport fault | Both interrupted files stayed incomplete. The Ubuntu 22.04.5 userspace reopened the same camera in timing segment 1 and verified 338,272 recovered event tuples against simultaneous RAW. |
 | Simulated PPS on the host | Lock, holdover and return to lock were visible with preview disabled. |
 
-Repeat testing on Ubuntu 24.04.5 reproduced one triggered window with zero
+Repeat testing on Ubuntu 24.04.5 reproduced one triggered recording with zero
 candidates and zero indexed events under the original narrow test profile.
 The other three captures in that run had strictly increasing indices. A
 separate transport fixture with 4-pixel radii and an 8 ms support lookback
