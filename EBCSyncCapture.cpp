@@ -442,7 +442,9 @@ std::filesystem::path default_pid_log(std::int64_t started_ns) {
 class LiveProcessing final {
 public:
     static constexpr std::size_t preview_queue_blocks = 256;
-    static constexpr std::size_t science_queue_blocks = 4096;
+    // At 20 MEv/s with full 512-event blocks, allow about 210 ms of
+    // detection backlog. Queued blocks still share the fixed event pool.
+    static constexpr std::size_t science_queue_blocks = 8192;
     static constexpr std::size_t writer_queue_commands = 4096;
     static constexpr std::size_t preview_queue_bytes = 128ULL * 1024 * 1024;
     static constexpr std::size_t science_queue_bytes = 512ULL * 1024 * 1024;

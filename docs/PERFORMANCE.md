@@ -235,3 +235,11 @@ reports the offered rate, both sampled lags, queue pressure and output size.
 ```sh
 python3 offline/benchmark_combined_capture.py build/Release/EBCSyncCapture combined-results
 ```
+
+On the Ubuntu 26.04.1 development host, the 8,192-block science queue
+completed three 500 ms uncompressed bursts at 20 MEv/s with 10 million
+exact event tuples, source indices and timing receipt rows per run. The
+highest sampled science and writer lags were 89.9 and 90.2 ms. This
+demonstrates burst retention for the synthetic schedule. The lag remains
+relevant to real-time detection, and the covered-camera tests run at a
+lower input rate.

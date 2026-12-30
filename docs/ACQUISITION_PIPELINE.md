@@ -87,15 +87,17 @@ before the callback.
 The live application now hands every CD callback to `DecodedEventSource`. Its
 sink performs only bounded non-blocking handoff of the same shared block to a
 science queue and, when enabled, a preview queue. Dedicated workers maintain a
-two-second, 1 GiB-capped unfiltered ring and run frame generation. Preview
+two-second unfiltered history with a 768 MiB ring budget and run frame generation. Preview
 accumulation changes and resets are serialized with frame processing, and a
 new timing segment resets the preview generator. Camera shutdown precedes
 queue closure; workers drain accepted blocks before joining.
 
-The live science queue is independently bounded at 4096 blocks/512 MiB and the
+The live science queue is independently bounded at 8192 blocks/512 MiB and the
 preview queue at 256 blocks/128 MiB. Any callback, queue, ring or worker failure
 is counted and reported as an integrity warning during shutdown. These are
-conservative logical budgets because queues share the immutable block storage.
+conservative logical budgets because queues share the immutable block storage
+within the 1 GiB pool. With full 512-event blocks the science queue covers
+about 210 ms at 20 MEv/s. Small blocks shorten that interval.
 
 Automated tests cover source-buffer mutation after copy, identical timestamps,
 one-copy fan-out identity, timestamp-reset segmentation, callback-continuous
