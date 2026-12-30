@@ -115,7 +115,14 @@ printf '%s\n' 'bundle libqoffscreen.so' 'bundle libqxcb.so' \
 
 # Source files in an AppDir are read-only at runtime. Use stable timestamps for
 # the filesystem image when the Release application was built reproducibly.
-export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "$repo" log -1 --format=%ct)}"
+if [[ -z ${SOURCE_DATE_EPOCH:-} ]]; then
+    SOURCE_DATE_EPOCH=$(git -C "$repo" log -1 --format=%ct)
+fi
+if [[ ! $SOURCE_DATE_EPOCH =~ ^[0-9]+$ ]]; then
+    echo "SOURCE_DATE_EPOCH must be a Unix timestamp in seconds" >&2
+    exit 2
+fi
+export SOURCE_DATE_EPOCH
 export ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1
 export LC_ALL=C TZ=UTC
 # Package layout and timestamps are independent of the staging directory.
