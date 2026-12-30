@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=EBCSyncCapture
+Comment=Scientific event camera acquisition
+Exec=EBCSyncCapture
+Icon=ebcsynccapture
+Categories=Science;Astronomy;
+Terminal=false

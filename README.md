@@ -9,8 +9,9 @@ Scientific recordings must always retain the original full-sensor event stream
 for selected time intervals. Detection filters may select intervals, but must
 never replace, crop, deduplicate, or polarity-filter the recorded events.
 
-Start with [the build guide](docs/BUILDING.md) and
-[the PR 19 handoff](offline/HANDOFF.md). Hardware observations from the current
+The desktop uses Qt 6 Widgets. The acquisition executable also runs headless.
+Start with [the build guide](docs/BUILDING.md),
+[the AppImage prototype](docs/APPIMAGE.md), and [the PR 19 handoff](offline/HANDOFF.md). Hardware observations from the current
 development machine are recorded in
 [the hardware audit](docs/HARDWARE_AUDIT_2026-12-27.md).
 The timestamp domains, PPS association rules and current validation limits are

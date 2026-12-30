@@ -1,0 +1,109 @@
+# Linux AppImage prototype
+
+Build on Ubuntu 22.04 x86-64. This is the oldest intended runtime and the
+vendor target for the IDS 4.6.2.2 plugin. Ubuntu 24.04 x86-64 is also a target
+for the desktop and replay. Use the same baseline toolchain and pinned OpenEB
+4.6.2 source to rebuild the Release binary. Building on a newer distribution
+can introduce libc or C++ runtime requirements unavailable on 22.04.
+
+## Build and package
+
+Use the dependency and OpenEB steps in [Building EBCSyncCapture](BUILDING.md).
+The prototype can be built without OpenEB's optional native HDF5 codec.
+EBCSyncCapture's custom scientific HDF5 recording uses its own HDF5 library.
+
+```sh
+EBC_OPENEB_HDF5_DISABLED=ON ./scripts/build_openeb.sh
+sdk="$PWD/.local/metavision-4.6.2"
+cmake -S . -B build/appimage -DCMAKE_BUILD_TYPE=Release \
+  -DEBC_BUILD_CAMERA_TOOLS=OFF -DEBC_BUILD_OFFLINE=OFF -DBUILD_TESTING=OFF \
+  -DCMAKE_PREFIX_PATH="$sdk"
+cmake --build build/appimage --target EBCSyncCapture --parallel 2
+```
+
+Use [appimagetool release 1.9.1](https://github.com/AppImage/appimagetool/releases/tag/1.9.1)
+and the [20251108 x86-64 type 2 runtime](https://github.com/AppImage/type2-runtime/releases/tag/20251108).
+The tested download checksums are:
+
+| File | SHA-256 |
+| --- | --- |
+| `appimagetool-x86_64.AppImage` | `ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0` |
+| `runtime-x86_64` | `2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d` |
+
+Place both in `build/appimage`, make appimagetool executable, and install the
+Ubuntu `file` and `squashfs-tools` packages. Then run:
+
+```sh
+./scripts/package_appimage.sh build/appimage/EBCSyncCapture "$sdk" \
+  "$(qmake6 -query QT_INSTALL_PLUGINS)" build/appimage/appimagetool-x86_64.AppImage \
+  build/appimage/runtime-x86_64 build/EBCSyncCapture-x86_64.AppImage
+```
+
+The script creates a fresh AppDir, checks each ELF dependency, and uses the
+provided type 2 runtime without a download at packaging time. The generated
+image contains a runtime inventory under
+`usr/share/ebcsynccapture/runtime-inventory.txt`. Keep the source revision,
+compiler and package versions, appimagetool version, and runtime checksum
+with each build. `SOURCE_DATE_EPOCH` sets the image filesystem timestamp and
+defaults to the source commit time.
+
+## Included libraries and host dependencies
+
+| Component | Source |
+| --- | --- |
+| Application and Qt 6 Core/Gui/Widgets runtime | Image |
+| Qt XCB and offscreen platform plugins and their dependency closure | Image |
+| OpenEB 4.6.2 SDK/HAL and Prophesee RAW decoder | Image |
+| OpenCV, scientific HDF5, GPSD client and ordinary dynamic dependencies | Image |
+| Loader, glibc, GCC and C++ runtimes, GL/EGL/GLX and graphics drivers | Host |
+| IDS uEye EVS plugin and any of its vendor runtime libraries | Host |
+| Camera USB permissions and udev rules, GPSD service and PPS wiring | Host |
+
+Use a normal Ubuntu desktop session with X11 or XWayland. The prototype
+defaults to Qt's XCB platform. A minimal Ubuntu Base runtime can install the
+host graphics libraries with
+`apt install libstdc++6 libgl1 libegl1 libglx0 libopengl0 libgbm1 libdrm2 fontconfig fonts-dejavu-core`.
+The type 2 runtime can use FUSE when available or extraction with
+`APPIMAGE_EXTRACT_AND_RUN=1`.
+
+For IDS acquisition, follow
+[the local vendor plugin setup](BUILDING.md#camera-stack-and-headless-diagnostics)
+and export the directory containing the authorized plugin as
+`MV_HAL_PLUGIN_PATH`. The launcher appends its bundled OpenEB decoder to that
+search path. Provision the USB permissions and any receiver daemon separately
+on the host. Use the [timing guide](TIMING.md) to configure pulse-specific
+epoch input where available.
+
+## Runtime verification
+
+Verify startup and clean close with a bounded RAW replay. The replay opens the
+Qt window, renders frames, and writes a continuous HDF5 fixture. Paths must
+be new for each run.
+
+```sh
+APPIMAGE_EXTRACT_AND_RUN=1 QT_QPA_PLATFORM=offscreen \
+  ./build/EBCSyncCapture-x86_64.AppImage --validation-replay fixture.raw \
+  --validation-ui-delay-ms 200 --auto-exit-ms 3000 \
+  --continuous-hdf5 replay.h5 --pid-log replay.jsonl
+```
+
+The [replay validation](../offline/validate_hdf5_rearm.py) generates a suitable
+fixture and checks exact event and timing parity. For a physical smoke test on
+an idle camera, use `--start-preview --auto-exit-ms 5000` instead of the replay
+arguments, confirm that the camera appears in Capture, and verify that it can
+be opened again after exit.
+
+## Distribution review
+
+The project is GPLv3, OpenEB supplies its Apache 2.0 license, and the open-source
+Qt base modules are available under LGPLv3 or GPL terms. The staging script
+copies the project and SDK license files and available Ubuntu package notices.
+For a public binary release, review the inventory against the actual packages
+and publish the applicable notices and corresponding source. The tested
+prototype is intended for engineering validation.
+
+The IDS archive supplies third-party notices. Redistribution permission for the
+vendor plugin has not been established, so it stays a separate vendor install.
+[Qt licensing](https://doc.qt.io/qt-6/licensing.html) and the
+[AppImage packaging guide](https://docs.appimage.org/packaging-guide/manual.html)
+describe the respective distribution mechanisms.
