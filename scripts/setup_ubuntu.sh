@@ -22,7 +22,7 @@ packages="
     libboost-chrono-dev libboost-thread-dev
     libprotobuf-dev protobuf-compiler libhdf5-dev hdf5-tools nlohmann-json3-dev
     libglew-dev libglfw3-dev libcanberra-gtk-module
-    libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxext-dev libgl1-mesa-dev
+    libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxext-dev libxxf86vm-dev libgl1-mesa-dev
     libgps-dev zenity
     python3 python3-dev python3-venv
 "

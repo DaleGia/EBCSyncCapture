@@ -139,6 +139,12 @@ if(EBC_BUILD_APP)
         message(FATAL_ERROR
             "NanoGUI is missing. Run: git submodule update --init --recursive")
     endif()
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        find_library(EBC_XF86VM_LIBRARY NAMES Xxf86vm)
+        if(NOT EBC_XF86VM_LIBRARY)
+            message(FATAL_ERROR "NanoGUI requires the Xxf86vm library. Install libxxf86vm-dev.")
+        endif()
+    endif()
 
     set(NANOGUI_BUILD_EXAMPLE OFF CACHE BOOL "" FORCE)
     set(NANOGUI_BUILD_PYTHON OFF CACHE BOOL "" FORCE)
