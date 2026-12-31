@@ -854,6 +854,8 @@ public:
                   << " scientific_written_events=" << writer.written_events
                   << " scientific_queue_high_water_bytes="
                   << writer.high_water_bytes
+                  << " scientific_queue_high_water_commands=" << writer.high_water_commands
+                  << " scientific_rejected_commands=" << writer.rejected_commands
                   << " scientific_rejected_events=" << writer.rejected_events
                   << " peak_sampled_recording_lag_us=" << peak_sampled_recording_lag_us_
                   << " scientific_finalized=" << writer.finalized
@@ -3244,6 +3246,100 @@ void benchmark_throughput(const std::string &scenario,
     if (!science.processing_succeeded()) throw std::runtime_error("callback or science worker failed during benchmark");
 }
 
+// Replay a bounded EVT3 fixture on its camera timeline through the same
+// callback, detector, history and asynchronous writer used with a live camera.
+void benchmark_window_margin(const std::filesystem::path &input,
+                             const std::filesystem::path &output,
+                             std::chrono::milliseconds writer_stall) {
+    using Clock = std::chrono::steady_clock;
+    if (!std::filesystem::is_regular_file(input) || std::filesystem::file_size(input) > (96ULL << 20))
+        throw std::invalid_argument("window-margin replay requires a RAW file up to 96 MiB");
+    Metavision::RawFileConfig config;
+    config.do_time_shifting_ = false;
+    config.build_index_ = false;
+    auto device = Metavision::DeviceDiscovery::open_raw_file(input.string(), config);
+    if (!device) throw std::runtime_error("cannot open margin fixture");
+    auto *geometry = device->get_facility<Metavision::I_Geometry>();
+    auto *stream = device->get_facility<Metavision::I_EventsStream>();
+    auto *decoder = device->get_facility<Metavision::I_EventsStreamDecoder>();
+    auto *cd = device->get_facility<Metavision::I_EventDecoder<Metavision::EventCD>>();
+    if (!geometry || !stream || !decoder || !cd || geometry->get_width() != 1280 ||
+        geometry->get_height() != 720)
+        throw std::runtime_error("margin fixture requires 1280x720 decoded CD events");
+
+    constexpr std::uint16_t width = 1280, height = 720;
+    constexpr std::size_t callback_events = 8192;
+    Metavision::PeriodicFrameGenerationAlgorithm frames(width, height, 10'000, 20);
+    std::atomic<bool> preview{false};
+    ebc::profiles::LiveProfiles profiles(ebc::profiles::defaults().front(), width, height,
+                                         LiveProcessing::required_history_us);
+    ebc::performance::ValidationStalls stalls;
+    stalls.writer = writer_stall;
+    const ebc::recording::ScientificWriterInitialMetadata metadata{
+        "{}", ebc::profiles::to_json(profiles.initial()).dump(),
+        R"({"event_source":"paced margin fixture EVT3","recording_mode":"triggered_unfiltered","absolute_utc":"unavailable"})"};
+    LiveProcessing science(width, height, frames, preview, true, output, false, -1,
+        {}, stalls, nullptr, metadata, {}, {}, {}, profiles, {}, true);
+
+    std::vector<Metavision::EventCD> batch;
+    batch.reserve(callback_events);
+    std::uint64_t offered = 0;
+    std::optional<std::int64_t> camera_origin;
+    Clock::time_point started;
+    std::int64_t latest = -1;
+    const auto submit = [&] {
+        if (batch.empty() || shutdown_requested) return;
+        std::this_thread::sleep_until(started + std::chrono::microseconds(latest - *camera_origin));
+        science.stream_heartbeat();
+        science.submit(batch.data(), batch.data() + batch.size());
+        offered += batch.size();
+        batch.clear();
+    };
+    cd->add_event_buffer_callback([&](const Metavision::EventCD *begin, const Metavision::EventCD *end) {
+        for (; begin != end && !shutdown_requested; ++begin) {
+            if (!camera_origin) {
+                camera_origin = begin->t;
+                started = Clock::now();
+            }
+            if (begin->t < latest || begin->t - *camera_origin > 5'000'000 ||
+                offered + batch.size() >= 12'000'000)
+                throw std::runtime_error("margin fixture exceeds the timestamp or event budget");
+            if (batch.size() == callback_events ||
+                (!batch.empty() && begin->t - batch.front().t >= 1000)) submit();
+            latest = begin->t;
+            batch.push_back(*begin);
+        }
+    });
+
+    science.start_performance([] { return LiveProcessing::RawStatus{}; }, [] { return 0; });
+    try {
+        stream->start();
+        while (!shutdown_requested) {
+            const auto available = stream->wait_next_buffer();
+            if (available < 0) break;
+            if (available == 0) continue;
+            const auto buffer = stream->get_latest_raw_data();
+            decoder->decode(buffer->data(), buffer->data() + buffer->size());
+        }
+        submit();
+    } catch (...) {
+        science.abort_scientific("margin fixture decode failure");
+        stream->stop();
+        throw;
+    }
+    stream->stop();
+    if (shutdown_requested || offered == 0) science.abort_scientific("margin fixture interrupted or empty");
+    const auto fed = Clock::now();
+    science.stop();
+    std::cout << "Window margin replay: offered_events=" << offered << " writer_stall_ms="
+              << writer_stall.count() << " feed_wall_ms="
+              << (camera_origin ? std::chrono::duration_cast<std::chrono::milliseconds>(fed - started).count() : 0)
+              << " drain_wall_ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(
+                     Clock::now() - fed).count() << std::endl;
+    if (!science.scientific_finalized() || !science.processing_succeeded())
+        throw std::runtime_error("window-margin recording remained incomplete");
+}
+
 // Offline fixture for the live science consumer and PID decision code. The
 // artificial receipt clock and bias readback never enter a live observation.
 class ReplayBiasHardware final : public ebc::bias::Hardware {
@@ -3445,6 +3541,18 @@ int main(int argc, char **argv)
 {
     try
     {
+        if (argc > 1 && std::string(argv[1]) == "--benchmark-window-margin") {
+            constexpr auto usage = "usage: EBCSyncCapture --benchmark-window-margin INPUT.raw OUTPUT.h5 STALL_MS";
+            if (argc != 5) throw std::invalid_argument(usage);
+            const std::string stall = argv[4];
+            if (stall.empty() || stall.size() > 4 || stall.find_first_not_of("0123456789") != std::string::npos ||
+                std::stoi(stall) > 2000)
+                throw std::invalid_argument("window-margin writer stall must be in 0..2000 ms");
+            std::signal(SIGINT, request_shutdown);
+            std::signal(SIGTERM, request_shutdown);
+            benchmark_window_margin(argv[2], argv[3], std::chrono::milliseconds(std::stoi(stall)));
+            return EXIT_SUCCESS;
+        }
         if (argc > 1 && std::string(argv[1]) == "--benchmark-trigger-latency") {
             if (argc != 5 || (std::string(argv[2]) != "night" && std::string(argv[2]) != "day") ||
                 (std::string(argv[3]) != "quiet" && std::string(argv[3]) != "burst"))

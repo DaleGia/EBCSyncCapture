@@ -1,0 +1,239 @@
+"""Replay measured covered-camera events with scheduled flashes and writer stalls."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+
+import h5py
+import numpy as np
+
+from benchmark_combined_capture import fields, limit_output
+
+
+HEADER = (b"% camera_integrator_name Prophesee\n"
+          b"% format EVT3;width=1280;height=720\n"
+          b"% plugin_integrator_name Prophesee\n"
+          b"% plugin_name hal_plugin_prophesee\n"
+          b"% serial_number window-margin-fixture\n"
+          b"% end\n")
+BURST_BEGIN, BURST_END = 1_400_000, 1_650_000
+BURST_EVENTS = 4_000_000
+ONSETS = (1_000_500, 1_520_500, 1_900_500, 2_290_500)
+TESTS = {"burst": (0, None), "slow-writer": (190, None),
+         "stop-in-window": (0, 2_370_000), "writer-overload": (950, None)}
+BIN_US, PRE_US, POST_US = 10_000, 100_000, 250_000
+
+
+def chunks(file):
+    """Decode packed events and source indices directly from packet tables."""
+    blocks = file["events/blocks"]
+    packed = file["events/data"]
+    offset = 0
+    for start in range(0, len(blocks), 512):
+        segment, index, source, count, base, _, _ = blocks[start:start + 512].T
+        assert np.all(segment == 0) and np.all(count >= 0)
+        assert index[0] == offset and np.all(index[1:] == index[:-1] + count[:-1])
+        stop = int(index[-1] + count[-1])
+        assert stop <= len(packed)
+        ids = np.arange(offset, stop) + np.repeat(source - index, count)
+        x, yp, delta = packed[offset:stop].T
+        yield ids, np.column_stack((np.repeat(base, count) + delta, x, yp & 32767, yp >> 15))
+        offset = stop
+    # A failed append can leave a trailing data extent that has no index.
+    if file.attrs["complete"] == b"yes":
+        assert offset == len(packed)
+
+
+def make_fixture(source):
+    before = np.searchsorted(source[:, 0], BURST_BEGIN)
+    after = before + BURST_EVENTS
+    if after >= len(source):
+        raise ValueError("more decoded background is needed for the burst")
+    last = np.searchsorted(source[:, 0], source[after, 0] + 1_150_000)
+    if last == len(source):
+        raise ValueError("more decoded background is needed for the post-burst tail")
+    result = source[:last].copy()
+    elapsed = result[before:after, 0] - result[before, 0]
+    if elapsed[-1] <= 0:
+        raise ValueError("the background burst must span a positive camera time")
+    result[before:after, 0] = BURST_BEGIN + elapsed * (BURST_END - BURST_BEGIN - 1) // elapsed[-1]
+    result[after:, 0] += BURST_END - result[after, 0]
+    injections = []
+    for onset in ONSETS:
+        on = np.arange(80)
+        off = np.arange(85)
+        injections.extend([np.column_stack((onset + 5 * on, 912 + on % 5,
+                                            603 + on // 5 % 5, np.ones(80, dtype=np.int64))),
+                           np.column_stack((onset + 2000 + 325 * off, 912 + off % 5,
+                                            603 + off // 5 % 5, np.zeros(85, dtype=np.int64)))])
+    all_events = np.concatenate([result, *injections])
+    return all_events[np.argsort(all_events[:, 0], kind="stable")]
+
+
+def encode(path, events):
+    """Write address events with explicit high and low timestamp words."""
+    with path.open("wb") as output:
+        output.write(HEADER)
+        for start in range(0, len(events), 65536):
+            timestamp, x, y, polarity = events[start:start + 65536].T
+            words = np.column_stack((0x8000 | (timestamp >> 12),
+                                     0x6000 | (timestamp & 4095),
+                                     y, 0x2000 | (polarity << 11) | x))
+            output.write(words.astype("<u2").tobytes())
+
+
+def requested_mask(events, candidates):
+    selected = np.zeros(len(events), dtype=bool)
+    for time in candidates[:, 1]:
+        boundary = time // BIN_US * BIN_US
+        left, right = np.searchsorted(events[:, 0], [max(0, boundary - PRE_US),
+                                                    boundary + BIN_US + POST_US])
+        selected[left:right] = True
+    return selected
+
+
+def missing_ranges(expected, recorded, events):
+    absent = np.flatnonzero(expected & ~recorded)
+    if not len(absent):
+        return []
+    missing = []
+    for gap in np.split(absent, np.flatnonzero(np.diff(absent) != 1) + 1):
+        first, last = int(gap[0]), int(gap[-1])
+        missing.append({"source": [first, last + 1],
+                        "camera_us": [int(events[first, 0]), int(events[last, 0]) + 1]})
+    return missing
+
+
+def run_case(app, root, results, label, events, baseline, overload_ms):
+    stall, cut = TESTS[label]
+    if label == "writer-overload":
+        stall = overload_ms
+    offered = len(events) if cut is None else int(np.searchsorted(events[:, 0], cut))
+    fixture = root / "paced.raw"
+    encode(fixture, events[:offered])
+    path = root / "selected.h5"
+    command = [app, "--benchmark-window-margin", fixture, path, str(stall)]
+    log = results / f"{label}.log"
+    with log.open("w") as output:
+        process = subprocess.run(command, stdout=output, stderr=subprocess.STDOUT, timeout=45,
+                                 preexec_fn=limit_output)
+    log_text = log.read_text()
+    metrics = fields(log, "Live processing summary: ", float)
+    replay = fields(log, "Window margin replay: ", float)
+    assert metrics["received_events"] == replay["offered_events"] == offered, log
+    assert metrics["science_rejected_events"] == metrics["pool_rejected_events"] == 0, log
+    assert metrics["continuous_fallback"] == metrics["skipped_detection_bins"] == 0, log
+
+    fault = label == "writer-overload"
+    partial = Path(f"{path}.partial")
+    if fault:
+        assert process.returncode == 1 and not path.exists() and partial.is_file(), log
+        assert "scientific writer queue capacity exceeded" in log_text, log
+        path = partial
+    else:
+        assert process.returncode == 0 and path.is_file() and not partial.exists(), log
+        assert metrics["processed_events"] == offered, log
+
+    with h5py.File(path) as file:
+        assert file.attrs["complete"] == (b"no" if fault else b"yes")
+        candidates = file["detections/candidates"][:]
+        requested = baseline if fault else requested_mask(events, candidates)
+        recorded = np.zeros(len(events), dtype=bool)
+        end = 0
+        for ids, tuples in chunks(file):
+            if not len(ids):
+                continue
+            assert ids[0] >= end and np.all(np.diff(ids) > 0) and ids[-1] < offered
+            np.testing.assert_array_equal(tuples, events[ids])
+            assert np.all(requested[ids])
+            recorded[ids] = True
+            end = ids[-1] + 1
+
+        missing = missing_ranges(requested, recorded, events)
+        windows = file["detections/windows"][:]
+        missing_rows = file["detections/missing_coverage"][:]
+        if not fault:
+            assert all(np.any((candidates[:, 1] >= onset) & (candidates[:, 1] < onset + 400) &
+                              (np.abs(candidates[:, 2] - 914) <= 2) & (np.abs(candidates[:, 3] - 605) <= 2))
+                       for onset in ONSETS), (label, candidates)
+            expected = requested.copy()
+            expected[offered:] = False
+            np.testing.assert_array_equal(recorded, expected)
+            if cut is None:
+                assert not missing and not len(missing_rows)
+                assert np.all(windows[:, 2] == windows[:, 3]) and np.all(windows[:, 6] & 1)
+            else:
+                assert missing and np.all(windows[-1, 6] & 8)
+                assert windows[-1, 3] == events[offered - 1, 0] + 1
+                assert any(begin == windows[-1, 3] and end == windows[-1, 2]
+                           for _, begin, end, _, _ in missing_rows)
+            if label == "slow-writer":
+                np.testing.assert_array_equal(requested, baseline)
+        else:
+            assert missing and metrics["scientific_rejected_commands"] > 0
+
+    result = {"offered_events": offered, "exact_selected_events": int(recorded.sum()),
+              "missing_requested_events": sum(last - first for first, last in (row["source"] for row in missing)),
+              "missing_reference_ranges": missing, "window_rows": windows.tolist(),
+              "hdf5_missing_coverage": missing_rows.tolist(), "file_complete": not fault,
+              "replay": replay, "metrics": metrics}
+    (results / f"{label}.json").write_text(json.dumps(result, indent=2) + "\n")
+    print(f"{label} | {recorded.sum():,} exact events | {result['missing_requested_events']:,} "
+          f"missing requested events | HDF5 {'incomplete' if fault else 'finalized'}", flush=True)
+    path.unlink()
+    return requested
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("app", type=Path)
+    parser.add_argument("storage_bench", type=Path)
+    parser.add_argument("camera_raw", type=Path)
+    parser.add_argument("results", type=Path)
+    parser.add_argument("--overload-ms", type=int, default=TESTS["writer-overload"][0],
+                        help="fatal-stall probe duration, default 950 ms")
+    args = parser.parse_args()
+    if not 1 <= args.overload_ms <= 2000:
+        parser.error("--overload-ms must be in 1..2000")
+    args.results.mkdir()
+    app, bench, raw = (part.resolve(strict=True) for part in (args.app, args.storage_bench, args.camera_raw))
+    if raw.stat().st_size > 96 << 20:
+        raise ValueError("use a short covered-camera RAW of up to 96 MiB")
+    with tempfile.TemporaryDirectory(prefix="ebc-window-margin-") as temporary:
+        root = Path(temporary)
+        extracted = root / "background.h5"
+        subprocess.run([bench, "write", raw, extracted, "none"], timeout=45,
+                       preexec_fn=limit_output, check=True)
+        with h5py.File(extracted) as file:
+            if len(file["events/data"]) > 15_000_000:
+                raise ValueError("background decode exceeded 15 million events")
+            background = np.concatenate([rows for _, rows in chunks(file)])
+        extracted.unlink()
+        background[:, 0] += 10_000 - background[0, 0]
+        fixture = make_fixture(background)
+        digest = hashlib.sha256()
+        with raw.open("rb") as stream:
+            for block in iter(lambda: stream.read(1 << 20), b""):
+                digest.update(block)
+        (args.results / "fixture.json").write_text(json.dumps({
+            "background_sha256": digest.hexdigest(),
+            "background_events": len(background),
+            "background_duration_us": int(background[-1, 0] - background[0, 0]),
+            "replay_events": len(fixture),
+            "burst_us": [BURST_BEGIN, BURST_END],
+            "burst_events": int(((fixture[:, 0] >= BURST_BEGIN) & (fixture[:, 0] < BURST_END)).sum()),
+            "peak_events_per_millisecond": int(np.bincount(fixture[:, 0] // 1000).max()),
+            "injected_onsets_us": ONSETS,
+        }, indent=2) + "\n")
+        del background
+        baseline = None
+        for label in TESTS:
+            selected = run_case(app, root, args.results, label, fixture, baseline, args.overload_ms)
+            if label == "burst":
+                baseline = selected
+
+
+if __name__ == "__main__":
+    main()

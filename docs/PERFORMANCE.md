@@ -290,3 +290,50 @@ a trigger, all selected events matched, and detector and recording decision
 tables were identical across the compared runs. These measurements describe
 synthetic seed latency. They leave absolute timing and field sensitivity
 unverified.
+
+## Triggered recording margin with a measured background
+
+Use a short covered-camera RAW recording and a Release build. The benchmark
+decodes the RAW source offline and generates its replay fixture in bounded
+temporary storage. The source recording stays intact.
+
+```sh
+python3 offline/benchmark_window_margin.py build/Release/EBCSyncCapture \
+  build/Release/ebc_storage_bench covered-camera.raw margin-report
+```
+
+The fixture retains the camera tuples and compresses the timestamp intervals
+of four million background events into a 250 ms burst. It adds four flashes
+with known phases and polarity. The production callback receives the EVT3
+replay on the resulting camera timeline. The default Lunar Night profile
+selects full-sensor windows with 100 ms before and 250 ms after the seed bin.
+The checker derives the selection from the candidates and original replay
+events, then verifies every recorded tuple and source index. The report also
+gives the exact missing source-index ranges against the successful reference.
+
+On the covered IDS IMX636 capture with unchanged biases, the SDK independently
+decoded 9,610,550 original events over 12.008 seconds. The fixture used
+5,738,836 events including four injected flashes. The burst reached a mean
+of 16.0 MEv/s and a peak of 20,329 events in one aligned millisecond bin.
+
+| Replay condition | Exact selected events | Missing versus the reference | On-disk status |
+| --- | ---: | ---: | --- |
+| Burst | 4,753,679 | 0 | Four complete windows |
+| Burst with a 190 ms writer stall | 4,753,679 | 0 | Same four complete windows |
+| Stop before the final post-trigger window ends | 4,677,323 | 76,356 | Finalized file with an explicitly truncated window |
+| Burst with a 260 ms or 950 ms writer stall | 263,502 | 4,490,177 | Incomplete file containing the first window |
+
+The intentional stop wrote a missing-coverage row for camera time
+`[2369993, 2550000)` µs. The verifier identified the absent source range
+`[5553758, 5630114)` using the full replay. That missing-coverage row has
+unknown source endpoints because capture stopped before those events arrived.
+
+Under the 190 ms stall, the writer queue reached 1,970 commands and the
+pipeline retained 2.000420 s of history at shutdown. The longer stalls hit
+the 4,096-command limit at about 6 MB queued, below the byte cap. Timing receipt commands filled the queue and the event rejection counter
+stayed at zero. The writer reported queue capacity failure and left only a
+partial HDF5 file. That file marks the session incomplete. Later windows
+never reached disk, so their exact ranges are supplied by the independent
+replay report. No measured acquisition-pool or science-queue drops occurred.
+The replay preserves the measured covered-sensor event distribution and
+uses artificial burst timing and flashes.
