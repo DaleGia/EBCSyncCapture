@@ -138,6 +138,19 @@ class ScientificAsyncWriterTests(unittest.TestCase):
                  [4, 9_999, 20_001, 10, 13],
                  [4, 30_000, 40_000, -1, -1]])
 
+    def test_receipt_batch_preserves_rows_and_clock_step(self):
+        subprocess.run([exe, self.path, "--receipt-batches"], check=True)
+        with h5py.File(self.path) as handle:
+            rows = [[0, 0, 4, 30_000, 1_000_000, 1_800_000_000_030_000_000]]
+            rows.extend([0, i + 4, 1, 31_000 + i, 1_001_000 + 1000 * i,
+                         1_800_000_000_030_001_000 + 1000 * i + (500_000_000 if i >= 64 else 0)]
+                        for i in range(129))
+            np.testing.assert_array_equal(handle["timing/system"][:], rows)
+            np.testing.assert_array_equal(handle["timing/host_clock_steps"][:],
+                                          [[0, 68, 1000, 500_001_000]])
+            np.testing.assert_array_equal(handle["events/external_triggers"][:],
+                                          [[0, 31_031, 0, 1, 1_032_000]])
+
     def test_exact_windows_and_empty_coverage(self):
         subprocess.run([exe, self.path], check=True)
         self.assertTrue(self.path.exists())
@@ -192,6 +205,15 @@ class ScientificAsyncWriterTests(unittest.TestCase):
         self.assertTrue(partial.exists())
         with h5py.File(partial) as handle:
             self.assertEqual(handle.attrs["complete"], b"no")
+
+        audit = ScientificRecording(self.path).incomplete_writer_audit()
+        self.assertEqual(audit["reason"], "scientific writer queue capacity exceeded")
+        self.assertEqual((audit["rejected_commands"], audit["rejected_payload_events"]), (1, 4))
+        self.assertFalse(audit["tail_coverage_known"])
+        self.assertEqual(audit["abandoned"], [
+            {"kind": "continuous_payload", "segment": 0, "first_source_index": 0,
+             "last_source_index_exclusive": 4, "first_camera_us": 0,
+             "last_camera_us_inclusive": 30_000}])
 
     def test_upstream_abort_fails_closed(self):
         subprocess.run([exe, self.path, "--abort"], check=True)

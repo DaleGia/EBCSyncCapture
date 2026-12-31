@@ -18,6 +18,8 @@ struct LiveConfig {
 struct ValidationStalls {
     std::chrono::milliseconds science{0};
     std::chrono::milliseconds writer{0};
+    // Optional smaller queue for bounded overload fixtures.
+    std::size_t writer_command_limit{0};
 };
 
 struct LiveSnapshot {

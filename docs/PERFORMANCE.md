@@ -316,6 +316,8 @@ decoded 9,610,550 original events over 12.008 seconds. The fixture used
 5,738,836 events including four injected flashes. The burst reached a mean
 of 16.0 MEv/s and a peak of 20,329 events in one aligned millisecond bin.
 
+Before receipt batching, the same fixture reached the following limits.
+
 | Replay condition | Exact selected events | Missing versus the reference | On-disk status |
 | --- | ---: | ---: | --- |
 | Burst | 4,753,679 | 0 | Four complete windows |
@@ -337,3 +339,23 @@ never reached disk, so their exact ranges are supplied by the independent
 replay report. No measured acquisition-pool or science-queue drops occurred.
 The replay preserves the measured covered-sensor event distribution and
 uses artificial burst timing and flashes.
+
+Triggered-mode timing receipts now share FIFO entries in groups of up to
+64 consecutive rows. Each receipt keeps its segment, source range, camera
+watermark and host clocks. A window, segment boundary or any other
+command splits a group. The queue counts the allocated receipt storage
+against its byte budget. The high-water command count reports occupied
+entries and accepted or rejected command totals count individual
+submissions.
+
+| Replay with receipt batching | Exact selected events | Peak writer entries | Result |
+| --- | ---: | ---: | --- |
+| 260 ms stall, production queue | 4,753,679 | 70 | All 12,322 receipts and four windows recovered |
+| 950 ms stall, production queue | 4,753,679 | 153 | All 12,322 receipts and four windows recovered |
+| 950 ms stall, test queue limited to 32 entries | 263,502 | 32 | Partial file with its first window and a writer failure ledger |
+
+In the deliberately reduced queue, the failure ledger recorded the abandoned
+receipt range `[1069360, 2036035)` in one run. The partial file contains the
+known rejected receipt and payload ranges available to the writer at shutdown.
+It marks the remaining tail unknown. Independent replay still supplies the
+expected later windows that did not reach the writer.

@@ -318,3 +318,26 @@ Deflate level 1 does not yet meet the 10 MEv/s application target on this CPU;
 uncompressed output does. Native Metavision RAW, ECF/native HDF5, cold-cache
 reads, long-duration thermal behaviour, and real IMX636 traffic remain to be
 measured after the camera SDK and udev access are available.
+
+### Failed writer audit
+
+Use `ScientificRecording(PATH).incomplete_writer_audit()` to inspect the
+best-effort failure ledger of an orderly stopped incomplete recording. Pass
+the partial filename or the intended final filename. The regular event-reading
+API still requires a finalized file.
+
+`/performance/writer_failure` stores the rejected command and payload-event
+counts and the count of known ranges omitted when the bounded ledger fills.
+`/performance/writer_abandoned` stores ranges for rejected continuous event
+blocks, rejected triggered windows and rejected timing receipts. The dataset
+attributes identify each column and range kind. Source endpoints are
+half-open. The final camera timestamp field is inclusive and unknown
+endpoints use `-1`. Timing receipt rows identify missing clock metadata,
+even when the corresponding events are saved separately. The audit records
+the failure reason and marks remaining tail coverage unknown.
+
+The writer attempts to flush this ledger after releasing its cleanup reserve.
+The ledger can be absent on older files, after abrupt power loss or when
+storage cannot accept the audit. It accounts for queued or rejected work the
+writer can identify. An independent RAW reference is still needed to identify
+later desired windows and recover original event tuples.

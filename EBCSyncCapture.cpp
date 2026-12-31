@@ -445,7 +445,7 @@ public:
     // At 20 MEv/s with full 512-event blocks, allow about 210 ms of
     // detection backlog. Queued blocks still share the fixed event pool.
     static constexpr std::size_t science_queue_blocks = 8192;
-    static constexpr std::size_t writer_queue_commands = 4096;
+    static constexpr std::size_t default_writer_queue_commands = 4096;
     static constexpr std::size_t preview_queue_bytes = 128ULL * 1024 * 1024;
     static constexpr std::size_t science_queue_bytes = 512ULL * 1024 * 1024;
     static constexpr std::int64_t required_history_us = 2'000'000;
@@ -499,9 +499,11 @@ public:
           observation_audit_sink_(std::move(observation_audit_sink)),
           profiles_(profiles), profile_audit_sink_(std::move(profile_audit_sink)),
           measure_work_(measure_work), trigger_observer_(std::move(trigger_observer)),
+          writer_queue_commands_(validation_stalls.writer_command_limit
+              ? validation_stalls.writer_command_limit : default_writer_queue_commands),
           scientific_writer_(scientific_output
                                  ? std::make_shared<Writer>(
-                                       *scientific_output, width, height, writer_queue_commands,
+                                       *scientific_output, width, height, writer_queue_commands_,
                                        writer_queue_bytes, hdf5_compression,
                                        std::move(scientific_metadata), validation_stalls.writer)
                                  : nullptr),
@@ -939,7 +941,7 @@ private:
                 raw.high_water_buffers};
         }
         snapshot.hdf5 = {writer.queued_bytes, writer_queue_bytes, writer.high_water_bytes,
-            writer.oldest_monotonic_ns, writer.queued_commands, writer_queue_commands,
+            writer.oldest_monotonic_ns, writer.queued_commands, writer_queue_commands_,
             writer.high_water_commands};
         const QueueSample preview{snapshot.preview.bytes, preview_queue_bytes,
             snapshot.preview.high_water_bytes, preview_queue_.oldest_receipt_monotonic_ns(),
@@ -1282,7 +1284,7 @@ private:
                 std::chrono::system_clock::now().time_since_epoch()).count();
             metadata.observation_json = observation.dump();
             auto writer = std::make_shared<Writer>(request->path, width_, height_,
-                writer_queue_commands, writer_queue_bytes, request->compression, std::move(metadata));
+                writer_queue_commands_, writer_queue_bytes, request->compression, std::move(metadata));
             if (science_pipeline_) science_pipeline_->finish();
             scientific_continuous_ = request->continuous;
             science_pipeline_ = (detection_enabled_ || !scientific_continuous_)
@@ -1604,6 +1606,7 @@ private:
     const bool measure_work_;
     const TriggerObserver trigger_observer_;
     std::int64_t trigger_block_receipt_ns_{0};
+    const std::size_t writer_queue_commands_;
     std::shared_ptr<Writer> scientific_writer_;
     std::shared_ptr<ebc::processing::LiveSciencePipeline> science_pipeline_;
     std::shared_ptr<ebc::processing::LiveSciencePipeline> published_pipeline_;
@@ -3250,7 +3253,8 @@ void benchmark_throughput(const std::string &scenario,
 // callback, detector, history and asynchronous writer used with a live camera.
 void benchmark_window_margin(const std::filesystem::path &input,
                              const std::filesystem::path &output,
-                             std::chrono::milliseconds writer_stall) {
+                             std::chrono::milliseconds writer_stall,
+                             std::size_t writer_command_limit) {
     using Clock = std::chrono::steady_clock;
     if (!std::filesystem::is_regular_file(input) || std::filesystem::file_size(input) > (96ULL << 20))
         throw std::invalid_argument("window-margin replay requires a RAW file up to 96 MiB");
@@ -3275,6 +3279,7 @@ void benchmark_window_margin(const std::filesystem::path &input,
                                          LiveProcessing::required_history_us);
     ebc::performance::ValidationStalls stalls;
     stalls.writer = writer_stall;
+    stalls.writer_command_limit = writer_command_limit;
     const ebc::recording::ScientificWriterInitialMetadata metadata{
         "{}", ebc::profiles::to_json(profiles.initial()).dump(),
         R"({"event_source":"paced margin fixture EVT3","recording_mode":"triggered_unfiltered","absolute_utc":"unavailable"})"};
@@ -3542,15 +3547,21 @@ int main(int argc, char **argv)
     try
     {
         if (argc > 1 && std::string(argv[1]) == "--benchmark-window-margin") {
-            constexpr auto usage = "usage: EBCSyncCapture --benchmark-window-margin INPUT.raw OUTPUT.h5 STALL_MS";
-            if (argc != 5) throw std::invalid_argument(usage);
-            const std::string stall = argv[4];
-            if (stall.empty() || stall.size() > 4 || stall.find_first_not_of("0123456789") != std::string::npos ||
-                std::stoi(stall) > 2000)
-                throw std::invalid_argument("window-margin writer stall must be in 0..2000 ms");
+            constexpr auto usage =
+                "usage: EBCSyncCapture --benchmark-window-margin INPUT.raw OUTPUT.h5 STALL_MS [COMMAND_LIMIT]";
+            if (argc != 5 && argc != 6) throw std::invalid_argument(usage);
+            const auto number = [usage](const std::string &value) {
+                if (value.empty() || value.size() > 4 || value.find_first_not_of("0123456789") != std::string::npos)
+                    throw std::invalid_argument(usage);
+                return std::stoi(value);
+            };
+            const auto stall = number(argv[4]);
+            const auto limit = argc == 6 ? number(argv[5]) : 0;
+            if (stall > 2000 || (argc == 6 && (limit < 1 || limit > 4096)))
+                throw std::invalid_argument(usage);
             std::signal(SIGINT, request_shutdown);
             std::signal(SIGTERM, request_shutdown);
-            benchmark_window_margin(argv[2], argv[3], std::chrono::milliseconds(std::stoi(stall)));
+            benchmark_window_margin(argv[2], argv[3], std::chrono::milliseconds(stall), limit);
             return EXIT_SUCCESS;
         }
         if (argc > 1 && std::string(argv[1]) == "--benchmark-trigger-latency") {

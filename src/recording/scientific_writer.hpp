@@ -614,6 +614,33 @@ public:
             state->maximum_written_source_exclusive, source_index);
     }
 
+    // Best effort on an orderly failure. Keep the partial marker and give
+    // HDF5 the reserved space to flush the failure metadata.
+    using FailureRange = Table<std::int64_t, 6>::Row;
+    void record_failure(const std::string &reason, const std::array<std::int64_t, 3> &counts,
+                        const FailureRange *ranges, std::size_t range_count) {
+        ensure_open();
+        cleanup_reserve_.release();
+        file_->attr("complete", "no");
+        file_->attr("/performance", "writer_failure_reason", reason.c_str());
+        file_->attr("/performance", "writer_tail_coverage", "unknown");
+        file_->attr("/performance", "writer_failure_columns",
+                    "rejected_commands rejected_payload_events unlisted_ranges");
+        file_->attr("/performance", "writer_abandoned_columns",
+                    "kind segment first_source last_source_exclusive first_camera_us last_camera_us_inclusive");
+        file_->attr("/performance", "writer_abandoned_kinds",
+                    "0 continuous_payload 1 trigger_window 2 timing_receipts");
+        Table<std::int64_t, 3> summary(*file_, "performance/writer_failure", H5T_NATIVE_LLONG, 1);
+        summary.add(counts);
+        summary.close();
+        Table<std::int64_t, 6> abandoned(*file_, "performance/writer_abandoned", H5T_NATIVE_LLONG, 64);
+        abandoned.append(ranges, range_count);
+        abandoned.close();
+        checked(H5Fflush(file_->id, H5F_SCOPE_GLOBAL));
+        sync_file(partial_path_);
+        sync_directory(output_directory());
+    }
+
     void finalize() {
         ensure_open();
         write_budget_ = 0;

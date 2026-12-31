@@ -10,6 +10,7 @@ import h5py
 import numpy as np
 
 from benchmark_combined_capture import fields, limit_output
+from scientific import ScientificRecording
 
 
 HEADER = (b"% camera_integrator_name Prophesee\n"
@@ -21,8 +22,9 @@ HEADER = (b"% camera_integrator_name Prophesee\n"
 BURST_BEGIN, BURST_END = 1_400_000, 1_650_000
 BURST_EVENTS = 4_000_000
 ONSETS = (1_000_500, 1_520_500, 1_900_500, 2_290_500)
-TESTS = {"burst": (0, None), "slow-writer": (190, None),
+TESTS = {"burst": (0, None), "slow-writer": (260, None), "long-stall": (950, None),
          "stop-in-window": (0, 2_370_000), "writer-overload": (950, None)}
+FAULT_COMMAND_LIMIT = 32
 BIN_US, PRE_US, POST_US = 10_000, 100_000, 250_000
 
 
@@ -114,7 +116,10 @@ def run_case(app, root, results, label, events, baseline, overload_ms):
     fixture = root / "paced.raw"
     encode(fixture, events[:offered])
     path = root / "selected.h5"
+    fault = label == "writer-overload"
     command = [app, "--benchmark-window-margin", fixture, path, str(stall)]
+    if fault:
+        command.append(str(FAULT_COMMAND_LIMIT))
     log = results / f"{label}.log"
     with log.open("w") as output:
         process = subprocess.run(command, stdout=output, stderr=subprocess.STDOUT, timeout=45,
@@ -126,11 +131,16 @@ def run_case(app, root, results, label, events, baseline, overload_ms):
     assert metrics["science_rejected_events"] == metrics["pool_rejected_events"] == 0, log
     assert metrics["continuous_fallback"] == metrics["skipped_detection_bins"] == 0, log
 
-    fault = label == "writer-overload"
+    audit = None
     partial = Path(f"{path}.partial")
     if fault:
         assert process.returncode == 1 and not path.exists() and partial.is_file(), log
         assert "scientific writer queue capacity exceeded" in log_text, log
+        audit = ScientificRecording(path).incomplete_writer_audit()
+        assert audit["reason"] == "scientific writer queue capacity exceeded"
+        assert not audit["tail_coverage_known"] and audit["unlisted_ranges"] == 0
+        assert audit["rejected_commands"] == metrics["scientific_rejected_commands"]
+        assert metrics["scientific_queue_high_water_commands"] == FAULT_COMMAND_LIMIT
         path = partial
     else:
         assert process.returncode == 0 and path.is_file() and not partial.exists(), log
@@ -138,6 +148,24 @@ def run_case(app, root, results, label, events, baseline, overload_ms):
 
     with h5py.File(path) as file:
         assert file.attrs["complete"] == (b"no" if fault else b"yes")
+        receipts = file["timing/system"][:]
+        segment, start, count, last_time, monotonic, utc = receipts.T
+        assert len(receipts) and np.all(segment == 0) and np.all(count > 0)
+        assert start[0] == 0 and np.all(start[1:] == start[:-1] + count[:-1])
+        receipt_end = int(start[-1] + count[-1])
+        assert receipt_end <= offered and np.all(np.diff(monotonic) >= 0) and np.all(utc > 0)
+        np.testing.assert_array_equal(last_time, events[start + count - 1, 0])
+        if fault:
+            dropped_receipts = [entry for entry in audit["abandoned"] if entry["kind"] == "timing_receipts"]
+            assert dropped_receipts
+            next_source = receipt_end
+            for entry in dropped_receipts:
+                end_source = entry["last_source_index_exclusive"]
+                assert entry["first_source_index"] == next_source < end_source <= offered
+                assert entry["last_camera_us_inclusive"] == events[end_source - 1, 0]
+                next_source = end_source
+        else:
+            assert receipt_end == offered
         candidates = file["detections/candidates"][:]
         requested = baseline if fault else requested_mask(events, candidates)
         recorded = np.zeros(len(events), dtype=bool)
@@ -169,7 +197,7 @@ def run_case(app, root, results, label, events, baseline, overload_ms):
                 assert windows[-1, 3] == events[offered - 1, 0] + 1
                 assert any(begin == windows[-1, 3] and end == windows[-1, 2]
                            for _, begin, end, _, _ in missing_rows)
-            if label == "slow-writer":
+            if label in ("slow-writer", "long-stall"):
                 np.testing.assert_array_equal(requested, baseline)
         else:
             assert missing and metrics["scientific_rejected_commands"] > 0
@@ -178,6 +206,7 @@ def run_case(app, root, results, label, events, baseline, overload_ms):
               "missing_requested_events": sum(last - first for first, last in (row["source"] for row in missing)),
               "missing_reference_ranges": missing, "window_rows": windows.tolist(),
               "hdf5_missing_coverage": missing_rows.tolist(), "file_complete": not fault,
+              "timing_receipt_rows": len(receipts), "writer_failure_audit": audit,
               "replay": replay, "metrics": metrics}
     (results / f"{label}.json").write_text(json.dumps(result, indent=2) + "\n")
     print(f"{label} | {recorded.sum():,} exact events | {result['missing_requested_events']:,} "

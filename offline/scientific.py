@@ -54,6 +54,39 @@ class ScientificRecording:
             handle.close()
             raise
 
+    def incomplete_writer_audit(self):
+        """Read the best-effort failure ledger without opening partial event data."""
+        path = self.path
+        if not path.exists() and not path.name.endswith(".partial"):
+            path = Path(f"{path}.partial")
+        with h5py.File(path, "r") as handle:
+            if _attribute_text(handle.attrs.get("schema", "")) != "EBC-scientific-1":
+                raise ValueError("unknown scientific recording schema")
+            if _attribute_text(handle.attrs.get("complete", "")) != "no":
+                raise ValueError("recording is not marked incomplete")
+            group = handle["performance"]
+            if "writer_failure" not in group or "writer_abandoned" not in group:
+                return None
+            counts = group["writer_failure"][:]
+            rows = group["writer_abandoned"][:]
+            if counts.shape != (1, 3) or rows.ndim != 2 or rows.shape[1] != 6:
+                raise ValueError("invalid writer failure audit")
+            count, rejected, unlisted = map(int, counts[0])
+            kinds = ("continuous_payload", "trigger_window", "timing_receipts")
+            abandoned = []
+            for kind, segment, first, last, begin, end in rows:
+                if not 0 <= kind < len(kinds):
+                    raise ValueError("invalid abandoned writer range kind")
+                abandoned.append({"kind": kinds[int(kind)], "segment": int(segment),
+                                  "first_source_index": int(first) if first >= 0 else None,
+                                  "last_source_index_exclusive": int(last) if last >= 0 else None,
+                                  "first_camera_us": int(begin) if begin >= 0 else None,
+                                  "last_camera_us_inclusive": int(end) if end >= 0 else None})
+            return {"reason": _attribute_text(group.attrs["writer_failure_reason"]),
+                    "rejected_commands": count, "rejected_payload_events": rejected,
+                    "unlisted_ranges": unlisted, "abandoned": abandoned,
+                    "tail_coverage_known": _attribute_text(group.attrs["writer_tail_coverage"]) == "known"}
+
     def blocks(self):
         """Yield exact events and reconstructed clocks for each stored block."""
         with self._open() as handle:

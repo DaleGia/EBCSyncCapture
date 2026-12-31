@@ -221,7 +221,8 @@ void disk_full(const std::filesystem::path &root) {
         if (::write(fd, zeros.data(), zeros.size()) < 0) { failure = errno; break; }
     }
     ::close(fd);
-    if (failure != ENOSPC) throw std::runtime_error("disk filler did not encounter ENOSPC");
+    if (failure != ENOSPC || ::statfs(root.c_str(), &fs) != 0 || fs.f_bavail * fs.f_bsize > 256 * 1024)
+        throw std::runtime_error("disk filler did not exhaust the private filesystem");
     std::uint64_t source = 0;
     constexpr std::uint64_t block_count = 400;
     constexpr std::uint64_t block_size = 4096;
@@ -239,8 +240,9 @@ void disk_full(const std::filesystem::path &root) {
     }
     if (source == block_count * block_size) writer.try_end_segment(0, source);
     const auto closed = writer.close();
-    if (::statfs(root.c_str(), &fs) != 0 || fs.f_bavail * fs.f_bsize > 256 * 1024 ||
-        closed || writer.error().find("insufficient free space") == std::string::npos ||
+    // The cleanup reserve is released to persist the failure audit, so
+    // measure exhaustion before the recording fails rather than after close.
+    if (closed || writer.error().find("insufficient free space") == std::string::npos ||
         std::filesystem::exists(output) || !std::filesystem::exists(output.string() + ".partial"))
         throw std::runtime_error("expected real HDF5 ENOSPC and an unpublished partial file: " + writer.error());
 }
@@ -255,6 +257,35 @@ int main(int argc, char **argv) {
                 "[--overload|--abort|--continuous|--replay-windows|--replay-meteors]");
         }
         const std::string mode = argc == 3 ? argv[2] : "";
+        if (mode == "--receipt-batches") {
+            ScientificAsyncWriter writer(argv[1], 1280, 720, 12, 1 << 20, -1, {},
+                                         std::chrono::milliseconds(150));
+            const auto first = block();
+            if (!writer.try_begin_segment(0, 0, 0, 0) ||
+                !writer.try_system_receipt(first) ||
+                !writer.try_window(event_window(first))) {
+                throw std::runtime_error("could not queue the first receipt and window");
+            }
+            for (std::uint64_t i = 0; i < 129; ++i) {
+                const auto camera_us = 31'000 + static_cast<std::int64_t>(i);
+                const auto monotonic_ns = 1'001'000 + static_cast<std::int64_t>(i) * 1000;
+                const auto utc_ns = 1'800'000'000'030'001'000LL +
+                    static_cast<std::int64_t>(i) * 1000 + (i >= 64 ? 500'000'000 : 0);
+                const auto events = std::make_shared<const EventBlock>(
+                    BlockMetadata{0, i + 1, i + 4, camera_us, camera_us, monotonic_ns, 1280, 720, utc_ns},
+                    std::vector<Event>{{camera_us, 1, 2, 0}});
+                if (!writer.try_system_receipt(events))
+                    throw std::runtime_error("could not queue a burst of timing receipts: " + writer.error());
+                if (i == 31 && !writer.try_external_trigger(0, camera_us, 0, 1, monotonic_ns))
+                    throw std::runtime_error("could not interleave a trigger with timing receipts");
+            }
+            if (!writer.try_end_segment(0, 133) || !writer.close())
+                throw std::runtime_error("could not finalize the receipt test: " + writer.error());
+            const auto metrics = writer.metrics();
+            if (metrics.accepted_commands != 134 || metrics.rejected_commands || metrics.written_events != 2)
+                throw std::runtime_error("incorrect receipt test command accounting");
+            return EXIT_SUCCESS;
+        }
         if (mode == "--disk-full") {
             disk_full(argv[1]);
             return EXIT_SUCCESS;
@@ -274,7 +305,7 @@ int main(int argc, char **argv) {
         }
         if (mode == "--overload") {
             ScientificAsyncWriter writer(argv[1], 1280, 720, 1, 1, -1);
-            if (writer.try_begin_segment(0, 0, 0, 0) || writer.close()) {
+            if (writer.try_block(block(), true) || writer.close()) {
                 throw std::runtime_error("overloaded writer published output");
             }
             return EXIT_SUCCESS;

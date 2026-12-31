@@ -228,12 +228,9 @@ public:
         }
         Command command;
         command.type = CommandType::SystemReceipt;
-        command.segment = block->metadata().segment;
-        command.first_source = block->metadata().first_event_index;
-        command.source_count = block->events().size();
-        command.first_time = block->last_camera_us();
-        command.second_time = block->metadata().receipt_monotonic_ns;
-        command.receipt_utc_ns = block->metadata().receipt_system_utc_ns;
+        const auto &meta = block->metadata();
+        command.receipt = {meta.segment, meta.first_event_index, block->events().size(),
+            block->last_camera_us(), meta.receipt_monotonic_ns, meta.receipt_system_utc_ns};
         command.bytes = sizeof(Command);
         return try_push(std::move(command));
     }
@@ -264,6 +261,15 @@ public:
             worker_.join();
         }
         std::lock_guard<std::mutex> guard(mutex_);
+        if (failed_ && !finalized_ && !failure_audit_attempted_) {
+            failure_audit_attempted_ = true;
+            try {
+                persist_failure_locked();
+            } catch (const std::exception &failure) {
+                error_ += "; could not persist HDF5 failure audit: ";
+                error_ += failure.what();
+            }
+        }
         return finalized_ && !failed_;
     }
 
@@ -314,6 +320,26 @@ private:
         ExternalTrigger,
     };
 
+    struct SystemReceipt {
+        std::uint64_t segment, first_source, count;
+        std::int64_t last_camera_us, monotonic_ns, utc_ns;
+    };
+
+    // Grow a queued run of consecutive receipts without crossing any other
+    // command. Keep the first row inline for the usual one-row dequeue.
+    static constexpr std::size_t maximum_receipts = 64;
+    using ReceiptTail = std::array<SystemReceipt, maximum_receipts - 1>;
+
+    enum class AbandonedKind { Payload = 0, TriggerWindow = 1, SystemReceipt = 2 };
+    static constexpr std::size_t maximum_abandoned_ranges = 64;
+
+    struct AbandonedRange {
+        AbandonedKind kind;
+        std::uint64_t segment;
+        std::optional<std::uint64_t> first_source, end_source;
+        std::optional<std::int64_t> first_camera_us, last_camera_us;
+    };
+
     struct Command {
         std::int64_t queued_ns{0};
         performance::DetectionGap detection_gap{};
@@ -325,8 +351,9 @@ private:
         std::uint64_t first_source{0};
         std::uint64_t last_source{0};
         std::uint64_t event_count{0};
-        std::uint64_t source_count{0};
-        std::int64_t receipt_utc_ns{-1};
+        SystemReceipt receipt{};
+        std::unique_ptr<ReceiptTail> receipt_tail;
+        std::size_t extra_receipts{0};
         bool include_timing_receipt{false};
         ScientificGnssSample gnss;
         ScientificPpsAnchor pps;
@@ -396,22 +423,40 @@ private:
         return std::nullopt;
     }
 
+    bool try_extend_receipts_locked(const Command &command) {
+        if (queue_.empty() || command.type != CommandType::SystemReceipt) return false;
+        auto &tail = queue_.back();
+        if (tail.type != CommandType::SystemReceipt ||
+            tail.extra_receipts == maximum_receipts - 1) return false;
+        if (!tail.receipt_tail) {
+            if (sizeof(ReceiptTail) > maximum_bytes_ - bytes_) return false;
+            tail.receipt_tail = std::make_unique<ReceiptTail>();
+            tail.bytes += sizeof(ReceiptTail);
+            bytes_ += sizeof(ReceiptTail);
+            high_water_bytes_ = std::max(high_water_bytes_, bytes_);
+        }
+        (*tail.receipt_tail)[tail.extra_receipts++] = command.receipt;
+        ++accepted_commands_;
+        return true;
+    }
+
     bool try_push(Command command) {
         std::lock_guard<std::mutex> guard(mutex_);
         if (closed_) {
             ++rejected_commands_;
             rejected_events_ += command.event_count;
             if (!finalized_) {
-                reject_queued_locked("scientific writer closed while producers remained active");
+                reject_queued_locked("scientific writer closed while producers remained active", &command);
             }
             return false;
         }
+        if (!failed_ && try_extend_receipts_locked(command)) return true;
         if (failed_ || command.bytes > maximum_bytes_ ||
             queue_.size() >= maximum_commands_ ||
             command.bytes > maximum_bytes_ - bytes_) {
             ++rejected_commands_;
             rejected_events_ += command.event_count;
-            reject_queued_locked("scientific writer queue capacity exceeded");
+            reject_queued_locked("scientific writer queue capacity exceeded", &command);
             condition_.notify_all();
             return false;
         }
@@ -426,17 +471,79 @@ private:
         return true;
     }
 
-    void reject_queued_locked(const char *reason) {
-        for (const auto &queued : queue_) {
-            ++rejected_commands_;
-            rejected_events_ += queued.event_count;
+    void add_abandoned_locked(AbandonedRange range) {
+        // Merge only exact, adjacent source-keyed commands. A window or
+        // metadata command interleaved in FIFO order can break the run.
+        if (abandoned_size_) {
+            auto &last = abandoned_[abandoned_size_ - 1];
+            if (range.kind != AbandonedKind::TriggerWindow &&
+                last.kind == range.kind && last.segment == range.segment &&
+                last.end_source && last.end_source == range.first_source) {
+                last.end_source = range.end_source;
+                last.last_camera_us = range.last_camera_us;
+                return;
+            }
         }
+        if (abandoned_size_ == abandoned_.size()) {
+            ++unlisted_abandoned_ranges_;
+            return;
+        }
+        abandoned_[abandoned_size_++] = range;
+    }
+
+    void record_abandoned_locked(const Command &command) {
+        if (command.type == CommandType::ContinuousBlock) {
+            const auto &block = *command.block;
+            add_abandoned_locked({AbandonedKind::Payload, block.metadata().segment,
+                block.metadata().first_event_index, block.end_event_index(),
+                block.first_camera_us(), block.last_camera_us()});
+        } else if (command.type == CommandType::Window) {
+            const auto &window = command.window;
+            add_abandoned_locked({AbandonedKind::TriggerWindow, window.segment,
+                window.source_range_known ? std::optional{window.first_source_index} : std::nullopt,
+                window.source_range_known ? std::optional{window.last_source_index_exclusive} : std::nullopt,
+                window.begin_camera_us, window.end_camera_us_exclusive - 1});
+        } else if (command.type == CommandType::SystemReceipt) {
+            const auto record = [this](const SystemReceipt &receipt) {
+                add_abandoned_locked({AbandonedKind::SystemReceipt, receipt.segment,
+                    receipt.first_source, receipt.first_source + receipt.count,
+                    std::nullopt, receipt.last_camera_us});
+            };
+            record(command.receipt);
+            for (std::size_t i = 0; i < command.extra_receipts; ++i) record((*command.receipt_tail)[i]);
+        }
+    }
+
+    void reject_queued_locked(const char *reason, const Command *rejected = nullptr) {
+        for (const auto &queued : queue_) {
+            rejected_commands_ += 1 + queued.extra_receipts;
+            rejected_events_ += queued.event_count;
+            record_abandoned_locked(queued);
+        }
+        if (rejected) record_abandoned_locked(*rejected);
         queue_.clear();
         bytes_ = 0;
         failed_ = true;
         if (error_.empty()) {
             error_ = reason;
         }
+    }
+
+    void persist_failure_locked() {
+        const auto signed_index = [](std::uint64_t value) {
+            return value <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())
+                ? static_cast<std::int64_t>(value) : -1;
+        };
+        std::array<scientific::Writer::FailureRange, maximum_abandoned_ranges> rows;
+        for (std::size_t i = 0; i < abandoned_size_; ++i) {
+            const auto &range = abandoned_[i];
+            rows[i] = {static_cast<std::int64_t>(range.kind), signed_index(range.segment),
+                range.first_source ? signed_index(*range.first_source) : -1,
+                range.end_source ? signed_index(*range.end_source) : -1,
+                range.first_camera_us.value_or(-1), range.last_camera_us.value_or(-1)};
+        }
+        writer_->record_failure(error_, {signed_index(rejected_commands_), signed_index(rejected_events_),
+            signed_index(unlisted_abandoned_ranges_)}, rows.data(), abandoned_size_);
     }
 
     void worker_loop() noexcept {
@@ -482,16 +589,9 @@ private:
             finalized_ = true;
         } catch (const std::exception &failure) {
             std::lock_guard<std::mutex> guard(mutex_);
-            failed_ = true;
             in_flight_bytes_ = 0;
             in_flight_ns_.reset();
-            error_ = failure.what();
-            for (const auto &command : queue_) {
-                ++rejected_commands_;
-                rejected_events_ += command.event_count;
-            }
-            queue_.clear();
-            bytes_ = 0;
+            reject_queued_locked(failure.what());
         }
     }
 
@@ -585,11 +685,17 @@ private:
         case CommandType::EndSegment:
             writer_->end_segment(command.segment, command.last_source);
             break;
-        case CommandType::SystemReceipt:
-            writer_->add_system_receipt(
-                command.segment, command.first_source, command.source_count,
-                command.first_time, command.second_time, command.receipt_utc_ns);
+        case CommandType::SystemReceipt: {
+            const auto write = [this](const SystemReceipt &receipt) {
+                writer_->add_system_receipt(receipt.segment, receipt.first_source, receipt.count,
+                    receipt.last_camera_us, receipt.monotonic_ns, receipt.utc_ns);
+            };
+            if (command.extra_receipts) writer_->begin_event_batch();
+            write(command.receipt);
+            for (std::size_t i = 0; i < command.extra_receipts; ++i) write((*command.receipt_tail)[i]);
+            if (command.extra_receipts) writer_->end_event_batch();
             break;
+        }
         case CommandType::Gnss:
             writer_->add_gnss(
                 command.gnss.receipt_monotonic_ns, command.gnss.utc_ns,
@@ -707,6 +813,10 @@ private:
     bool closed_{false};
     std::atomic<bool> failed_{false};
     bool finalized_{false};
+    bool failure_audit_attempted_{false};
+    std::array<AbandonedRange, maximum_abandoned_ranges> abandoned_{};
+    std::size_t abandoned_size_{0};
+    std::uint64_t unlisted_abandoned_ranges_{0};
     std::string error_;
 };
 
