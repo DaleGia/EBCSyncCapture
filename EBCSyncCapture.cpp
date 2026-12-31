@@ -455,6 +455,8 @@ public:
     static constexpr std::size_t ring_bytes = 768ULL * 1024 * 1024;
     static constexpr std::size_t writer_queue_bytes = 512ULL * 1024 * 1024;
 
+    using TriggerObserver =
+        std::function<void(const ebc::detection::Candidate &, std::int64_t, std::int64_t)>;
     using Writer = ebc::recording::ScientificAsyncWriter;
     using WriterMetrics = ebc::recording::ScientificWriterMetrics;
     enum class RecordingPhase { Idle, Starting, Recording, Finalizing, Complete, Failed };
@@ -480,7 +482,7 @@ public:
                        observation_audit_sink,
                    ebc::profiles::LiveProfiles &profiles,
                    std::function<void(const ebc::recording::ProfileRevision &)> profile_audit_sink,
-                   bool measure_work = false)
+                   bool measure_work = false, TriggerObserver trigger_observer = {})
         : frame_generator_(frame_generator), preview_enabled_(preview_enabled),
           pool_(event_pool_bytes, events_per_slot),
           preview_queue_(preview_queue_blocks, preview_queue_bytes),
@@ -496,7 +498,7 @@ public:
           raw_gap_sink_(std::move(raw_gap_sink)),
           observation_audit_sink_(std::move(observation_audit_sink)),
           profiles_(profiles), profile_audit_sink_(std::move(profile_audit_sink)),
-          measure_work_(measure_work),
+          measure_work_(measure_work), trigger_observer_(std::move(trigger_observer)),
           scientific_writer_(scientific_output
                                  ? std::make_shared<Writer>(
                                        *scientific_output, width, height, writer_queue_commands,
@@ -1351,6 +1353,7 @@ private:
                         applying_realtime_skip_ = skip;
                         log_overload_change(block, skip ? 1 : 0);
                     }
+                    if (trigger_observer_) trigger_block_receipt_ns_ = meta.receipt_monotonic_ns;
                     science_pipeline_->consume(block, skip);
                     if (bias_ && science_pipeline_->take_transient_inhibition()) bias_->transient();
                     skipped_detection_bins_.store(science_pipeline_->skipped_detection_bins());
@@ -1406,6 +1409,8 @@ private:
         return std::make_shared<ebc::processing::LiveSciencePipeline>(
             required_history_us, ring_bytes, profile.detector, profile.pre_trigger_us, profile.post_trigger_us,
             [this](std::uint64_t, const ebc::detection::Candidate &candidate) {
+                if (trigger_observer_ && !candidate.segment_edge_truncated)
+                    trigger_observer_(candidate, trigger_block_receipt_ns_, monotonic_now_ns());
                 if (has_scientific_writer() &&
                     !scientific_writer_->try_candidate(candidate)) {
                     throw std::runtime_error(
@@ -1595,6 +1600,8 @@ private:
     ebc::profiles::LiveProfiles &profiles_;
     std::function<void(const ebc::recording::ProfileRevision &)> profile_audit_sink_;
     const bool measure_work_;
+    const TriggerObserver trigger_observer_;
+    std::int64_t trigger_block_receipt_ns_{0};
     std::shared_ptr<Writer> scientific_writer_;
     std::shared_ptr<ebc::processing::LiveSciencePipeline> science_pipeline_;
     std::shared_ptr<ebc::processing::LiveSciencePipeline> published_pipeline_;
@@ -3116,17 +3123,22 @@ namespace {
 // worker and optional continuous writer without opening a camera or GPSD.
 void benchmark_throughput(const std::string &scenario,
                           const std::optional<std::filesystem::path> &output,
-                          int compression, bool force_overload) {
+                          int compression, bool force_overload,
+                          const std::string &trigger_profile = {}) {
     using Clock = std::chrono::steady_clock;
-    if (scenario != "sustained" && scenario != "burst")
+    const bool measure_triggers = !trigger_profile.empty();
+    if (scenario != "sustained" && scenario != "burst" && !(measure_triggers && scenario == "quiet"))
         throw std::invalid_argument("usage: EBCSyncCapture --benchmark-throughput sustained|burst");
 
     constexpr std::uint16_t width = 1280, height = 720;
-    constexpr std::size_t batch_size = 8192;
-    constexpr std::size_t pattern_size = 262144;
     const bool burst = scenario == "burst";
-    const std::uint64_t rate = burst ? 20'000'000 : 10'000'000;
-    const std::uint64_t duration_us = burst ? 500'000 : 10'000'000;
+    // Keep the low-rate flash callback interval comparable to the burst's.
+    const std::size_t batch_size = measure_triggers && !burst ? 512 : 8192;
+    constexpr std::size_t pattern_size = 262144;
+    const std::uint64_t rate = burst ? 20'000'000 : measure_triggers ? 1'000'000 : 10'000'000;
+    const std::uint64_t duration_us = burst || measure_triggers ? 500'000 : 10'000'000;
+    constexpr std::array<std::uint64_t, 8> onsets{
+        102'100, 122'800, 143'500, 164'200, 184'900, 205'600, 226'300, 247'000};
     const std::uint64_t count = rate * duration_us / 1'000'000;
 
     std::vector<Metavision::EventCD> pattern;
@@ -3137,27 +3149,63 @@ void benchmark_throughput(const std::string &scenario,
         generator ^= generator << 25;
         generator ^= generator >> 27;
         const auto bits = generator * 0x2545f4914f6cdd1dULL;
-        pattern.emplace_back(bits % width, (bits >> 16) % height, (bits >> 32) & 1, 0);
+        auto x = bits % width;
+        if (measure_triggers && x >= 880 && x < 950) x = (x * 31 + ((bits >> 16) % height) * 17) % 880;
+        pattern.emplace_back(x, (bits >> 16) % height, (bits >> 32) & 1, 0);
     }
     Metavision::PeriodicFrameGenerationAlgorithm frames(width, height, 10'000, 20);
     std::atomic<bool> preview{false};
-    ebc::profiles::LiveProfiles profiles(ebc::profiles::defaults().front(), width, height,
-                                         LiveProcessing::required_history_us);
+    auto profile = ebc::profiles::defaults()[trigger_profile == "day" ? 1 : 0];
+    ebc::profiles::LiveProfiles profiles(profile, width, height, LiveProcessing::required_history_us);
+    struct TriggerTime {
+        ebc::detection::Candidate candidate;
+        std::int64_t receipt_ns;
+        std::int64_t armed_ns;
+    };
+    std::vector<TriggerTime> triggers;
+    LiveProcessing::TriggerObserver observe_trigger;
+    if (measure_triggers) {
+        observe_trigger = [&triggers](const auto &candidate, auto receipt, auto armed) {
+            if (triggers.size() == 4096) throw std::runtime_error("trigger fixture exceeded its sample budget");
+            triggers.push_back({candidate, receipt, armed});
+        };
+    }
     ebc::performance::ValidationStalls stalls;
     if (force_overload) stalls.writer = std::chrono::milliseconds(1500);
     const ebc::recording::ScientificWriterInitialMetadata metadata{
         "{}", ebc::profiles::to_json(profiles.initial()).dump(),
-        R"({"event_source":"paced synthetic benchmark","recording_mode":"continuous_unfiltered","absolute_utc":"unavailable"})"};
-    LiveProcessing science(width, height, frames, preview, true, output, output.has_value(), compression,
-        {}, stalls, nullptr, metadata, {}, {}, {}, profiles, {}, true);
+        measure_triggers
+            ? R"({"event_source":"paced synthetic flashes","recording_mode":"triggered_unfiltered","absolute_utc":"unavailable"})"
+            : R"({"event_source":"paced synthetic benchmark","recording_mode":"continuous_unfiltered","absolute_utc":"unavailable"})"};
+    LiveProcessing science(width, height, frames, preview, true, output, output && !measure_triggers, compression,
+        {}, stalls, nullptr, metadata, {}, {}, {}, profiles, {}, true, std::move(observe_trigger));
     science.start_performance([] { return LiveProcessing::RawStatus{}; }, [] { return 0; });
 
     std::uint64_t submitted = 0;
     std::int64_t maximum_schedule_late_us = 0;
+    std::vector<Metavision::EventCD> injected(measure_triggers ? batch_size : 0);
     const auto started = Clock::now();
     while (submitted < count && !shutdown_requested) {
         const auto size = std::min<std::uint64_t>(batch_size, count - submitted);
         auto *begin = pattern.data() + submitted % pattern_size;
+        if (measure_triggers) {
+            std::copy_n(begin, size, injected.begin());
+            begin = injected.data();
+            const auto stride = rate / 200'000;
+            for (const auto onset : onsets) {
+                const auto first = onset * rate / 1'000'000;
+                if (first >= submitted + size || first + 79 * stride < submitted) continue;
+                for (std::uint64_t event = 0; event < 80; ++event) {
+                    const auto source = first + event * stride;
+                    if (source >= submitted && source < submitted + size) {
+                        auto &sample = begin[source - submitted];
+                        sample.x = 912 + event % 5;
+                        sample.y = 603 + (event / 5) % 5;
+                        sample.p = 1;
+                    }
+                }
+            }
+        }
         auto *end = begin + size;
         for (std::uint64_t i = 0; i < size; ++i)
             begin[i].t = (submitted + i) * 1'000'000 / rate;
@@ -3179,6 +3227,14 @@ void benchmark_throughput(const std::string &scenario,
               << " feed_wall_s=" << seconds(feeding_completed - started)
               << " drain_wall_s=" << seconds(completed - feeding_completed)
               << " max_schedule_late_us=" << maximum_schedule_late_us << std::endl;
+    const auto origin_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        started.time_since_epoch()).count();
+    for (const auto &sample : triggers) {
+        const auto &candidate = sample.candidate;
+        std::cout << "Seed " << candidate.bin_end_us << ' ' << candidate.last_us << ' '
+                  << candidate.centroid_x << ' ' << candidate.centroid_y << ' '
+                  << sample.receipt_ns - origin_ns << ' ' << sample.armed_ns - origin_ns << '\n';
+    }
     if (submitted != count) {
         if (output) throw std::runtime_error("recording benchmark interrupted");
         throw std::runtime_error("throughput benchmark interrupted");
@@ -3389,6 +3445,15 @@ int main(int argc, char **argv)
 {
     try
     {
+        if (argc > 1 && std::string(argv[1]) == "--benchmark-trigger-latency") {
+            if (argc != 5 || (std::string(argv[2]) != "night" && std::string(argv[2]) != "day") ||
+                (std::string(argv[3]) != "quiet" && std::string(argv[3]) != "burst"))
+                throw std::invalid_argument("usage: EBCSyncCapture --benchmark-trigger-latency night|day quiet|burst OUTPUT.h5");
+            std::signal(SIGINT, request_shutdown);
+            std::signal(SIGTERM, request_shutdown);
+            benchmark_throughput(argv[3], argv[4], -1, false, argv[2]);
+            return EXIT_SUCCESS;
+        }
         if (argc > 1 && std::string(argv[1]) == "--benchmark-throughput") {
             constexpr auto usage =
                 "usage: EBCSyncCapture --benchmark-throughput sustained|burst "
