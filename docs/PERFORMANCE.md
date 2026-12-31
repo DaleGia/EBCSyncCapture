@@ -243,3 +243,50 @@ highest sampled science and writer lags were 89.9 and 90.2 ms. This
 demonstrates burst retention for the synthetic schedule. The lag remains
 relevant to real-time detection, and the covered-camera tests run at a
 lower input rate.
+
+## Initial lunar trigger latency
+
+Run the host-paced fixture with a Release build. It exercises the production
+acquisition callback, science worker, trigger selector and asynchronous
+scientific HDF5 writer.
+
+```sh
+python3 offline/benchmark_trigger_latency.py \
+  build/Release/EBCSyncCapture trigger-report
+```
+
+There are eight ON-only injections of 80 events over 395 µs in a 5 × 5 pixel
+patch at different bin phases. The rest of the sensor carries deterministic
+background. Both input rates run for 500 ms. The 1 MEv/s fixture sends 512
+events per callback and the 20 MEv/s burst sends 8,192. The night profile
+keeps its 10 ms bins and the day profile keeps its 2 ms bins.
+
+The report uses the synthetic host schedule as the onset reference. It measures
+onset to the planned bin end, bin end to the callback receipt and callback
+receipt to candidate publication after the scientific window is armed.
+The last interval includes callback handling, queue wait and science work
+before candidate publication. It excludes writer completion and final
+lunar confirmation. The script derives the union of full-sensor recording
+bins from the candidates and independently regenerates all input tuples
+and source indices for exact HDF5 readback. Use `--compare BASELINE_REPORT`
+to check that candidate, lunar result and window tables match a reference run.
+
+Direct pixel lookup during connected-components traversal uses at most 8 MiB
+for the lookup table and retains sparse lookup for larger geometries. It
+preserves the order of seed emission and the original event selection.
+
+| Profile and input | Final onset-to-publication p50 / p95 | Verified selected events per recording |
+| --- | ---: | ---: |
+| Night, 1 MEv/s | 6.18 / 7.99 ms | 500,000 |
+| Day, 1 MEv/s | 1.75 / 2.55 ms | 346,000 |
+| Night, 20 MEv/s burst | 43.79 / 54.83 ms | 10,000,000 |
+| Day, 20 MEv/s burst | 31.29 / 38.97 ms | 6,920,000 |
+
+The quiet results are from one local run per profile. The burst figures are
+medians of the per-run percentiles from three local runs on the same host.
+The night burst median p95 fell from 70.88 to 54.83 ms. The day burst p95
+varied across runs, with no consistent improvement. Every injection armed
+a trigger, all selected events matched, and detector and recording decision
+tables were identical across the compared runs. These measurements describe
+synthetic seed latency. They leave absolute timing and field sensitivity
+unverified.

@@ -396,6 +396,10 @@ private:
                              hot_pixels_ ? &*hot_pixels_ : nullptr);
             width_ = width;
             height_ = height;
+            const auto pixels = static_cast<std::size_t>(width) * height;
+            // Ordinary sensors can use direct lookup with a fixed 8 MiB
+            // ceiling. Larger geometries keep sparse lookup.
+            if (pixels <= 2 * 1024 * 1024) point_slots_.resize(pixels);
         } else if (width != width_ || height != height_) {
             throw std::invalid_argument("sensor geometry changed during detection");
         }
@@ -409,9 +413,20 @@ private:
         have_bin_ = false;
     }
 
+    std::uint32_t point_slot(std::size_t pixel) const {
+        if (!point_slots_.empty()) return point_slots_[pixel];
+        const auto found = sparse_slots_.find(pixel);
+        return found == sparse_slots_.end() ? 0 : found->second;
+    }
+
     void finalize_bin(bool segment_edge_truncated) {
         if (!have_bin_) {
             return;
+        }
+        if (point_slots_.empty()) {
+            sparse_slots_.clear();
+        } else {
+            for (const auto pixel : ordered_pixels_) point_slots_[pixel] = 0;
         }
         points_.clear();
         ordered_pixels_.clear();
@@ -419,9 +434,17 @@ private:
         for (const auto &supported : supported_) {
             const auto key = static_cast<std::size_t>(supported.event.y) * width_ +
                              supported.event.x;
-            auto [entry, inserted] = points_.try_emplace(key);
-            if (inserted) ordered_pixels_.push_back(key);
-            auto &point = entry->second;
+            auto slot = point_slot(key);
+            if (slot == 0) {
+                ordered_pixels_.push_back(key);
+                points_.emplace_back();
+                // Sensor dimensions are uint16_t, so every nonzero slot
+                // fits in uint32_t even for the sparse representation.
+                slot = static_cast<std::uint32_t>(points_.size());
+                if (point_slots_.empty()) sparse_slots_.emplace(key, slot);
+                else point_slots_[key] = slot;
+            }
+            auto &point = points_[slot - 1];
             ++point.count;
             supported.event.polarity ? ++point.on : ++point.off;
             point.first_us = std::min(point.first_us, supported.event.camera_us);
@@ -443,7 +466,7 @@ private:
             }
         }
         for (const auto first_key : ordered_pixels_) {
-            auto &first = points_.at(first_key);
+            auto &first = points_[point_slot(first_key) - 1];
             if (first.visited) continue;
             pending_pixels_.push_back(first_key);
             first.visited = true;
@@ -459,7 +482,7 @@ private:
             while (!pending_pixels_.empty()) {
                 const auto key = pending_pixels_.back();
                 pending_pixels_.pop_back();
-                const auto &point = points_.at(key);
+                const auto &point = points_[point_slot(key) - 1];
                 const auto x = static_cast<int>(key % width_);
                 const auto y = static_cast<int>(key / width_);
                 count += point.count;
@@ -476,9 +499,9 @@ private:
                     const auto ny = y + dy;
                     if (nx < 0 || ny < 0 || nx >= width_ || ny >= height_) continue;
                     const auto neighbour = static_cast<std::size_t>(ny) * width_ + nx;
-                    const auto at = points_.find(neighbour);
-                    if (at != points_.end() && !at->second.visited) {
-                        at->second.visited = true;
+                    const auto slot = point_slot(neighbour);
+                    if (slot != 0 && !points_[slot - 1].visited) {
+                        points_[slot - 1].visited = true;
                         pending_pixels_.push_back(neighbour);
                     }
                 }
@@ -524,7 +547,9 @@ private:
     bool skipping_{false};
     std::optional<std::pair<std::uint64_t, std::int64_t>> rejected_bin_;
     std::vector<Supported> supported_;
-    std::unordered_map<std::size_t, PixelStats> points_;
+    std::vector<PixelStats> points_;
+    std::vector<std::uint32_t> point_slots_;
+    std::unordered_map<std::size_t, std::uint32_t> sparse_slots_;
     std::vector<std::size_t> ordered_pixels_;
     std::vector<std::size_t> pending_pixels_;
     std::vector<std::pair<int, int>> cluster_offsets_;

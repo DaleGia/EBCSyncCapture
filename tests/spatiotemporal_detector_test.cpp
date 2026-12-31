@@ -165,11 +165,15 @@ int main() {
             mask.set(7, 7);
             auto expected = brute_force(events, p, mask);
             require(expected.size() > 5, "reference exercises multiple populated components");
-            for (std::size_t stride : {1, 13, 420}) {
+            for (const auto &[stride, side] : {std::pair{1, 8}, {13, 8}, {420, 8}, {13, 1536}}) {
                 std::vector<Candidate> actual;
-                SpatiotemporalDetector detector(p, [&](const Candidate &c) { actual.push_back(c); }, mask);
+                HotPixelMask input_mask(side, side);
+                input_mask.set(7, 7);
+                SpatiotemporalDetector detector(p, [&](const Candidate &c) { actual.push_back(c); },
+                                                std::move(input_mask));
                 for (std::size_t i = 0, sequence = 0; i < events.size(); i += stride, ++sequence) {
-                    const auto input = block(0, sequence, i, events, i, std::min(i + stride, events.size()));
+                    const auto input = block(0, sequence, i, events, i, std::min(i + stride, events.size()),
+                                             side, side);
                     detector.consume(input);
                     for (std::size_t j = 0; j < input->events().size(); ++j) {
                         const auto &a = input->events()[j], &b = events[i + j];
