@@ -359,3 +359,42 @@ receipt range `[1069360, 2036035)` in one run. The partial file contains the
 known rejected receipt and payload ranges available to the writer at shutdown.
 It marks the remaining tail unknown. Independent replay still supplies the
 expected later windows that did not reach the writer.
+
+### Covered-camera replay at 20 MEv/s
+
+Use `--burst-mev-s 20 --test-interruption --test-disk-full` with the same
+margin benchmark. The replay time-compresses five million measured background
+events into 250 ms. It keeps the native spatial and polarity distribution and
+adds the known flash events. The tested fixture peaked at 32,501 events in an
+aligned millisecond. At the production queue limit, the control, 260 ms stall,
+and 950 ms stall each preserved all 6,421,508 selected events and their source
+indices. The check found no software pool or science queue drops. It also
+reported lunar confirmation history evictions during the burst. The separate
+unfiltered acquisition history and the recorded window selection remained
+complete in these tests.
+
+With the reduced writer queue, the partial HDF5 preserved 263,502 exact events
+and the independent window journal identified all 6,421,508 intended events
+in the original replay. Under disk-full pressure on a private 4 MiB filesystem,
+403,209 indexed events in the partial HDF5 matched the independent replay.
+The separate journal still identified the complete requested selection.
+Killing the fixture process after its first window was journaled preserved
+the 263,502-event selection for that window and left the tail explicitly unknown.
+
+### Combined recording rehearsal
+
+Use `offline/validate_combined_endurance.py APP EBC_STORAGE_BENCH RESULTS` on
+an idle camera. It runs bounded 24.5-second acquisitions in Locked mode with
+RAW open across four HDF5 re-arms. It reopens each published HDF5 during capture
+and compares every selected event with independently decoded RAW after
+shutdown. It records output size, resident memory and software drop counters.
+The selected-window fixture uses a deliberately permissive detector for covered
+sensor data.
+
+Two covered IMX636 trials reopened eight HDF5 recordings during capture.
+13,527,394 source-indexed HDF5 events matched 25,944,947 independently decoded
+RAW events. Peak resident memory was 698 MiB, capture storage peaked at
+141 MB and no software queue or ring rejects were reported. Hardware bias
+readback matched before and after the tests. This rehearsal exercises the
+combined recording lifecycle. The separate 12-hour endurance result used
+native RAW rotation.

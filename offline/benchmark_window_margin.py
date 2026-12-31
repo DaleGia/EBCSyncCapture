@@ -5,12 +5,14 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 
 import h5py
 import numpy as np
 
 from benchmark_combined_capture import fields, limit_output
 from scientific import ScientificRecording
+from window_audit import load_window_audit, replay_window_mask, unknown_window_spans
 
 
 HEADER = (b"% camera_integrator_name Prophesee\n"
@@ -48,9 +50,9 @@ def chunks(file):
         assert offset == len(packed)
 
 
-def make_fixture(source):
+def make_fixture(source, burst_events=BURST_EVENTS):
     before = np.searchsorted(source[:, 0], BURST_BEGIN)
-    after = before + BURST_EVENTS
+    after = before + burst_events
     if after >= len(source):
         raise ValueError("more decoded background is needed for the burst")
     last = np.searchsorted(source[:, 0], source[after, 0] + 1_150_000)
@@ -117,9 +119,9 @@ def run_case(app, root, results, label, events, baseline, overload_ms):
     encode(fixture, events[:offered])
     path = root / "selected.h5"
     fault = label == "writer-overload"
-    command = [app, "--benchmark-window-margin", fixture, path, str(stall)]
-    if fault:
-        command.append(str(FAULT_COMMAND_LIMIT))
+    journal_path = results / f"{label}.windows.jsonl"
+    command = [app, "--benchmark-window-margin", fixture, path, str(stall),
+               str(FAULT_COMMAND_LIMIT if fault else 0), journal_path]
     log = results / f"{label}.log"
     with log.open("w") as output:
         process = subprocess.run(command, stdout=output, stderr=subprocess.STDOUT, timeout=45,
@@ -183,7 +185,7 @@ def run_case(app, root, results, label, events, baseline, overload_ms):
         windows = file["detections/windows"][:]
         missing_rows = file["detections/missing_coverage"][:]
         if not fault:
-            assert all(np.any((candidates[:, 1] >= onset) & (candidates[:, 1] < onset + 400) &
+            assert all(np.any((candidates[:, 1] >= onset) & (candidates[:, 1] < (onset // BIN_US + 1) * BIN_US) &
                               (np.abs(candidates[:, 2] - 914) <= 2) & (np.abs(candidates[:, 3] - 605) <= 2))
                        for onset in ONSETS), (label, candidates)
             expected = requested.copy()
@@ -202,7 +204,17 @@ def run_case(app, root, results, label, events, baseline, overload_ms):
         else:
             assert missing and metrics["scientific_rejected_commands"] > 0
 
-    result = {"offered_events": offered, "exact_selected_events": int(recorded.sum()),
+    journal = load_window_audit(journal_path)
+    assert journal["closed"] and journal["tail_known"]
+    np.testing.assert_array_equal(replay_window_mask(events[:, 0], journal, 0), requested)
+    available = np.flatnonzero(replay_window_mask(events[:offered, 0], journal, 0, available_only=True))
+    if not fault:
+        np.testing.assert_array_equal(available, np.flatnonzero(recorded))
+    unknown = unknown_window_spans(journal, 0, [(int(events[0, 0]), int(events[offered - 1, 0]) + 1)])
+    assert bool(unknown) == (cut is not None)
+    result = {"journal": journal, "journal_recoverable_events": len(available),
+              "journal_unknown_camera_spans": unknown,
+              "offered_events": offered, "exact_selected_events": int(recorded.sum()),
               "missing_requested_events": sum(last - first for first, last in (row["source"] for row in missing)),
               "missing_reference_ranges": missing, "window_rows": windows.tolist(),
               "hdf5_missing_coverage": missing_rows.tolist(), "file_complete": not fault,
@@ -215,6 +227,82 @@ def run_case(app, root, results, label, events, baseline, overload_ms):
     return requested
 
 
+def interrupted_run(app, root, results, events, baseline):
+    fixture = root / "interrupt.raw"
+    encode(fixture, events)
+    journal_path = results / "interrupted.windows.jsonl"
+    command = [app, "--benchmark-window-margin", fixture, root / "interrupted.h5", "0", "0", journal_path]
+    with (results / "interrupted.log").open("w") as output:
+        worker = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT, preexec_fn=limit_output)
+        try:
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline and worker.poll() is None:
+                if journal_path.is_file() and journal_path.stat().st_size > 128:
+                    if load_window_audit(journal_path)["windows"]:
+                        break
+                time.sleep(0.01)
+            else:
+                raise RuntimeError("the interrupt fixture never journaled a completed window")
+        finally:
+            if worker.poll() is None:
+                worker.kill()
+            worker.wait(timeout=10)
+    journal = load_window_audit(journal_path)
+    prefix = replay_window_mask(events[:, 0], journal, 0)
+    assert not journal["closed"] and not journal["tail_known"]
+    assert np.any(prefix) and not np.any(prefix & ~baseline) and np.any(baseline & ~prefix)
+    (results / "interrupted.json").write_text(json.dumps({
+        "recoverable_prefix_events": int(prefix.sum()),
+        "unresolved_reference_events": int((baseline & ~prefix).sum()),
+        "journal": journal,
+    }, indent=2) + "\n")
+    print(f"interrupted | {prefix.sum():,} events selected by surviving journal | tail unknown", flush=True)
+
+
+def disk_full_run(app, root, results, events, baseline):
+    fixture = root / "disk-full.raw"
+    encode(fixture, events)
+    journal_path = results / "disk-full.windows.jsonl"
+    copied_partial = root / "disk-full.partial"
+    helper = root / "private-volume-test"
+    helper.write_text("""#!/bin/bash
+set -euo pipefail
+target="$1/selected.h5"
+status=0
+"$2" --benchmark-window-margin "$3" "$target" 0 0 "$4" || status=$?
+[[ $status == 1 && ! -e $target && -f $target.partial ]]
+cp -- "$target.partial" "$5"
+""")
+    helper.chmod(0o755)
+    wrapper = Path(__file__).resolve().parent.parent / "scripts/test_recording_enospc.sh"
+    log = results / "disk-full.log"
+    with log.open("w") as output:
+        process = subprocess.run(["bash", wrapper, helper, app, fixture, journal_path, copied_partial],
+                                 stdout=output, stderr=subprocess.STDOUT, timeout=45)
+    if process.returncode == 77:
+        print("disk-full | skipped because private mount namespaces are unavailable", flush=True)
+        return
+    assert process.returncode == 0 and "insufficient free space" in log.read_text(), log
+    journal = load_window_audit(journal_path)
+    assert journal["tail_known"]
+    np.testing.assert_array_equal(replay_window_mask(events[:, 0], journal, 0), baseline)
+    recovered = 0
+    with h5py.File(copied_partial) as file:
+        assert file.attrs["complete"] == b"no"
+        last = 0
+        for ids, rows in chunks(file):
+            if len(ids):
+                assert ids[0] >= last and np.all(np.diff(ids) > 0) and np.all(baseline[ids])
+                np.testing.assert_array_equal(rows, events[ids])
+                last = ids[-1] + 1
+                recovered += len(ids)
+    result = {"exact_hdf5_events": recovered, "journal_recoverable_events": int(baseline.sum()),
+              "journal": journal}
+    (results / "disk-full.json").write_text(json.dumps(result, indent=2) + "\n")
+    print(f"disk-full | {recovered:,} exact partial HDF5 events | "
+          f"{baseline.sum():,} events selected by the separate journal", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("app", type=Path)
@@ -223,6 +311,9 @@ def main():
     parser.add_argument("results", type=Path)
     parser.add_argument("--overload-ms", type=int, default=TESTS["writer-overload"][0],
                         help="fatal-stall probe duration, default 950 ms")
+    parser.add_argument("--burst-mev-s", type=int, choices=(16, 20), default=16)
+    parser.add_argument("--test-interruption", action="store_true")
+    parser.add_argument("--test-disk-full", action="store_true")
     args = parser.parse_args()
     if not 1 <= args.overload_ms <= 2000:
         parser.error("--overload-ms must be in 1..2000")
@@ -241,7 +332,7 @@ def main():
             background = np.concatenate([rows for _, rows in chunks(file)])
         extracted.unlink()
         background[:, 0] += 10_000 - background[0, 0]
-        fixture = make_fixture(background)
+        fixture = make_fixture(background, args.burst_mev_s * (BURST_END - BURST_BEGIN))
         digest = hashlib.sha256()
         with raw.open("rb") as stream:
             for block in iter(lambda: stream.read(1 << 20), b""):
@@ -262,6 +353,10 @@ def main():
             selected = run_case(app, root, args.results, label, fixture, baseline, args.overload_ms)
             if label == "burst":
                 baseline = selected
+        if args.test_interruption:
+            interrupted_run(app, root, args.results, fixture, baseline)
+        if args.test_disk_full:
+            disk_full_run(app, root, args.results, fixture, baseline)
 
 
 if __name__ == "__main__":
