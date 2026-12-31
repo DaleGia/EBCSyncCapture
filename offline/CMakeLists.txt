@@ -15,6 +15,8 @@ enable_testing()
 add_test(NAME native COMMAND core_test)
 add_test(NAME raw_timing_audit COMMAND "${Python_EXECUTABLE}" -B
     "${CMAKE_CURRENT_SOURCE_DIR}/test_raw_timing.py")
+add_test(NAME recovery_acceptance COMMAND "${Python_EXECUTABLE}" -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/test_recovery_acceptance.py")
 add_test(NAME pipeline COMMAND "${Python_EXECUTABLE}" -B test_pipeline.py WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 set_tests_properties(pipeline PROPERTIES ENVIRONMENT "PYTHONPATH=$<TARGET_FILE_DIR:ebc_native>;MPLBACKEND=Agg")
 

@@ -240,3 +240,27 @@ measurement. The covered setup did not establish a repeatable local
 response for both polarities or a defensible settling time. No calibration
 was installed and the camera remained in Manual. Stable controlled
 illumination is needed to qualify the physical response.
+
+## Sweep evidence screening
+
+Run `python3 offline/qualify_bias_sweeps.py LOG...` with a forward and
+reverse sweep for each contrast polarity. It checks serial and original bias
+identity, requested settings against readback, bracketed baseline drift,
+repeatable response direction, late settling bins, spatial concentration
+and complete restoration. It emits a JSON assessment without accessing the
+camera or installing calibration.
+
+The default screening heuristics require measured response and settling
+agreement within the documented 10% tolerance rules and limit the busiest
+grid cell to half the events. These settings are conservative for a
+controlled flat-field scene and can be adjusted explicitly. A passing
+assessment qualifies the measurement for live acceptance. The controller
+still needs to demonstrate tracking within ±10% on reachable targets,
+inhibit during pointing and transients, and restore the verified bias
+map at shutdown.
+
+The bounded offline rehearsal accepted stable synthetic evidence and
+rejected inconsistent directions and failed restoration. The four earlier
+covered-camera sweeps failed the screening, including sign changes,
+unstable settling and concentrated OFF activity. No camera bias writes
+were used for the rehearsal.
