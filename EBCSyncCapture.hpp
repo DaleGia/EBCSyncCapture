@@ -71,7 +71,8 @@ public:
              bool validationReconnect = false, bool validationPps = false,
              std::optional<std::chrono::milliseconds> rawGap = std::nullopt,
              ebc::desktop::RunControls run_controls = {},
-             const std::optional<std::filesystem::path> &validation_camera_raw = std::nullopt);
+             const std::optional<std::filesystem::path> &validation_camera_raw = std::nullopt,
+             const std::optional<std::filesystem::path> &recovery_audit = std::nullopt);
 
 private:
     // Metavision::Camera cam; // create the camera

@@ -341,3 +341,25 @@ The ledger can be absent on older files, after abrupt power loss or when
 storage cannot accept the audit. It accounts for queued or rejected work the
 writer can identify. An independent RAW reference is still needed to identify
 later desired windows and recover original event tuples.
+
+### Independent window recovery journal
+
+Pass `--recovery-audit PATH.jsonl` with a new path to journal detection
+window endpoints independently of HDF5. The journal covers the acquisition
+stream across recording start, stop and rearm. It includes camera segments,
+available window endpoints and detector gap ranges. Use a separate filesystem
+from HDF5 if the journal must survive a full recording disk. Retain simultaneous
+RAW and its timing metadata as the event source for recovery.
+
+The writer syncs each journal record on a separate thread with bounded queue
+and file limits. A missing orderly footer leaves the remaining tail unknown.
+A complete footer describes the journaled software coverage. Camera transport
+loss remains unknown where the hardware provides no loss counter.
+
+Load the journal with `offline.window_audit.load_window_audit`. Use
+`replay_window_mask` with the independently decoded camera timestamps of each
+timing segment to select the union of journaled windows. Retain the source
+indices from the independent RAW audit alongside the selected events.
+`unknown_window_spans` reports requested time outside the supplied verified
+RAW intervals. Supply only intervals independently known to have continuous
+coverage. A silent sensor interval by itself does not establish coverage.

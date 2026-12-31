@@ -59,6 +59,7 @@
 #include "profiles/live_profiles.hpp"
 #include "recording/scientific_async_writer.hpp"
 #include "recording/raw_validation.hpp"
+#include "recording/window_audit.hpp"
 
 namespace {
 
@@ -98,6 +99,7 @@ struct ApplicationOptions {
     bool validation_pps{false};
     std::optional<std::filesystem::path> validation_replay;
     std::optional<std::filesystem::path> validation_camera_raw;
+    std::optional<std::filesystem::path> recovery_audit;
     bool use_recording_settings{false};
     std::optional<std::filesystem::path> bias_calibration;
     std::optional<std::filesystem::path> pid_log;
@@ -150,6 +152,12 @@ ApplicationOptions parse_options(int argc, char **argv) {
         if (argument == "--validation-replay-fault") {
             if (options.validation_replay_fault) throw std::invalid_argument("duplicate --validation-replay-fault");
             options.validation_replay_fault = true;
+            continue;
+        }
+        if (argument == "--recovery-audit") {
+            if (options.recovery_audit || index + 1 >= argc)
+                throw std::invalid_argument("--recovery-audit requires one new output path");
+            options.recovery_audit = std::filesystem::absolute(argv[++index]);
             continue;
         }
         if (argument == "--validation-camera-raw") {
@@ -366,6 +374,8 @@ ApplicationOptions parse_options(int argc, char **argv) {
          !std::filesystem::is_regular_file(*options.validation_camera_raw) ||
          std::filesystem::file_size(*options.validation_camera_raw) > (16ULL << 20)))
         throw std::invalid_argument("--validation-camera-raw requires a RAW file up to 16 MiB, Manual bias and bounded auto-exit");
+    if (options.validation_replay && options.recovery_audit)
+        throw std::invalid_argument("--recovery-audit is not available in the PID-only replay fixture");
     if (options.validation_replay_fault && !options.validation_replay)
         throw std::invalid_argument("--validation-replay-fault requires --validation-replay");
     if (options.validation_replay &&
@@ -482,13 +492,15 @@ public:
                        observation_audit_sink,
                    ebc::profiles::LiveProfiles &profiles,
                    std::function<void(const ebc::recording::ProfileRevision &)> profile_audit_sink,
-                   bool measure_work = false, TriggerObserver trigger_observer = {})
+                   bool measure_work = false, TriggerObserver trigger_observer = {},
+                   const std::optional<std::filesystem::path> &recovery_audit = {})
         : frame_generator_(frame_generator), preview_enabled_(preview_enabled),
           pool_(event_pool_bytes, events_per_slot),
           preview_queue_(preview_queue_blocks, preview_queue_bytes),
           science_queue_(science_queue_blocks, science_queue_bytes),
           ring_(required_history_us, ring_bytes),
-          scientific_continuous_(scientific_continuous), detection_enabled_(detection_enabled),
+          scientific_continuous_(scientific_continuous),
+          detection_enabled_(detection_enabled || recovery_audit.has_value()),
           width_(width), height_(height), scientific_metadata_(scientific_metadata),
           performance_config_(performance),
           overload_policy_(performance.policy),
@@ -501,13 +513,14 @@ public:
           measure_work_(measure_work), trigger_observer_(std::move(trigger_observer)),
           writer_queue_commands_(validation_stalls.writer_command_limit
               ? validation_stalls.writer_command_limit : default_writer_queue_commands),
+          window_audit_(recovery_audit ? std::make_unique<ebc::recording::WindowAudit>(*recovery_audit) : nullptr),
           scientific_writer_(scientific_output
                                  ? std::make_shared<Writer>(
                                        *scientific_output, width, height, writer_queue_commands_,
                                        writer_queue_bytes, hdf5_compression,
                                        std::move(scientific_metadata), validation_stalls.writer)
                                  : nullptr),
-          science_pipeline_((detection_enabled ||
+          science_pipeline_((detection_enabled_ ||
                              (scientific_writer_ && !scientific_continuous_))
                                 ? make_science_pipeline()
                                 : nullptr),
@@ -734,6 +747,7 @@ public:
     }
 
     void abort_scientific(const std::string &reason) {
+        audit_input_interrupted_.store(true);
         std::lock_guard<std::mutex> guard(scientific_mutex_);
         scientific_transport_error_ = reason;
         if (scientific_request_) {
@@ -1188,7 +1202,7 @@ private:
             throw std::runtime_error("scientific writer rejected the final timing segment");
     }
 
-    void finish_scientific(bool shutdown) {
+    void finish_scientific(bool shutdown, bool preserve_pipeline = false) {
         if (!scientific_writer_) {
             if (shutdown) finish_pipeline();
             return;
@@ -1201,7 +1215,7 @@ private:
             pps_writer_segment_ = std::numeric_limits<std::uint64_t>::max();
         }
         try {
-            finish_pipeline();
+            if (!preserve_pipeline) finish_pipeline();
         } catch (const std::exception &error) {
             scientific_writer_->abort(error.what());
             record_processing_error(error);
@@ -1229,8 +1243,10 @@ private:
         have_direct_writer_segment_ = false;
         fallback_active_.store(false);
         applying_realtime_skip_ = false;
-        science_pipeline_ = detection_enabled_ ? make_science_pipeline() : nullptr;
-        publish_pipeline();
+        if (!preserve_pipeline) {
+            science_pipeline_ = detection_enabled_ ? make_science_pipeline() : nullptr;
+            publish_pipeline();
+        }
     }
 
     void update_scientific_completion(std::pair<WriterMetrics, std::string> result) {
@@ -1267,8 +1283,9 @@ private:
             if (!stopped_.load() && scientific_request_ && reached(scientific_request_->boundary))
                 request = std::exchange(scientific_request_, std::nullopt);
         }
-        if (stop_requested || (!stopped_.load() && scientific_writer_ && scientific_writer_->failed()))
-            finish_scientific(false);
+        const bool writer_failed = !stopped_.load() && scientific_writer_ && scientific_writer_->failed();
+        if (stop_requested || writer_failed)
+            finish_scientific(false, writer_failed && !stop_requested && window_audit_ && !fallback_active_.load());
         if (!request) return;
         try {
             starting_profile_ = profiles_.active();
@@ -1370,7 +1387,7 @@ private:
                     const bool continuous = scientific_continuous_ || fallback_active_.load();
                     const bool queued = continuous ? scientific_writer_->try_block(block, true) :
                         scientific_writer_->try_system_receipt(block);
-                    if (!queued) throw std::runtime_error("scientific writer rejected the event block or timing receipt: " +
+                    if (!queued && !window_audit_) throw std::runtime_error("scientific writer rejected the event block or timing receipt: " +
                                                           scientific_writer_->error());
                 }
                 processed_events_ += block->events().size();
@@ -1388,9 +1405,23 @@ private:
         try {
             if (scientific_close_.valid()) update_scientific_completion(scientific_close_.get());
             finish_scientific(true);
+            if (window_audit_) {
+                audit_window_record({{"record", "end"}, {"processed_events", processed_events_},
+                    {"coverage_known", input_losses() == 0 && processing_failures_.load() == 0 &&
+                        skipped_detection_bins_.load() == 0 && !audit_input_interrupted_.load() &&
+                        !shutdown_requested}});
+                if (!window_audit_->close()) record_processing_error(std::runtime_error("window audit incomplete"));
+            }
         } catch (const std::exception &error) {
             record_processing_error(error);
             last_scientific_failed_ = true;
+        }
+    }
+
+    void audit_window_record(nlohmann::json record) {
+        if (!window_audit_->append(record.dump()) && !audit_failure_reported_) {
+            audit_failure_reported_ = true;
+            std::cerr << "Window audit incomplete\n";
         }
     }
 
@@ -1416,13 +1447,20 @@ private:
                 if (trigger_observer_ && !candidate.segment_edge_truncated)
                     trigger_observer_(candidate, trigger_block_receipt_ns_, monotonic_now_ns());
                 if (has_scientific_writer() &&
-                    !scientific_writer_->try_candidate(candidate)) {
+                    !scientific_writer_->try_candidate(candidate) && !window_audit_) {
                     throw std::runtime_error(
                         "scientific writer rejected a detection candidate: " +
                         scientific_writer_->error());
                 }
             },
             [this](ebc::recording::MaterializedTriggerWindow &&window) {
+                if (window_audit_) {
+                    audit_window_record({{"record", "window"}, {"segment", window.segment},
+                        {"begin_camera_us", window.begin_camera_us},
+                        {"end_camera_us", window.end_camera_us_exclusive},
+                        {"available_end_camera_us", window.available_end_camera_us_exclusive},
+                        {"coverage_known", window.software_coverage_complete}});
+                }
                 if (!has_scientific_writer()) {
                     return;
                 }
@@ -1430,7 +1468,7 @@ private:
                     scientific_continuous_
                         ? scientific_writer_->try_window_metadata(std::move(window))
                         : scientific_writer_->try_window(std::move(window));
-                if (!accepted) {
+                if (!accepted && !window_audit_) {
                     throw std::runtime_error(
                         "scientific writer rejected a trigger window: " +
                         scientific_writer_->error());
@@ -1470,6 +1508,8 @@ private:
                 if (has_scientific_writer() && !scientific_writer_->try_meteor_track(track))
                     throw std::runtime_error("scientific writer rejected meteor fit history");
             }, [this](const ebc::performance::DetectionGap &gap) {
+                if (window_audit_) audit_window_record({{"record", "detection_gap"}, {"segment", gap.segment},
+                    {"begin_camera_us", gap.begin_us}, {"end_camera_us", gap.end_us}});
                 std::cerr << "Detection coverage gap segment=" << gap.segment
                           << " begin_camera_us=" << gap.begin_us << " end_camera_us=" << gap.end_us
                           << " first_source=" << gap.first_source << " end_source=" << gap.end_source
@@ -1607,6 +1647,9 @@ private:
     const TriggerObserver trigger_observer_;
     std::int64_t trigger_block_receipt_ns_{0};
     const std::size_t writer_queue_commands_;
+    std::unique_ptr<ebc::recording::WindowAudit> window_audit_;
+    bool audit_failure_reported_{false};
+    std::atomic<bool> audit_input_interrupted_{false};
     std::shared_ptr<Writer> scientific_writer_;
     std::shared_ptr<ebc::processing::LiveSciencePipeline> science_pipeline_;
     std::shared_ptr<ebc::processing::LiveSciencePipeline> published_pipeline_;
@@ -1716,7 +1759,8 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
                          bool validationReconnect, bool validationPps,
                          std::optional<std::chrono::milliseconds> rawGap,
                          ebc::desktop::RunControls run_controls,
-                         const std::optional<std::filesystem::path> &validation_camera_raw)
+                         const std::optional<std::filesystem::path> &validation_camera_raw,
+                         const std::optional<std::filesystem::path> &recovery_audit)
 {
     this->observingMetadata = std::move(observingMetadata);
     this->rawReserveBytes = rawReserveBytes;
@@ -1810,7 +1854,7 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
             settings.error = std::string("Saved profile: ") + error.what();
         }
     }
-    const bool detectionEnabled = startDetection || (scientificOutput && !continuousHdf5);
+    const bool detectionEnabled = startDetection || recovery_audit || (scientificOutput && !continuousHdf5);
     ebc::profiles::LiveProfiles profiles(initial, width, height, history);
     controls.profiles = &profiles;
     controls.width = width;
@@ -1861,7 +1905,7 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
             this->detectionConfiguration = revision.json;
             if (this->rawWriter && this->recordingAudit)
                 this->recordingAudit->try_profile_revision(revision);
-        });
+        }, false, {}, recovery_audit);
     controls.triggered_hdf5 = scientificOutput ? !continuousHdf5 : settings.triggered_hdf5;
     auto hdf5_sequence = std::uint64_t{0};
     controls.toggle_hdf5 = [this, &live_processing, &hdf5_sequence] {
@@ -3254,7 +3298,8 @@ void benchmark_throughput(const std::string &scenario,
 void benchmark_window_margin(const std::filesystem::path &input,
                              const std::filesystem::path &output,
                              std::chrono::milliseconds writer_stall,
-                             std::size_t writer_command_limit) {
+                             std::size_t writer_command_limit,
+                             const std::optional<std::filesystem::path> &recovery_audit) {
     using Clock = std::chrono::steady_clock;
     if (!std::filesystem::is_regular_file(input) || std::filesystem::file_size(input) > (96ULL << 20))
         throw std::invalid_argument("window-margin replay requires a RAW file up to 96 MiB");
@@ -3284,7 +3329,7 @@ void benchmark_window_margin(const std::filesystem::path &input,
         "{}", ebc::profiles::to_json(profiles.initial()).dump(),
         R"({"event_source":"paced margin fixture EVT3","recording_mode":"triggered_unfiltered","absolute_utc":"unavailable"})"};
     LiveProcessing science(width, height, frames, preview, true, output, false, -1,
-        {}, stalls, nullptr, metadata, {}, {}, {}, profiles, {}, true);
+        {}, stalls, nullptr, metadata, {}, {}, {}, profiles, {}, true, {}, recovery_audit);
 
     std::vector<Metavision::EventCD> batch;
     batch.reserve(callback_events);
@@ -3548,20 +3593,22 @@ int main(int argc, char **argv)
     {
         if (argc > 1 && std::string(argv[1]) == "--benchmark-window-margin") {
             constexpr auto usage =
-                "usage: EBCSyncCapture --benchmark-window-margin INPUT.raw OUTPUT.h5 STALL_MS [COMMAND_LIMIT]";
-            if (argc != 5 && argc != 6) throw std::invalid_argument(usage);
+                "usage: EBCSyncCapture --benchmark-window-margin INPUT.raw OUTPUT.h5 STALL_MS [COMMAND_LIMIT [AUDIT.jsonl]]";
+            if (argc < 5 || argc > 7) throw std::invalid_argument(usage);
             const auto number = [usage](const std::string &value) {
                 if (value.empty() || value.size() > 4 || value.find_first_not_of("0123456789") != std::string::npos)
                     throw std::invalid_argument(usage);
                 return std::stoi(value);
             };
             const auto stall = number(argv[4]);
-            const auto limit = argc == 6 ? number(argv[5]) : 0;
-            if (stall > 2000 || (argc == 6 && (limit < 1 || limit > 4096)))
+            const auto limit = argc >= 6 ? number(argv[5]) : 0;
+            if (stall > 2000 || limit > 4096)
                 throw std::invalid_argument(usage);
             std::signal(SIGINT, request_shutdown);
             std::signal(SIGTERM, request_shutdown);
-            benchmark_window_margin(argv[2], argv[3], std::chrono::milliseconds(stall), limit);
+            std::optional<std::filesystem::path> audit;
+            if (argc == 7) audit = argv[6];
+            benchmark_window_margin(argv[2], argv[3], std::chrono::milliseconds(stall), limit, audit);
             return EXIT_SUCCESS;
         }
         if (argc > 1 && std::string(argv[1]) == "--benchmark-trigger-latency") {
@@ -3628,7 +3675,7 @@ int main(int argc, char **argv)
                         options.validation_stalls, options.bias_calibration, options.bias_mode, options.pid_log,
                         std::move(settings), options.validation_ui_delay_ms, options.pps_epoch_fifo, options.validation_hdf5_cycle,
                         options.validation_reconnect, options.validation_pps, options.raw_gap, std::move(run_controls),
-                        options.validation_camera_raw);
+                        options.validation_camera_raw, options.recovery_audit);
         return EXIT_SUCCESS;
     }
     catch (const std::exception &error)
