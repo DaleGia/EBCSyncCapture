@@ -186,8 +186,8 @@ ApplicationOptions parse_options(int argc, char **argv) {
             if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos)
                 throw std::invalid_argument("HDF5 cycle interval must be an integer");
             const auto interval = std::stoll(value);
-            if (interval < 400 || interval > 3000)
-                throw std::invalid_argument("HDF5 cycle interval must be between 400 and 3000 ms");
+            if (interval < 400 || interval > 12000)
+                throw std::invalid_argument("HDF5 cycle interval must be between 400 and 12000 ms");
             options.validation_hdf5_cycle = std::chrono::milliseconds(interval);
             continue;
         }
@@ -395,8 +395,8 @@ ApplicationOptions parse_options(int argc, char **argv) {
         throw std::invalid_argument("reconnect validation requires RAW, HDF5 and an auto-exit of 5–30 seconds");
     if (options.validation_hdf5_cycle.count() &&
         (!options.raw_recording_root || options.raw_cycle.count() || options.scientific_hdf5 ||
-         options.auto_exit.count() < 2500 || options.auto_exit.count() > 30000))
-        throw std::invalid_argument("HDF5 cycling requires simultaneous RAW and a bounded auto-exit");
+         options.auto_exit.count() < 2500 || options.auto_exit.count() > 120000))
+        throw std::invalid_argument("HDF5 cycling requires simultaneous RAW and an auto-exit of 2.5–120 seconds");
     if (options.raw_cycle.count() && (!options.raw_recording_root || options.auto_exit.count() == 0))
         throw std::invalid_argument("RAW cycling requires --raw-recording-root and --auto-exit-ms");
     if (options.raw_gap && !options.raw_cycle.count())
@@ -513,6 +513,7 @@ public:
           measure_work_(measure_work), trigger_observer_(std::move(trigger_observer)),
           writer_queue_commands_(validation_stalls.writer_command_limit
               ? validation_stalls.writer_command_limit : default_writer_queue_commands),
+          validation_lunar_history_limit_(validation_stalls.lunar_history_event_limit),
           window_audit_(recovery_audit ? std::make_unique<ebc::recording::WindowAudit>(*recovery_audit) : nullptr),
           scientific_writer_(scientific_output
                                  ? std::make_shared<Writer>(
@@ -1441,6 +1442,8 @@ private:
     std::shared_ptr<ebc::processing::LiveSciencePipeline>
     make_science_pipeline() {
         const auto profile = profiles_.active().value_or(profiles_.initial());
+        auto lunar = ebc::profiles::lunar_confirmation(profile);
+        if (lunar && validation_lunar_history_limit_) lunar->maximum_history_events = validation_lunar_history_limit_;
         return std::make_shared<ebc::processing::LiveSciencePipeline>(
             required_history_us, ring_bytes, profile.detector, profile.pre_trigger_us, profile.post_trigger_us,
             [this](std::uint64_t, const ebc::detection::Candidate &candidate) {
@@ -1497,12 +1500,15 @@ private:
                         scientific_writer_->error());
                 }
             }, [this](auto segment, auto boundary, auto source, auto event_time, auto serialized_end) {
-                return profiles_.apply_at(segment, boundary, source, event_time, serialized_end,
+                auto settings = profiles_.apply_at(segment, boundary, source, event_time, serialized_end,
                     [this](ebc::recording::ProfileRevision revision) {
                         if (profile_audit_sink_) profile_audit_sink_(revision);
                         if (has_scientific_writer() && !scientific_writer_->try_profile_revision(std::move(revision)))
                             throw std::runtime_error("scientific writer rejected detection configuration history");
                     });
+                if (settings && settings->lunar && validation_lunar_history_limit_)
+                    settings->lunar->maximum_history_events = validation_lunar_history_limit_;
+                return settings;
             }, profile.kind == ebc::profiles::ObservationKind::Meteor,
             [this](const ebc::detection::MeteorTrack &track) {
                 if (has_scientific_writer() && !scientific_writer_->try_meteor_track(track))
@@ -1516,7 +1522,7 @@ private:
                           << " skipped_bins=" << gap.bins << '\n';
                 if (has_scientific_writer() && !scientific_writer_->try_detection_gap(gap))
                     throw std::runtime_error("scientific writer rejected a detection coverage gap");
-            }, ebc::profiles::lunar_confirmation(profile), [this](const auto &flash) {
+            }, std::move(lunar), [this](const auto &flash) {
                 if (has_scientific_writer() && !scientific_writer_->try_lunar_flash(flash))
                     throw std::runtime_error("scientific writer rejected lunar confirmation");
             }, measure_work_);
@@ -1647,6 +1653,7 @@ private:
     const TriggerObserver trigger_observer_;
     std::int64_t trigger_block_receipt_ns_{0};
     const std::size_t writer_queue_commands_;
+    const std::size_t validation_lunar_history_limit_;
     std::unique_ptr<ebc::recording::WindowAudit> window_audit_;
     bool audit_failure_reported_{false};
     std::atomic<bool> audit_input_interrupted_{false};
@@ -3299,7 +3306,8 @@ void benchmark_window_margin(const std::filesystem::path &input,
                              const std::filesystem::path &output,
                              std::chrono::milliseconds writer_stall,
                              std::size_t writer_command_limit,
-                             const std::optional<std::filesystem::path> &recovery_audit) {
+                             const std::optional<std::filesystem::path> &recovery_audit,
+                             bool reference_lunar_history) {
     using Clock = std::chrono::steady_clock;
     if (!std::filesystem::is_regular_file(input) || std::filesystem::file_size(input) > (96ULL << 20))
         throw std::invalid_argument("window-margin replay requires a RAW file up to 96 MiB");
@@ -3325,6 +3333,7 @@ void benchmark_window_margin(const std::filesystem::path &input,
     ebc::performance::ValidationStalls stalls;
     stalls.writer = writer_stall;
     stalls.writer_command_limit = writer_command_limit;
+    if (reference_lunar_history) stalls.lunar_history_event_limit = 8'000'000;
     const ebc::recording::ScientificWriterInitialMetadata metadata{
         "{}", ebc::profiles::to_json(profiles.initial()).dump(),
         R"({"event_source":"paced margin fixture EVT3","recording_mode":"triggered_unfiltered","absolute_utc":"unavailable"})"};
@@ -3593,8 +3602,10 @@ int main(int argc, char **argv)
     {
         if (argc > 1 && std::string(argv[1]) == "--benchmark-window-margin") {
             constexpr auto usage =
-                "usage: EBCSyncCapture --benchmark-window-margin INPUT.raw OUTPUT.h5 STALL_MS [COMMAND_LIMIT [AUDIT.jsonl]]";
-            if (argc < 5 || argc > 7) throw std::invalid_argument(usage);
+                "usage: EBCSyncCapture --benchmark-window-margin INPUT.raw OUTPUT.h5 STALL_MS "
+                "[COMMAND_LIMIT [AUDIT.jsonl [--reference-lunar-history]]]";
+            if (argc < 5 || argc > 8 || (argc == 8 && std::string(argv[7]) != "--reference-lunar-history"))
+                throw std::invalid_argument(usage);
             const auto number = [usage](const std::string &value) {
                 if (value.empty() || value.size() > 4 || value.find_first_not_of("0123456789") != std::string::npos)
                     throw std::invalid_argument(usage);
@@ -3607,8 +3618,8 @@ int main(int argc, char **argv)
             std::signal(SIGINT, request_shutdown);
             std::signal(SIGTERM, request_shutdown);
             std::optional<std::filesystem::path> audit;
-            if (argc == 7) audit = argv[6];
-            benchmark_window_margin(argv[2], argv[3], std::chrono::milliseconds(stall), limit, audit);
+            if (argc >= 7) audit = argv[6];
+            benchmark_window_margin(argv[2], argv[3], std::chrono::milliseconds(stall), limit, audit, argc == 8);
             return EXIT_SUCCESS;
         }
         if (argc > 1 && std::string(argv[1]) == "--benchmark-trigger-latency") {

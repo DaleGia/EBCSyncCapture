@@ -398,3 +398,42 @@ RAW events. Peak resident memory was 698 MiB, capture storage peaked at
 readback matched before and after the tests. This rehearsal exercises the
 combined recording lifecycle. The separate 12-hour endurance result used
 native RAW rotation.
+
+For a longer bounded rehearsal, run
+`offline/validate_combined_endurance.py APP STORAGE_BENCH RESULTS --trials 1 --duration-ms 75000`.
+One 75-second run kept RAW open while opening and finalizing two continuous
+and two triggered HDF5 recordings. All four HDF5 files reopened before RAW
+stopped. Each HDF5 event and source index matched the independent decode of
+2,384,879 RAW events. The four files held 214,960, 986, 114,228 and 552 events
+in recording order.
+
+Peak capture storage was 37.8 MB, peak process RSS was 693 MiB and the
+acquisition pool reached 20.1 MiB. Peak processing lag was 4.17 ms and the
+callback p99 histogram upper bound was 32 µs. The app reported zero software
+drops and skipped detection bins, and before/after hardware bias readback
+matched. The sensor was covered, preview was disabled and GNSS UTC was
+unavailable. Hardware transport loss remained unknown. This run extends
+combined-mode coverage at the measured covered-sensor rates.
+
+A separate 4.5-second capture used a high trigger threshold to exercise
+finalization with zero selected windows. Its timing receipts covered all
+1,057,524 independently decoded RAW events in source order.
+
+### Confirmation history at the covered-camera burst rate
+
+Run the window-margin benchmark with
+`--burst-mev-s 20 --compare-confirmation-history`. It replays identical
+events through the live acquisition and recording workers with the default
+two-million-event confirmation budget and an eight-million-event offline
+reference budget. Both runs use the same camera-time pruning, detection
+profile and recorder. The larger budget is available only for the benchmark.
+
+The production run evicted 779,608 history events at its count budget. The
+reference run recorded zero count-budget evictions. Both produced identical
+candidate, lunar confirmation, fit and integration-window tables. There
+were 23 confirmations, including the four injected flashes, and zero truncated
+confirmation rows in each run. Confirmation availability camera times
+matched exactly. The independent recorder check verified all 6,421,508
+selected source indices and event tuples in both files. This comparison
+qualifies the configured budget for the tested schedule. Higher or longer
+bursts and profiles with different windows can change the history needed.

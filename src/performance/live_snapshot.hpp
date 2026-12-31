@@ -20,6 +20,8 @@ struct ValidationStalls {
     std::chrono::milliseconds writer{0};
     // Optional smaller queue for bounded overload fixtures.
     std::size_t writer_command_limit{0};
+    // Larger confirmation history is used only by the offline reference replay.
+    std::size_t lunar_history_event_limit{0};
 };
 
 struct LiveSnapshot {

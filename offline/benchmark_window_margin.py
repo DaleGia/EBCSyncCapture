@@ -110,8 +110,9 @@ def missing_ranges(expected, recorded, events):
     return missing
 
 
-def run_case(app, root, results, label, events, baseline, overload_ms):
-    stall, cut = TESTS[label]
+def run_case(app, root, results, label, events, baseline, overload_ms, *, compare_lunar=False):
+    reference = label == "reference-history"
+    stall, cut = TESTS["burst" if reference else label]
     if label == "writer-overload":
         stall = overload_ms
     offered = len(events) if cut is None else int(np.searchsorted(events[:, 0], cut))
@@ -122,6 +123,8 @@ def run_case(app, root, results, label, events, baseline, overload_ms):
     journal_path = results / f"{label}.windows.jsonl"
     command = [app, "--benchmark-window-margin", fixture, path, str(stall),
                str(FAULT_COMMAND_LIMIT if fault else 0), journal_path]
+    if reference:
+        command.append("--reference-lunar-history")
     log = results / f"{label}.log"
     with log.open("w") as output:
         process = subprocess.run(command, stdout=output, stderr=subprocess.STDOUT, timeout=45,
@@ -184,6 +187,10 @@ def run_case(app, root, results, label, events, baseline, overload_ms):
         missing = missing_ranges(requested, recorded, events)
         windows = file["detections/windows"][:]
         missing_rows = file["detections/missing_coverage"][:]
+        lunar = None
+        if compare_lunar:
+            lunar = {name: file[f"detections/{name}"][:].tolist()
+                     for name in ("candidates", "lunar_flashes", "lunar_fits", "lunar_trials")}
         if not fault:
             assert all(np.any((candidates[:, 1] >= onset) & (candidates[:, 1] < (onset // BIN_US + 1) * BIN_US) &
                               (np.abs(candidates[:, 2] - 914) <= 2) & (np.abs(candidates[:, 3] - 605) <= 2))
@@ -220,6 +227,8 @@ def run_case(app, root, results, label, events, baseline, overload_ms):
               "hdf5_missing_coverage": missing_rows.tolist(), "file_complete": not fault,
               "timing_receipt_rows": len(receipts), "writer_failure_audit": audit,
               "replay": replay, "metrics": metrics}
+    if compare_lunar:
+        result["lunar_tables"] = lunar
     (results / f"{label}.json").write_text(json.dumps(result, indent=2) + "\n")
     print(f"{label} | {recorded.sum():,} exact events | {result['missing_requested_events']:,} "
           f"missing requested events | HDF5 {'incomplete' if fault else 'finalized'}", flush=True)
@@ -303,6 +312,31 @@ cp -- "$target.partial" "$5"
           f"{baseline.sum():,} events selected by the separate journal", flush=True)
 
 
+def compare_confirmation(app, root, results, fixture, overload_ms):
+    production = run_case(app, root, results, "burst", fixture, None, overload_ms, compare_lunar=True)
+    reference = run_case(app, root, results, "reference-history", fixture, None, overload_ms,
+                         compare_lunar=True)
+    np.testing.assert_array_equal(production, reference)
+    left, right = (json.loads((results / f"{name}.json").read_text())
+                   for name in ("burst", "reference-history"))
+    rows = {name: left["lunar_tables"][name] == right["lunar_tables"][name]
+            for name in left["lunar_tables"]}
+    timings = []
+    for run in (left, right):
+        flashes = run["lunar_tables"]["lunar_flashes"]
+        timings.append({"confirmed": sum(bool(row[15] & 1) for row in flashes),
+                        "truncated": sum(bool(row[15] & 2) for row in flashes),
+                        "history_evictions": int(run["metrics"]["lunar_history_budget_evictions"]),
+                        "confirmation_available_camera_us": [row[5] for row in flashes]})
+    assert timings[0]["history_evictions"] > 0 and timings[1]["history_evictions"] == 0
+    comparison = {"identical_tables": rows, "production": timings[0], "reference": timings[1],
+                  "exact_selected_events": int(production.sum())}
+    (results / "confirmation-comparison.json").write_text(json.dumps(comparison, indent=2) + "\n")
+    print(f"Confirmation table parity | {rows}", flush=True)
+    if not all(rows.values()):
+        raise AssertionError("the production history budget changed lunar results")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("app", type=Path)
@@ -314,7 +348,13 @@ def main():
     parser.add_argument("--burst-mev-s", type=int, choices=(16, 20), default=16)
     parser.add_argument("--test-interruption", action="store_true")
     parser.add_argument("--test-disk-full", action="store_true")
+    parser.add_argument("--compare-confirmation-history", action="store_true",
+                        help="compare only the 20 MEv/s control run with a larger offline history")
     args = parser.parse_args()
+    if args.compare_confirmation_history and args.burst_mev_s != 20:
+        parser.error("the confirmation comparison requires --burst-mev-s 20")
+    if args.compare_confirmation_history and (args.test_interruption or args.test_disk_full):
+        parser.error("run the history comparison and fault fixtures separately")
     if not 1 <= args.overload_ms <= 2000:
         parser.error("--overload-ms must be in 1..2000")
     args.results.mkdir()
@@ -348,6 +388,9 @@ def main():
             "injected_onsets_us": ONSETS,
         }, indent=2) + "\n")
         del background
+        if args.compare_confirmation_history:
+            compare_confirmation(app, root, args.results, fixture, args.overload_ms)
+            return
         baseline = None
         for label in TESTS:
             selected = run_case(app, root, args.results, label, fixture, baseline, args.overload_ms)
