@@ -237,26 +237,27 @@ jobs:
           cp build/app/EBCSyncCapture build/writer-baseline/
           git restore -- "${writers[@]}"
 
-          # The paired reference uses the same build, instrumentation and
-          # fixture with the pre-optimization detector on the same runner.
-          baseline=e8f649f91d99d69c0cfa99e2f718338a2b2454d6
+          # Build the complete pre-mask reference in a separate worktree.
+          # Overlaying individual old headers loses their matching interfaces.
+          baseline=011e9c63f59cb27fcb3ec9ed32aef3999f2ba92d
           git fetch --no-tags --depth=1 origin "$baseline"
-          detectors=(src/detection/spatiotemporal.hpp src/detection/lunar_flash.hpp)
-          trap 'git restore -- "${detectors[@]}"' EXIT
-          for detector in "${detectors[@]}"; do
-            git show "$baseline:$detector" > "$detector"
-          done
-          cmake --build build/app --parallel 2 --target "${targets[@]}"
+          git worktree add --detach build/reference-source "$baseline"
+          cmake -S build/reference-source -B build/reference -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DEBC_BUILD_DESKTOP=OFF -DEBC_BUILD_CAMERA_TOOLS=OFF -DBUILD_TESTING=OFF \
+            -DPython_EXECUTABLE="$PWD/.venv/bin/python" \
+            -DEBC_OPENEB_JSON_DIR="$PWD/openeb/utils/cpp/3rdparty/json" \
+            -DCMAKE_PREFIX_PATH="$PWD/.local/metavision-4.6.2"
+          cmake --build build/reference --parallel 2 --target "${targets[@]}"
       - name: Compare detection decisions and saved source rows
         run: |
           mkdir benchmark-results
           .venv/bin/python offline/native/compare_science_replay.py \
-            build/app/offline/native/ebc_scientific_async_writer_demo \
+            build/reference/offline/native/ebc_scientific_async_writer_demo \
             build/optimized/ebc_scientific_async_writer_demo | tee benchmark-results/parity.txt
       - name: Measure paced input, processing and overload
         run: |
           lscpu > benchmark-results/runner-cpu.txt
-          for build in app optimized; do
+          for build in reference optimized; do
             for scenario in sustained burst; do
               /usr/bin/time -v "build/$build/EBCSyncCapture" --benchmark-throughput "$scenario" \
                 2>&1 | tee "benchmark-results/$build-$scenario.txt"
