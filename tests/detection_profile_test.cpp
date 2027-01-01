@@ -48,9 +48,80 @@ public:
     std::filesystem::path path;
 };
 
+void dark_pixel_calibration() {
+    using namespace ebc;
+    detection::HotPixelCalibration configuration;
+    configuration.width = configuration.height = 16;
+    configuration.serial = "dark-test";
+    detection::DarkPixelSurvey survey(configuration);
+    std::uint64_t index = 0;
+    auto block = [&](std::uint64_t segment, std::uint64_t sequence, std::vector<acquisition::Event> events) {
+        const auto metadata = acquisition::BlockMetadata{segment, sequence, index,
+            events.front().camera_us, events.back().camera_us, 1, 16, 16};
+        index += events.size();
+        return acquisition::EventBlock(metadata, std::move(events));
+    };
+    for (int window = 0; window < 3; ++window) {
+        const auto base = window * configuration.window_us;
+        std::vector<acquisition::Event> events;
+        for (int i = 0; i < 600; ++i) {
+            events.insert(events.end(), {{base+i, 0,0,0}, {base+i, 1,0,1},
+                                         {base+i, 2,0,0}, {base+i, 2,0,1}});
+            if (window == 0) events.push_back({base+i, 3,0,1});
+        }
+        require(!survey.consume(block(0, window, std::move(events))), "only complete after the final boundary");
+    }
+    require(survey.consume(block(0, 3, {{30'000'000, 5, 5, 0}})), "dark exposure reached final boundary");
+    const auto mask = std::make_shared<detection::HotPixelCalibration>(std::move(survey).take());
+    require(mask->pixels.size() == 3 && mask->pixels[0].polarities == 1 &&
+            mask->pixels[1].polarities == 2 && mask->pixels[2].polarities == 3,
+            "persistent same-polarity defects survive and one-window bursts do not");
+    const auto restored = detection::read_hot_pixels(detection::hot_pixel_json(*mask));
+    require(restored->pixels.size() == 3 && restored->pixels.back().minimum_counts[1] == 600,
+            "polarity and rates survive mask export");
+    auto profile = profiles::defaults().front();
+    profiles::LiveProfiles live(profile, 16, 16, 2'000'000, "dark-test");
+    live.stage_mask(restored);
+    require(!live.active(), "mask is staged until a boundary");
+    const auto settings = live.apply_at(0, 1000, 120, 1001, -1, [&](const auto &record) {
+        require(record.boundary_us == 1000 && record.first_source == 120 &&
+                profiles::from_json(nlohmann::json::parse(record.json)).calibrated_mask->pixels.size() == 3,
+                "resolved mask history contains source and camera boundaries");
+    });
+    require(settings && settings->hot_pixels->contains(0, 0, 0) &&
+            !settings->hot_pixels->contains(0, 0, 1), "detector lookup respects polarity");
+
+    for (const bool reset : {false, true}) {
+        detection::DarkPixelSurvey invalid(configuration);
+        invalid.consume(block(0, 0, {{0, 0, 0, 0}}));
+        bool rejected = false;
+        try {
+            invalid.consume(block(reset ? 1 : 0, reset ? 1 : 2, {{1, 0, 0, 0}}));
+        } catch (const std::runtime_error &) { rejected = true; }
+        require(rejected && live.active()->calibrated_mask == restored,
+                "interrupted calibration leaves the previous mask active");
+    }
+    detection::DarkPixelSurvey light(configuration);
+    std::vector<acquisition::Event> lit;
+    for (std::uint16_t x = 0; x < 16; ++x)
+        for (std::uint16_t y = 0; y < 16; ++y)
+            for (int i = 0; i < 5; ++i) lit.push_back({0, x, y, 0});
+    light.consume(block(0, 0, std::move(lit)));
+    bool rejected = false;
+    try { light.consume(block(0, 1, {{10'000'000, 0, 0, 0}})); }
+    catch (const std::runtime_error &) { rejected = true; }
+    require(rejected && live.active()->calibrated_mask == restored,
+            "widespread illumination leaves the previous mask active");
+    live.stage_mask({});
+    require(live.active()->calibrated_mask != nullptr, "clearing is staged as a revision");
+    live.apply_at(0, 10'000, 140, 10'001, -1, [](const auto &) {});
+    require(!live.active()->calibrated_mask, "clear applies at the next boundary");
+}
+
 } // namespace
 
 int main() {
+    dark_pixel_calibration();
     constexpr std::uint16_t width = 1280;
     constexpr std::uint16_t height = 720;
     constexpr std::int64_t history_us = 2'000'000;

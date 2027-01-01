@@ -243,12 +243,84 @@ def deterministic_replay(app, pid_replay, root):
           flush=True)
 
 
+def masked_replay(app, benchmark, root):
+    use_private_settings(root)
+    source = root / "hot-pixels.raw"
+    header = (b"% camera_integrator_name Prophesee\n% format EVT3;width=1280;height=720\n"
+              b"% plugin_integrator_name Prophesee\n% plugin_name hal_plugin_prophesee\n"
+              b"% serial_number validation\n% end\n")
+    bad_pixels = [(10, 10), (11, 10), (10, 11), (11, 11)]
+    good_pixels = [(320, 200), (321, 200), (320, 201), (321, 201)]
+    payload = bytearray()
+    for time in range(1_000, 7_000_000, 1_000):
+        points = [(1000, 650, False)]
+        if time % 500_000 == 0:
+            points += [(x, y, p) for p in (True, True, False) for x, y in bad_pixels]
+        if time in (1_000_000, 2_000_000):
+            points += [(x, y, p) for p in (True, True, False) for x, y in good_pixels]
+        for x, y, polarity in points:
+            payload.extend(struct.pack("<HHHH", 0x8000 | (time >> 12), 0x6000 | (time & 4095),
+                                       y, 0x2000 | (polarity << 11) | x))
+    source.write_bytes(header + payload)
+    reference_path = root / "independent.h5"
+    bounded_run([benchmark, "write", source, reference_path, "none"])
+    original_indices, original = events(reference_path)
+    np.testing.assert_array_equal(original_indices, np.arange(len(original)))
+    base = root / "base.json"
+    bounded_run([app, "--validation-camera-raw", source, "--auto-exit-ms", "350",
+                 "--raw-recording-root", root])
+    observation, = (p for p in root.iterdir() if p.is_dir() and (p / "detection_configuration.json").exists())
+    write_validation_profile(observation / "detection_configuration.json", base)
+    profile = json.loads(base.read_text())
+    profile["detection"].update(bin_origin_us=0, bin_us=10_000, minimum_unique_pixels=2)
+    profile["recording"].update(pre_trigger_us=10_000, post_trigger_us=10_000)
+    base.write_text(json.dumps(profile))
+    mask = {"schema": "EBC-hot-pixels-1", "serial": "validation", "width": 1280, "height": 720,
+            "biases": {}, "created_utc_ns": 1, "window_us": 10_000_000, "windows": 3, "minimum_rate_eps": 50,
+            "pixels": [[x, y, 3, 500, 500] for x, y in bad_pixels]}
+    from scientific import ScientificRecording
+    masked_outputs = []
+    for name in ("baseline", "mask", "reload"):
+        output = root / f"{name}.h5"
+        if name != "baseline":
+            profile["hot_pixels"]["mask"] = mask
+        base.write_text(json.dumps(profile))
+        bounded_run([app, "--headless", "--auto-exit-ms", "2700", "--validation-camera-raw", source,
+                     "--detection-profile", base, "--scientific-hdf5", output, "--hdf5-compression", "none"])
+        ids, data = events(output)
+        reader = ScientificRecording(output)
+        selected = np.zeros(len(original), dtype=bool)
+        for segment, begin, _, available_end, *_ in reader.trigger_windows():
+            assert segment == 0
+            selected |= (original[:, 0] >= begin) & (original[:, 0] < available_end)
+        np.testing.assert_array_equal(ids, original_indices[selected])
+        np.testing.assert_array_equal(data, original[selected])
+        with h5py.File(output) as file:
+            candidates = file["detections/candidates"][:]
+            assert len(candidates)
+            # A masked dark cluster still contributes both polarities to a
+            # recording when an independent cluster triggers the same bin.
+            if name != "baseline":
+                assert np.all(candidates[:, 2] > 100)
+                assert set(data[data[:, 1] == 10, 3]) == {0, 1}
+                revisions = list(reader.detection_profile_history())
+                assert revisions[0]["profile"]["hot_pixels"]["mask"] == mask
+                profile = revisions[0]["profile"]
+                masked_outputs.append((candidates, ids, data))
+            else:
+                assert np.any(candidates[:, 2] < 50)
+    for first, second in zip(*masked_outputs):
+        np.testing.assert_array_equal(first, second)
+    print(f"Masked replay: exact reference comparison for {len(masked_outputs[0][1])} selected events, "
+          "both masked polarities retained and saved mask reproduced the same candidates")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("application", type=Path)
     parser.add_argument("storage_bench", type=Path)
     parser.add_argument("--temp-parent", type=Path)
-    parser.add_argument("--case", choices=("modes", "rearm", "reconnect", "pps", "replay"), required=True)
+    parser.add_argument("--case", choices=("modes", "rearm", "reconnect", "pps", "replay", "mask"), required=True)
     parser.add_argument("--pid-replay", type=Path)
     parser.add_argument("--offline-source", action="store_true")
     parser.add_argument("--delay", type=int, choices=(0, 200), default=0)
@@ -257,7 +329,7 @@ if __name__ == "__main__":
         root = Path(temp).resolve()
         source_options = ()
         fixture = None
-        if args.offline_source and args.case != "replay":
+        if args.offline_source and args.case not in ("replay", "mask"):
             fixture = root / "transport.raw"
             write_replay_fixture(fixture, realtime=True)
             source_options = ("--validation-camera-raw", fixture)
@@ -270,6 +342,8 @@ if __name__ == "__main__":
             reconnect(args.application.resolve(), args.storage_bench.resolve(), root, source_options)
         elif args.case == "pps":
             simulated_pps(args.application.resolve(), root, source_options)
+        elif args.case == "mask":
+            masked_replay(args.application.resolve(), args.storage_bench.resolve(), root)
         else:
             if args.pid_replay is None:
                 parser.error("--case replay requires --pid-replay")

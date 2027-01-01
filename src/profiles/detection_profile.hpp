@@ -1,4 +1,5 @@
 #pragma once
+#include "detection/hot_pixel_calibration.hpp"
 
 #include "detection/spatiotemporal.hpp"
 
@@ -59,8 +60,9 @@ struct DetectionProfile {
     std::vector<std::int64_t> integration_windows_us{500, 2'000, 10'000, 20'000};
     AdaptiveThreshold adaptive;
     HotPixelPolicy hot_pixels;
+    std::shared_ptr<const detection::HotPixelCalibration> calibrated_mask;
 
-    bool operator==(const DetectionProfile &other) const noexcept {
+    bool operator==(const DetectionProfile &other) const {
         return id == other.id && name == other.name && kind == other.kind &&
                builtin == other.builtin && detector.id == other.detector.id &&
                detector.revision == other.detector.revision &&
@@ -78,7 +80,11 @@ struct DetectionProfile {
                pre_trigger_us == other.pre_trigger_us &&
                post_trigger_us == other.post_trigger_us &&
                integration_windows_us == other.integration_windows_us &&
-               adaptive == other.adaptive && hot_pixels == other.hot_pixels;
+               adaptive == other.adaptive && hot_pixels == other.hot_pixels &&
+               (calibrated_mask == other.calibrated_mask ||
+                (calibrated_mask && other.calibrated_mask &&
+                 detection::hot_pixel_json(*calibrated_mask) ==
+                 detection::hot_pixel_json(*other.calibrated_mask)));
     }
 };
 
@@ -181,13 +187,16 @@ inline void validate(const DetectionProfile &profile, std::uint16_t width,
     if (profile.integration_windows_us.back() > 60'000'000) {
         throw std::invalid_argument("integration window exceeds supported limit");
     }
+    if (profile.calibrated_mask && (profile.calibrated_mask->width != width ||
+                                    profile.calibrated_mask->height != height))
+        throw std::invalid_argument("calibrated hot-pixel mask does not match sensor geometry");
     // Construction performs the exact geometry-dependent neighbour check.
     detection::TimestampSurface geometry_check(width, height, profile.detector);
     (void)geometry_check;
 }
 
 inline nlohmann::json to_json(const DetectionProfile &profile) {
-    return {
+    nlohmann::json result = {
         {"schema", "EBCSyncCapture-detection-profile"},
         {"version", DetectionProfile::schema_version},
         {"id", profile.id},
@@ -225,6 +234,9 @@ inline nlohmann::json to_json(const DetectionProfile &profile) {
             {"evaluation_window_us", profile.hot_pixels.evaluation_window_us},
         }},
     };
+    if (profile.calibrated_mask)
+        result["hot_pixels"]["mask"] = detection::hot_pixel_json(*profile.calibrated_mask);
+    return result;
 }
 
 inline void require_keys(const nlohmann::json &object,
@@ -289,7 +301,9 @@ inline DetectionProfile from_json(const nlohmann::json &document) {
     const auto &detection = document.at("detection");
     const auto &recording = document.at("recording");
     const auto &adaptive = document.at("adaptive_threshold");
-    const auto &hot_pixels = document.at("hot_pixels");
+    auto hot_pixels = document.at("hot_pixels");
+    const auto mask = hot_pixels.contains("mask") ? detection::read_hot_pixels(hot_pixels.at("mask")) : nullptr;
+    if (mask) hot_pixels.erase("mask");
     require_keys(detection,
                  {"spatial_radius_px", "temporal_radius_us", "minimum_neighbours",
                   "cluster_radius_px", "minimum_unique_pixels",
@@ -370,6 +384,7 @@ inline DetectionProfile from_json(const nlohmann::json &document) {
         hot_pixels.at("enabled").get<bool>(),
         hot_pixels.at("maximum_pixel_rate_eps").get<double>(),
         hot_pixels.at("evaluation_window_us").get<std::int64_t>()};
+    profile.calibrated_mask = mask;
     return profile;
 }
 

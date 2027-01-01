@@ -50,14 +50,22 @@ inline void validate_profile(const Profile &profile) {
 class HotPixelMask final {
 public:
     HotPixelMask(std::uint16_t width, std::uint16_t height)
-        : width_(width), height_(height), masked_(checked_pixels(width, height), false) {}
+        : width_(width), height_(height), masked_(checked_pixels(width, height), 0) {}
 
     void set(std::uint16_t x, std::uint16_t y, bool masked = true) {
-        masked_.at(index(x, y)) = masked;
+        set_polarities(x, y, masked ? 3 : 0);
     }
 
     bool contains(std::uint16_t x, std::uint16_t y) const {
-        return masked_.at(index(x, y));
+        return masked_.at(index(x, y)) != 0;
+    }
+
+    void set_polarities(std::uint16_t x, std::uint16_t y, std::uint8_t bits) {
+        masked_.at(index(x, y)) = bits;
+    }
+
+    bool contains(std::uint16_t x, std::uint16_t y, std::uint8_t polarity) const noexcept {
+        return masked_[static_cast<std::size_t>(y) * width_ + x] & (1 << polarity);
     }
 
     std::uint16_t width() const noexcept { return width_; }
@@ -80,7 +88,7 @@ private:
 
     std::uint16_t width_;
     std::uint16_t height_;
-    std::vector<bool> masked_;
+    std::vector<std::uint8_t> masked_;
 };
 
 // Latest time per pixel is sufficient because support counts distinct pixels,
@@ -126,7 +134,7 @@ public:
         have_time_ = true;
         last_time_us_ = event.camera_us;
         if (!polarity_matches(event.polarity) ||
-            (hot_pixels_ && hot_pixels_->contains(event.x, event.y))) {
+            (hot_pixels_ && hot_pixels_->contains(event.x, event.y, event.polarity))) {
             return false;
         }
         auto *center = timestamps_.data() +
@@ -224,7 +232,8 @@ public:
                                     std::optional<HotPixelMask> hot_pixels = std::nullopt,
                                     BoundarySink boundary_sink = {}, BinSink bin_sink = {})
         : profile_(std::move(profile)), sink_(std::move(sink)),
-          hot_pixels_(std::move(hot_pixels)), boundary_sink_(std::move(boundary_sink)),
+          hot_pixels_(hot_pixels ? std::make_shared<HotPixelMask>(std::move(*hot_pixels)) : nullptr),
+          boundary_sink_(std::move(boundary_sink)),
           bin_sink_(std::move(bin_sink)) {
         validate_profile(profile_);
     }
@@ -233,6 +242,11 @@ public:
     SpatiotemporalDetector &operator=(const SpatiotemporalDetector &) = delete;
     SpatiotemporalDetector(SpatiotemporalDetector &&) = delete;
     SpatiotemporalDetector &operator=(SpatiotemporalDetector &&) = delete;
+
+    // Called before the first block or by the worker's boundary callback.
+    void set_hot_pixels(std::shared_ptr<const HotPixelMask> mask) {
+        hot_pixels_ = std::move(mask);
+    }
 
     void consume(const acquisition::EventBlockRef &block) {
         skipping_ = false;
@@ -261,9 +275,10 @@ public:
                     auto next = boundary_sink_(segment_, boundary, metadata.first_event_index + index,
                                                event.camera_us);
                     if (next) {
-                        TimestampSurface replacement(width_, height_, *next, hot_pixels_ ? &*hot_pixels_ : nullptr);
+                        TimestampSurface replacement(width_, height_, *next, hot_pixels_.get());
                         profile_ = std::move(*next);
                         surface_ = std::move(replacement);
+                        surface_mask_ = hot_pixels_;
                         activation_boundary_us_ = boundary;
                         bin = bin_for(event.camera_us);
                     }
@@ -393,7 +408,8 @@ private:
                 throw std::invalid_argument("impossible cluster unique-pixel requirement");
             }
             surface_.emplace(width, height, profile_,
-                             hot_pixels_ ? &*hot_pixels_ : nullptr);
+                             hot_pixels_.get());
+            surface_mask_ = hot_pixels_;
             width_ = width;
             height_ = height;
             const auto pixels = static_cast<std::size_t>(width) * height;
@@ -539,7 +555,8 @@ private:
 
     Profile profile_;
     Sink sink_;
-    std::optional<HotPixelMask> hot_pixels_;
+    std::shared_ptr<const HotPixelMask> hot_pixels_;
+    std::shared_ptr<const HotPixelMask> surface_mask_;
     BoundarySink boundary_sink_;
     BinSink bin_sink_;
     std::int64_t activation_boundary_us_{0};

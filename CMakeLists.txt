@@ -238,7 +238,7 @@ if(EBC_BUILD_APP)
 
     if(BUILD_TESTING AND EBC_BUILD_DESKTOP AND EBC_BUILD_OFFLINE)
         find_package(Python REQUIRED COMPONENTS Interpreter)
-        foreach(validation IN ITEMS modes rearm reconnect pps replay)
+        foreach(validation IN ITEMS modes rearm reconnect pps replay mask)
             add_test(NAME desktop_${validation} COMMAND "${Python_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/offline/validate_hdf5_rearm.py"
                 $<TARGET_FILE:EBCSyncCapture> $<TARGET_FILE:ebc_storage_bench>

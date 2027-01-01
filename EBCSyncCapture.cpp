@@ -493,6 +493,31 @@ public:
         std::string error;
     };
 
+    void start_dark_survey(ebc::detection::HotPixelCalibration configuration) {
+        std::lock_guard<std::mutex> lock(dark_mutex_);
+        dark_survey_.emplace(std::move(configuration));
+        dark_losses_ = input_losses();
+        dark_from_ns_ = monotonic_now_ns();
+        dark_success_ = false;
+        dark_status_ = "Waiting for dark events (30 seconds of camera time)";
+        dark_running_.store(true);
+    }
+
+    void cancel_dark_survey(const std::string &reason) {
+        if (!dark_running_.load()) return;
+        std::lock_guard<std::mutex> lock(dark_mutex_);
+        if (!dark_survey_) return;
+        dark_survey_.reset();
+        dark_status_ = reason;
+        dark_running_.store(false);
+    }
+
+    bool dark_running() const { return dark_running_.load(); }
+    std::pair<std::string, bool> dark_status() {
+        std::lock_guard<std::mutex> lock(dark_mutex_);
+        return {dark_status_, dark_success_};
+    }
+
     LiveProcessing(std::uint16_t width, std::uint16_t height,
                    Metavision::PeriodicFrameGenerationAlgorithm &frame_generator,
                    std::atomic<bool> &preview_enabled, bool detection_enabled,
@@ -1307,8 +1332,6 @@ private:
         if (!request) return;
         try {
             starting_profile_ = profiles_.active();
-            if (request->continuous && !detection_enabled_ && !starting_profile_)
-                starting_profile_ = profiles_.initial();
             auto metadata = scientific_metadata_;
             const auto &profile = starting_profile_.value_or(profiles_.initial());
             metadata.filter_configuration_json = ebc::profiles::to_json(profile).dump();
@@ -1349,6 +1372,63 @@ private:
             throw std::runtime_error("scientific writer rejected the initial detection revision");
     }
 
+    void survey_dark_block(const ebc::acquisition::EventBlockRef &block) {
+        if (!dark_running_.load(std::memory_order_relaxed)) return;
+        std::lock_guard<std::mutex> lock(dark_mutex_);
+        if (!dark_survey_ || block->metadata().receipt_monotonic_ns < dark_from_ns_) return;
+        try {
+            if (input_losses() != dark_losses_)
+                throw std::runtime_error("Dark capture rejected because software acquisition lost events");
+            const auto windows = dark_survey_->windows();
+            if (!dark_survey_->consume(*block)) {
+                if (windows != dark_survey_->windows())
+                    dark_status_ = "Dark capture " + std::to_string(dark_survey_->windows()) + " of 3 windows complete";
+                return;
+            }
+            auto mask = std::make_shared<ebc::detection::HotPixelCalibration>(std::move(*dark_survey_).take());
+            if (input_losses() != dark_losses_)
+                throw std::runtime_error("Dark capture rejected because software acquisition lost events");
+            profiles_.stage_mask(mask);
+            dark_success_ = true;
+            dark_status_ = "Calibration measured " + std::to_string(mask->pixels.size()) + " hot pixels";
+        } catch (const std::exception &error) {
+            dark_status_ = error.what();
+        }
+        dark_survey_.reset();
+        dark_running_.store(false);
+    }
+
+    std::optional<ebc::processing::LiveSciencePipeline::Settings> apply_profile_at(
+        std::uint64_t segment, std::int64_t boundary, std::uint64_t source,
+        std::int64_t event_time, std::int64_t serialized_end) {
+        auto settings = profiles_.apply_at(segment, boundary, source, event_time, serialized_end,
+            [this](ebc::recording::ProfileRevision revision) {
+                if (profile_audit_sink_) profile_audit_sink_(revision);
+                if (has_scientific_writer() && !scientific_writer_->try_profile_revision(std::move(revision)))
+                    throw std::runtime_error("scientific writer rejected detection configuration history");
+            });
+        if (settings && settings->lunar && validation_lunar_history_limit_)
+            settings->lunar->maximum_history_events = validation_lunar_history_limit_;
+        return settings;
+    }
+
+    void apply_idle_mask(const ebc::acquisition::EventBlockRef &block) {
+        const auto segment = block->metadata().segment;
+        const auto previous = idle_segment_ == segment ? idle_camera_us_ : -1;
+        idle_segment_ = segment;
+        idle_camera_us_ = block->last_camera_us();
+        if (!profiles_.has_pending()) return;
+        const auto profile = profiles_.active().value_or(profiles_.initial()).detector;
+        const auto boundary = previous < profile.bin_origin_us ? profile.bin_origin_us :
+            profile.bin_origin_us + ((previous - profile.bin_origin_us) / profile.bin_us + 1) * profile.bin_us;
+        if (boundary > idle_camera_us_) return;
+        const auto &events = block->events();
+        const auto first = std::lower_bound(events.begin(), events.end(), boundary,
+            [](const auto &event, auto timestamp) { return event.camera_us < timestamp; });
+        apply_profile_at(segment, boundary, block->metadata().first_event_index +
+                         (first - events.begin()), first->camera_us, -1);
+    }
+
     void science_loop() noexcept {
         for (;;) {
             const auto block = science_queue_.wait_pop_for(std::chrono::milliseconds(20));
@@ -1363,6 +1443,7 @@ private:
                     science_test_stall_ = {};
                 }
                 if (!processed_events_) science_start_ns_ = block->metadata().receipt_monotonic_ns;
+                survey_dark_block(block);
                 {
                     const auto &meta = block->metadata();
                     const auto timing = timeline_.observe_block(meta.first_event_index, block->events().size(),
@@ -1394,11 +1475,14 @@ private:
                     }
                     if (trigger_observer_) trigger_block_receipt_ns_ = meta.receipt_monotonic_ns;
                     science_pipeline_->consume(block, skip);
+                    idle_segment_ = meta.segment;
+                    idle_camera_us_ = block->last_camera_us();
                     if (bias_ && science_pipeline_->take_transient_inhibition()) bias_->transient();
                     skipped_detection_bins_.store(science_pipeline_->skipped_detection_bins());
                     live_candidates_.store(science_pipeline_->candidate_count(), std::memory_order_relaxed);
                 } else {
                     update_writer_segment(block);
+                    apply_idle_mask(block);
                     ring_.append(block);
                 }
                 if (has_scientific_writer()) {
@@ -1517,15 +1601,7 @@ private:
                         scientific_writer_->error());
                 }
             }, [this](auto segment, auto boundary, auto source, auto event_time, auto serialized_end) {
-                auto settings = profiles_.apply_at(segment, boundary, source, event_time, serialized_end,
-                    [this](ebc::recording::ProfileRevision revision) {
-                        if (profile_audit_sink_) profile_audit_sink_(revision);
-                        if (has_scientific_writer() && !scientific_writer_->try_profile_revision(std::move(revision)))
-                            throw std::runtime_error("scientific writer rejected detection configuration history");
-                    });
-                if (settings && settings->lunar && validation_lunar_history_limit_)
-                    settings->lunar->maximum_history_events = validation_lunar_history_limit_;
-                return settings;
+                return apply_profile_at(segment, boundary, source, event_time, serialized_end);
             }, profile.kind == ebc::profiles::ObservationKind::Meteor,
             [this](const ebc::detection::MeteorTrack &track) {
                 if (has_scientific_writer() && !scientific_writer_->try_meteor_track(track))
@@ -1542,7 +1618,7 @@ private:
             }, std::move(lunar), [this](const auto &flash) {
                 if (has_scientific_writer() && !scientific_writer_->try_lunar_flash(flash))
                     throw std::runtime_error("scientific writer rejected lunar confirmation");
-            }, measure_work_);
+            }, measure_work_, ebc::profiles::detector_mask(profile));
     }
 
     void register_pps_segment(const ebc::acquisition::EventBlockRef &block) {
@@ -1665,6 +1741,15 @@ private:
     std::function<void(const ebc::acquisition::EventBlockRef &)>
         observation_audit_sink_;
     ebc::profiles::LiveProfiles &profiles_;
+    std::mutex dark_mutex_;
+    std::optional<ebc::detection::DarkPixelSurvey> dark_survey_;
+    std::atomic<bool> dark_running_{false};
+    std::uint64_t dark_losses_{0};
+    std::int64_t dark_from_ns_{0};
+    std::string dark_status_;
+    bool dark_success_{false};
+    std::uint64_t idle_segment_{0};
+    std::int64_t idle_camera_us_{-1};
     std::function<void(const ebc::recording::ProfileRevision &)> profile_audit_sink_;
     const bool measure_work_;
     const TriggerObserver trigger_observer_;
@@ -1867,19 +1952,42 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
     const auto width = static_cast<std::uint16_t>(camera.geometry().width());
     const auto height = static_cast<std::uint16_t>(camera.geometry().height());
     const auto history = LiveProcessing::required_history_us;
+    const auto mask_serial = camera.get_camera_configuration().serial_number;
+    const auto verify_mask = [this, &mask_serial, width, height, &validation_camera_raw](
+        const std::shared_ptr<const ebc::detection::HotPixelCalibration> &mask) {
+        if (!mask) return;
+        if (mask->width != width || mask->height != height ||
+            (!validation_camera_raw && mask->serial != mask_serial))
+            throw std::invalid_argument("Hot-pixel mask does not match the connected camera");
+        if (!validation_camera_raw) {
+            std::lock_guard<std::mutex> guard(this->cameraBiasMutex);
+            const auto *facility = camera.get_device().get_facility<Metavision::I_LL_Biases>();
+            if (!facility || facility->get_all_biases() != mask->biases)
+                throw std::invalid_argument("Hot-pixel mask was calibrated at different camera biases");
+        }
+    };
     auto initial = ebc::profiles::defaults().front();
-    if (detectionProfile) initial = ebc::profiles::load(*detectionProfile, width, height, history);
+    if (detectionProfile) {
+        initial = ebc::profiles::load(*detectionProfile, width, height, history);
+        verify_mask(initial.calibrated_mask);
+    }
     else if (!settings.detection_profile.is_null()) {
         try {
             auto saved = ebc::profiles::from_json(settings.detection_profile);
             ebc::profiles::validate(saved, width, height, history);
+            try { verify_mask(saved.calibrated_mask); }
+            catch (const std::exception &error) {
+                saved.calibrated_mask.reset();
+                settings.error = error.what();
+            }
             initial = std::move(saved);
         } catch (const std::exception &error) {
             settings.error = std::string("Saved profile: ") + error.what();
         }
     }
     const bool detectionEnabled = startDetection || recovery_audit || (scientificOutput && !continuousHdf5);
-    ebc::profiles::LiveProfiles profiles(initial, width, height, history);
+    ebc::profiles::LiveProfiles profiles(initial, width, height, history,
+                                          validation_camera_raw ? std::string{} : mask_serial, verify_mask);
     controls.profiles = &profiles;
     controls.width = width;
     controls.height = height;
@@ -1999,9 +2107,72 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
     controls.pointing = [controller = live_bias.get()](bool moving) {
         if (controller) controller->pointing(moving);
     };
-    controls.restore_biases = [controller = live_bias.get()] { if (controller) controller->request_restore(); };
-    controls.change_bias_mode = [this, controller = live_bias.get()](int mode) {
-        if (!controller) return;
+    using Mask = std::shared_ptr<const ebc::detection::HotPixelCalibration>;
+    Mask previous_mask;
+    std::optional<Mask> mask_before_survey;
+    std::string mask_message;
+    std::chrono::steady_clock::time_point dark_deadline;
+    const auto require_fixed_biases = [this] {
+        if (!controls.streaming || (controls.bias_mode != static_cast<int>(ebc::bias::Mode::Manual) &&
+                                   controls.bias_mode != static_cast<int>(ebc::bias::Mode::Locked)))
+            throw std::runtime_error("Connect the camera and use Manual or Locked bias mode");
+    };
+    controls.calibrate_hot_pixels = [&, this](double rate) {
+        try {
+            require_fixed_biases();
+            if (live_processing.dark_running()) return;
+            ebc::detection::HotPixelCalibration settings;
+            settings.serial = mask_serial;
+            settings.width = width;
+            settings.height = height;
+            settings.minimum_rate = rate;
+            settings.created_utc_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+            {
+                std::lock_guard<std::mutex> guard(this->cameraBiasMutex);
+                const auto *facility = camera.get_device().get_facility<Metavision::I_LL_Biases>();
+                if (!facility) throw std::runtime_error("Camera bias readback is unavailable");
+                settings.biases = facility->get_all_biases();
+            }
+            live_processing.start_dark_survey(std::move(settings));
+            mask_before_survey = controls.hot_pixels;
+            mask_message.clear();
+            dark_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(45);
+        } catch (const std::exception &error) { mask_message = error.what(); }
+    };
+    controls.cancel_hot_pixels = [&] {
+        live_processing.cancel_dark_survey("Dark capture cancelled");
+        mask_message.clear();
+    };
+    const auto stage_mask = [&](Mask next) {
+        require_fixed_biases();
+        if (live_processing.dark_running()) throw std::runtime_error("Cancel the dark capture first");
+        verify_mask(next);
+        profiles.stage_mask(next);
+        previous_mask = controls.hot_pixels;
+        mask_message = "Mask change pending next detection-bin boundary";
+    };
+    controls.clear_hot_pixels = [&] {
+        try { stage_mask({}); }
+        catch (const std::exception &error) { mask_message = error.what(); }
+    };
+    controls.restore_hot_pixels = [&] {
+        try { stage_mask(previous_mask); }
+        catch (const std::exception &error) { mask_message = error.what(); }
+    };
+    controls.load_hot_pixels = [&](const std::filesystem::path &path) {
+        try {
+            if (std::filesystem::file_size(path) > (2U << 20))
+                throw std::runtime_error("Hot-pixel mask file exceeds 2 MiB");
+            std::ifstream file(path);
+            stage_mask(ebc::detection::read_hot_pixels(nlohmann::json::parse(file)));
+        } catch (const std::exception &error) { mask_message = error.what(); }
+    };
+    controls.restore_biases = [controller = live_bias.get(), &live_processing] {
+        if (controller && !live_processing.dark_running()) controller->request_restore();
+    };
+    controls.change_bias_mode = [this, controller = live_bias.get(), &live_processing](int mode) {
+        if (!controller || live_processing.dark_running()) return;
         if (controller->request_mode(static_cast<ebc::bias::Mode>(mode)))
             controls.bias_mode = mode;
         else
@@ -2011,6 +2182,7 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
     controls.close_requested = [] { return shutdown_requested != 0; };
     controls.tick = [this, &live_processing, &profiles, controller = live_bias.get(),
                      validationHdf5Cycle, validationUiDelayMs, validationPps, &recover_camera,
+                     &previous_mask, &mask_before_survey, &mask_message, &dark_deadline,
                      last_timing_quality = ebc::timing::Quality::Invalid,
                      last_gui_warning = ebc::performance::WarningLevel::Normal,
                      last_gui_integrity = ebc::performance::RecordingIntegrity::NotRecording,
@@ -2028,6 +2200,22 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
             std::this_thread::sleep_for(std::chrono::milliseconds(validationUiDelayMs));
         }
         controls.profile_status = profiles.status();
+        if (live_processing.dark_running() && (!controls.streaming || now >= dark_deadline))
+            live_processing.cancel_dark_survey(!controls.streaming ? "Camera disconnected during dark capture" :
+                "Dark capture timed out before three complete windows; check the camera stream");
+        controls.dark_running = live_processing.dark_running();
+        const auto mask_profile = profiles.active().value_or(profiles.initial());
+        const auto [survey_status, survey_success] = live_processing.dark_status();
+        if (mask_before_survey && !controls.dark_running) {
+            if (survey_success) previous_mask = *mask_before_survey;
+            mask_before_survey.reset();
+        }
+        controls.hot_pixels = mask_profile.calibrated_mask;
+        controls.hot_pixels_enabled = mask_profile.hot_pixels.enabled;
+        controls.hot_restore_available = previous_mask && previous_mask != controls.hot_pixels;
+        if (mask_message == "Mask change pending next detection-bin boundary" && !profiles.has_pending())
+            mask_message = "Mask change applied";
+        controls.hot_pixel_status = mask_message.empty() ? survey_status : mask_message;
         const auto timing = this->ppsSync.statusAtMonotonic(
             std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count());
         controls.timing_quality = validationPps ? "Simulated PPS " +
@@ -2041,7 +2229,7 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
             const auto state = controller->latest();
             if (state.sample.monotonic_ns > 0) {
                 controls.bias_mode = static_cast<int>(state.decision.mode);
-                const bool editable = controls.streaming && controller->manual_edits_permitted();
+                const bool editable = controls.streaming && !controls.dark_running && controller->manual_edits_permitted();
                 for (auto &field : controls.biases) field.writable = editable && field.limits.has_value();
                 if (state.actual_on) controls.biases[0].readback = state.actual_on;
                 if (state.actual_off) controls.biases[1].readback = state.actual_off;
@@ -2247,9 +2435,9 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
         else this->startRecording();
         refresh_capture_state();
     };
-    controls.change_bias = [this, controller = live_bias.get()](std::size_t index, int value) {
+    controls.change_bias = [this, controller = live_bias.get(), &live_processing](std::size_t index, int value) {
         const auto &field = controls.biases.at(index);
-        if (!lifecycle.stream_running() || !field.writable || !field.limits) return;
+        if (!lifecycle.stream_running() || live_processing.dark_running() || !field.writable || !field.limits) return;
         const auto [minimum, maximum] = *field.limits;
         if (value < minimum || value > maximum || field.readback == value) return;
         auto *facility = camera.get_device().get_facility<Metavision::I_LL_Biases>();
@@ -2303,6 +2491,7 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
             }
 
             std::cerr << "Camera transport lost: " << failure << '\n';
+            live_processing.cancel_dark_survey("Camera disconnected during dark capture");
             camera_ready.store(false);
             if (live_bias) live_bias->request_mode(ebc::bias::Mode::Manual);
             {

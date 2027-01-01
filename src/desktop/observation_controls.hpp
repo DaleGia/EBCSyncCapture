@@ -4,6 +4,7 @@
 #include <chrono>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -15,6 +16,7 @@
 
 namespace ebc::bias { class LiveController; }
 namespace ebc::profiles { class LiveProfiles; }
+namespace ebc::detection { struct HotPixelCalibration; }
 
 namespace ebc::desktop {
 
@@ -73,6 +75,12 @@ struct ObservationControls {
     std::filesystem::path directory;
     std::string settings_status;
     std::string profile_status;
+    std::string hot_pixel_status;
+    std::shared_ptr<const ebc::detection::HotPixelCalibration> hot_pixels;
+    bool dark_running{false};
+    bool hot_pixels_enabled{false};
+    bool hot_restore_available{false};
+    int hot_pixel_view{0};
     std::uint16_t width{0}, height{0};
     std::int64_t history_us{0};
     ebc::performance::LiveSnapshot performance;
@@ -89,6 +97,9 @@ struct ObservationControls {
     std::function<void(std::size_t, int)> change_bias;
     std::function<void(bool)> pointing;
     std::function<void()> restore_biases;
+    std::function<void(double)> calibrate_hot_pixels;
+    std::function<void()> cancel_hot_pixels, clear_hot_pixels, restore_hot_pixels;
+    std::function<void(const std::filesystem::path &)> load_hot_pixels;
 };
 
 using RunControls = std::function<void(ObservationControls &, std::chrono::milliseconds)>;

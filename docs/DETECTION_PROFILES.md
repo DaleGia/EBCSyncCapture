@@ -121,3 +121,61 @@ duration produced a second revision at camera time 1,010,000 µs and source inde
 1,412,008. Replay recovered that exact JSON from HDF5 and saw candidates for both
 revisions. A malformed file, an unsupported version and an impossible history
 request each produced an actionable error and the unchanged baseline output.
+
+## Dark calibration and hot-pixel mask
+
+In **Detection**, select **Calibrate hot pixels** and cover the lens fully
+before confirming. Use Manual or Locked bias mode. The calibration counts
+unfiltered ON and OFF events over three consecutive 10-second camera-time
+windows. Keep the lens covered until all three finish. The default minimum
+is 50 events/s per polarity. A pixel must exceed both that minimum and a
+background threshold in the same polarity in all three windows. The threshold
+uses the per-window 90th-percentile pixel count and a count-noise allowance.
+A profile's hot-pixel enable switch controls whether the calibrated map is
+used by the detector.
+
+Concentrated persistent activity is eligible for masking. Widespread
+illumination, an interrupted timeline, measured software losses, a timeout,
+or more than 1,024 selected pixels rejects the calibration. Cancelling or
+rejecting a survey keeps the current mask. The camera SDK does not report
+hardware transport loss, so dark calibration cannot certify it.
+
+Use **Mask display** for the preview overlay or the dark-rate heatmap.
+Pink indicates ON, blue indicates OFF and yellow indicates both. Click a
+pixel to inspect its coordinates and minimum per-window rates. The heatmap
+uses the maximum measured window rate on a logarithmic scale. It is
+available for the current calibration. A reloaded mask retains its flagged
+coordinates and measured rates. The live heatmap does not need to be saved
+to reproduce detection. Use **Export hot-pixel mask** to keep the calibration
+as a standalone JSON file, **Load hot-pixel mask** to apply a compatible map,
+or **Clear mask** and **Restore previous mask** to compare settings. A live
+import checks sensor geometry, camera serial and the calibrated bias
+readbacks. A saved mask is held fixed while recording.
+
+Mask application is a detection-profile revision. HDF5 stores the exact
+sparse map under `hot_pixels.mask` in the resolved profile history.
+Native RAW stores the same configuration in the initial detection JSON and
+the detection-revision sidecars when the mask changes. Each revision
+records a camera-time boundary and the first affected source index. The
+detector masks the recorded polarity, including during lunar confirmation.
+The scientific writer receives original full-sensor events regardless of
+mask membership, including isolated events and both polarities. Load the
+resolved profile on replay to reproduce the mask.
+
+The calibration keeps two 32-bit counters and two minimum-count accumulators
+per pixel, plus two byte maps. That is 15.8 MiB at 1280×720, excluding the
+small sparse result and any independently configured acquisition buffers.
+It counts off the acquisition callback. A local 24.6-million-event synthetic
+calibration took 128 ms of bench wall time including block construction.
+In a timestamp-surface microbenchmark, a mask with unchanged detector output
+added a median 17.2 ms over five million events, about 3.4 ns per event.
+These measurements are compute checks on this development host.
+
+The deterministic production replay recovered every selected tuple and
+source index, including both masked polarities in bins selected by an
+independent cluster. Saved-profile reload reproduced the detection table
+and selected events. A live Qt test loaded a three-pixel fixture, painted
+all three overlay colors, cleared and restored the mask and cancelled a
+dark survey without changing the restored map. Native RAW and HDF5 both
+retained the three resolved revisions. All 7,259,034 overlapping events
+matched exactly. The uncovered-scene survey was rejected.

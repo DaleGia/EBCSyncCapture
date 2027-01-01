@@ -43,6 +43,7 @@ public:
         std::int64_t post_us;
         bool meteor{false};
         std::optional<detection::LunarConfirmationConfig> lunar{};
+        std::shared_ptr<const detection::HotPixelMask> hot_pixels{};
     };
     using ProfileBoundary = std::function<std::optional<Settings>(
         std::uint64_t, std::int64_t, std::uint64_t, std::int64_t, std::int64_t)>;
@@ -57,7 +58,7 @@ public:
                         SegmentEndSink segment_end_sink = {}, ProfileBoundary profile_boundary = {},
                         bool meteor = false, MeteorSink meteor_sink = {}, GapSink gap_sink = {},
                         std::optional<detection::LunarConfirmationConfig> lunar = {}, LunarSink lunar_sink = {},
-                        bool measure_work = false)
+                        bool measure_work = false, std::shared_ptr<const detection::HotPixelMask> hot_pixels = {})
         : ring_(history_us, maximum_ring_bytes),
           recorder_(ring_, recording::TriggerWindowConfiguration{
                                profile.bin_us, profile.bin_origin_us,
@@ -82,6 +83,8 @@ public:
               if (meteor_enabled_) tracker_.flush(detection::TrackTermination::ProfileChange);
               meteor_enabled_ = settings->meteor;
               configure_lunar(settings->lunar);
+              detector_.set_hot_pixels(settings->hot_pixels);
+              if (lunar_) lunar_->set_hot_pixels(settings->hot_pixels);
               stream_windows_ |= meteor_enabled_;
               pre_trigger_us_ = settings->pre_us;
               recorder_.configure_future_triggers({settings->detector.bin_us,
@@ -89,6 +92,8 @@ public:
               return std::move(settings->detector);
           }, [this](auto segment, auto bin, auto end) { on_bin(segment, bin, end); }) {
         configure_lunar(lunar);
+        detector_.set_hot_pixels(hot_pixels);
+        if (lunar_) lunar_->set_hot_pixels(std::move(hot_pixels));
     }
 
     LiveSciencePipeline(const LiveSciencePipeline &) = delete;

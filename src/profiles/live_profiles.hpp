@@ -9,6 +9,16 @@
 
 namespace ebc::profiles {
 
+inline std::shared_ptr<const detection::HotPixelMask> detector_mask(const DetectionProfile &profile) {
+    if (!profile.hot_pixels.enabled || !profile.calibrated_mask ||
+        profile.calibrated_mask->pixels.empty()) return {};
+    const auto &calibration = *profile.calibrated_mask;
+    auto mask = std::make_shared<detection::HotPixelMask>(calibration.width, calibration.height);
+    for (const auto &pixel : calibration.pixels)
+        mask->set_polarities(pixel.x, pixel.y, pixel.polarities);
+    return mask;
+}
+
 inline std::optional<detection::LunarConfirmationConfig>
 lunar_confirmation(const DetectionProfile &profile) {
     if (profile.kind != ObservationKind::LunarNight && profile.kind != ObservationKind::LunarDay)
@@ -26,9 +36,12 @@ lunar_confirmation(const DetectionProfile &profile) {
 // assigns revisions and advances the active settings at detector boundaries.
 class LiveProfiles final {
 public:
+    using MaskValidator = std::function<void(const std::shared_ptr<const detection::HotPixelCalibration> &)>;
+
     LiveProfiles(DetectionProfile initial, std::uint16_t width,
-                 std::uint16_t height, std::int64_t history)
-        : width_(width), height_(height), history_(history), initial_(std::move(initial)) {
+                 std::uint16_t height, std::int64_t history, std::string serial = {}, MaskValidator validate_mask = {})
+        : width_(width), height_(height), history_(history), serial_(std::move(serial)),
+          validate_mask_(std::move(validate_mask)), initial_(std::move(initial)) {
         initial_.detector.revision = 1;
         stage(initial_);
     }
@@ -41,10 +54,30 @@ public:
     }
 
     void stage(DetectionProfile profile) {
+        if (profile.calibrated_mask && validate_mask_) validate_mask_(profile.calibrated_mask);
         std::lock_guard<std::mutex> guard(mutex_);
+        if (profile.calibrated_mask && !serial_.empty() && profile.calibrated_mask->serial != serial_)
+            throw std::invalid_argument("hot-pixel mask belongs to a different camera");
+        if (!profile.calibrated_mask) {
+            const auto &previous = manager_.pending() ? manager_.pending() : manager_.active();
+            if (previous) profile.calibrated_mask = previous->calibrated_mask;
+        }
         manager_.stage(std::move(profile), width_, height_, history_);
         has_pending_.store(true, std::memory_order_release);
     }
+
+    void stage_mask(std::shared_ptr<const detection::HotPixelCalibration> mask) {
+        std::lock_guard<std::mutex> guard(mutex_);
+        if (mask && !serial_.empty() && mask->serial != serial_)
+            throw std::invalid_argument("hot-pixel mask belongs to a different camera");
+        auto profile = manager_.pending().value_or(manager_.active().value_or(initial_));
+        profile.calibrated_mask = std::move(mask);
+        if (profile.calibrated_mask) profile.hot_pixels.enabled = true;
+        manager_.stage(std::move(profile), width_, height_, history_);
+        has_pending_.store(true, std::memory_order_release);
+    }
+
+    bool has_pending() const { return has_pending_.load(std::memory_order_acquire); }
 
     std::optional<processing::LiveSciencePipeline::Settings> apply_at(
         std::uint64_t segment, std::int64_t boundary_us, std::uint64_t source,
@@ -73,7 +106,7 @@ public:
         const auto &profile = activation->current;
         return processing::LiveSciencePipeline::Settings{profile.detector,
             profile.pre_trigger_us, profile.post_trigger_us, profile.kind == ObservationKind::Meteor,
-            lunar_confirmation(profile)};
+            lunar_confirmation(profile), detector_mask(profile)};
     }
 
     std::string status() const {
@@ -87,6 +120,8 @@ public:
 private:
     const std::uint16_t width_, height_;
     const std::int64_t history_;
+    const std::string serial_;
+    const MaskValidator validate_mask_;
     DetectionProfile initial_;
     mutable std::mutex mutex_;
     AtomicProfile manager_;

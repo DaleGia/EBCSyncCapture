@@ -4,6 +4,7 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDialog>
+#include <QDateTime>
 #include <QDoubleSpinBox>
 #include <QFileDialog>
 #include <QFormLayout>
@@ -13,15 +14,18 @@
 #include <QLineEdit>
 #include <QMainWindow>
 #include <QMessageBox>
+#include <QMouseEvent>
 #include <QPainter>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QSaveFile>
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QSplitter>
 #include <QTabWidget>
 #include <QTimer>
+#include <QToolTip>
 
 #include <algorithm>
 #include <cmath>
@@ -80,6 +84,22 @@ public:
     }
 
     void refresh(ObservationControls &state) {
+        state_ = &state;
+        if (mask_ != state.hot_pixels || mask_view_ != state.hot_pixel_view) {
+            mask_ = state.hot_pixels;
+            mask_view_ = state.hot_pixel_view;
+            heatmap_ = {};
+            if (mask_view_ == 2 && mask_) {
+                heatmap_ = QImage(mask_->width, mask_->height, QImage::Format_Grayscale8);
+                heatmap_.fill(0);
+                if (!mask_->heatmap.empty()) {
+                    for (int y = 0; y < mask_->height; ++y)
+                        std::copy_n(mask_->heatmap.data() + y * mask_->width, mask_->width, heatmap_.scanLine(y));
+                }
+            }
+            update();
+        }
+        if (mask_view_ == 2 && mask_) return;
         if (!state.preview || !state.streaming || state.performance.preview_shed) {
             const QString status = !state.streaming ? "Camera disconnected" :
                 !state.preview ? "Preview off" : "Preview suspended to protect acquisition";
@@ -111,19 +131,59 @@ public:
     }
 
 private:
+    QRect display_rect(const QSize &sensor) const {
+        QRect target(QPoint{}, sensor.scaled(size(), Qt::KeepAspectRatio));
+        target.moveCenter(rect().center());
+        return target;
+    }
+
+    void mousePressEvent(QMouseEvent *event) override {
+        if (mask_view_ == 0 || !mask_) return;
+        const auto target = display_rect({mask_->width, mask_->height});
+        const auto pos = event->position().toPoint();
+        if (!target.contains(pos)) return;
+        const auto x = (pos.x() - target.x()) * mask_->width / target.width();
+        const auto y = (pos.y() - target.y()) * mask_->height / target.height();
+        const auto index = y * mask_->width + x;
+        const auto &pixels = mask_->pixels;
+        const auto pixel = std::lower_bound(pixels.begin(), pixels.end(), index, [this](const auto &p, int i) {
+            return p.y * mask_->width + p.x < i;
+        });
+        auto description = QString("Pixel (%1, %2)").arg(x).arg(y);
+        if (pixel != pixels.end() && pixel->x == x && pixel->y == y) {
+            const auto scale = 1e6 / mask_->window_us;
+            description += QString("\nMasked %1\nMinimum per-window rates: ON %2, OFF %3 events/s")
+                .arg(pixel->polarities == 3 ? "ON and OFF" : pixel->polarities == 2 ? "ON" : "OFF")
+                .arg(pixel->minimum_counts[1] * scale, 0, 'f', 1)
+                .arg(pixel->minimum_counts[0] * scale, 0, 'f', 1);
+        } else {
+            description += "\nUnmasked";
+        }
+        QToolTip::showText(event->globalPosition().toPoint(), description, this);
+    }
+
     void paintEvent(QPaintEvent *) override {
         QPainter painter(this);
         painter.fillRect(rect(), QColor(24, 27, 32));
-        if (image_.isNull()) {
+        const auto &shown = mask_view_ == 2 && !heatmap_.isNull() ? heatmap_ : image_;
+        if (shown.isNull() && (!mask_ || mask_view_ == 0)) {
             painter.setPen(Qt::white);
             painter.drawText(rect(), Qt::AlignCenter, message_);
             return;
         }
-        const auto size = image_.size().scaled(this->size(), Qt::KeepAspectRatio);
-        QRect target(QPoint{}, size);
-        target.moveCenter(rect().center());
-        painter.drawImage(target, image_);
-        if (new_image_) {
+        const auto target = display_rect(shown.isNull() ? QSize(mask_->width, mask_->height) : shown.size());
+        if (!shown.isNull()) painter.drawImage(target, shown);
+        if (mask_view_ && mask_) {
+            const auto sx = double(target.width()) / mask_->width;
+            const auto sy = double(target.height()) / mask_->height;
+            for (const auto &p : mask_->pixels) {
+                const auto color = p.polarities == 3 ? QColor(255, 210, 74) :
+                                   p.polarities == 2 ? QColor(255, 112, 136) : QColor(89, 218, 255);
+                painter.fillRect(QRectF(target.x() + p.x * sx, target.y() + p.y * sy,
+                                       std::max(2.0, sx), std::max(2.0, sy)), color);
+            }
+        }
+        if (new_image_ && mask_view_ != 2) {
             ++state_->preview_frames_presented;
             new_image_ = false;
         }
@@ -133,6 +193,9 @@ private:
     std::chrono::steady_clock::time_point next_frame_{};
     bool new_image_{false};
     QImage image_;
+    QImage heatmap_;
+    std::shared_ptr<const detection::HotPixelCalibration> mask_;
+    int mask_view_{0};
     QString message_;
 };
 
@@ -495,6 +558,21 @@ public:
             }
         }
         profile_status_->setText(text(state_.profile_status));
+        hot_status_->setText(text(state_.hot_pixel_status));
+        if (state_.hot_pixels) {
+            const auto days = std::max<qint64>(0, QDateTime::currentMSecsSinceEpoch() -
+                state_.hot_pixels->created_utc_ns / 1'000'000) / 86'400'000;
+            hot_count_->setText(QString("%1 pixels · %2 · calibrated %3 day(s) ago · minimum %4 events/s")
+                .arg(state_.hot_pixels->pixels.size())
+                .arg(state_.hot_pixels_enabled ? "enabled" : "disabled in profile")
+                .arg(days).arg(state_.hot_pixels->minimum_rate));
+        } else hot_count_->setText("No calibrated mask");
+        hot_calibrate_->setEnabled(state_.streaming && !state_.dark_running && bool(state_.calibrate_hot_pixels));
+        hot_cancel_->setEnabled(state_.dark_running && bool(state_.cancel_hot_pixels));
+        hot_clear_->setEnabled(state_.streaming && !state_.dark_running && bool(state_.hot_pixels));
+        hot_restore_->setEnabled(state_.streaming && !state_.dark_running && state_.hot_restore_available);
+        hot_load_->setEnabled(state_.streaming && !state_.dark_running && bool(state_.load_hot_pixels));
+        hot_save_->setEnabled(bool(state_.hot_pixels));
         settings_status_->setText(text(state_.settings_status));
         const auto now = std::chrono::steady_clock::now();
         if (now >= next_detail_) {
@@ -595,6 +673,42 @@ private:
         });
         edit->setEnabled(state_.profiles);
         form->addRow(edit);
+        auto *rate = integer(1, 100'000, 50);
+        form->addRow("Minimum dark rate (events/s per polarity)", rate);
+        hot_calibrate_ = button("Calibrate hot pixels", this, [this, rate] {
+            if (QMessageBox::question(this, "Dark calibration",
+                    "Cover the lens completely. Keep it covered until the three 10-second windows finish.",
+                    QMessageBox::Ok | QMessageBox::Cancel, QMessageBox::Cancel) == QMessageBox::Ok)
+                state_.calibrate_hot_pixels(rate->value());
+        });
+        hot_cancel_ = button("Cancel dark capture", this, [this] { state_.cancel_hot_pixels(); });
+        hot_load_ = button("Load hot-pixel mask", this, [this] {
+            const auto path = QFileDialog::getOpenFileName(this, "Load hot-pixel mask", {}, "JSON (*.json)");
+            if (!path.isEmpty()) state_.load_hot_pixels(path.toStdString());
+        });
+        hot_save_ = button("Export hot-pixel mask", this, [this] {
+            const auto path = QFileDialog::getSaveFileName(this, "Export hot-pixel mask", {}, "JSON (*.json)");
+            if (path.isEmpty() || !state_.hot_pixels) return;
+            QSaveFile output(path);
+            const auto json = QByteArray::fromStdString(detection::hot_pixel_json(*state_.hot_pixels).dump(2) + '\n');
+            if (!output.open(QIODevice::WriteOnly) || output.write(json) != json.size() || !output.commit())
+                QMessageBox::warning(this, "Export failed", output.errorString());
+        });
+        hot_clear_ = button("Clear mask", this, [this] { state_.clear_hot_pixels(); });
+        hot_restore_ = button("Restore previous mask", this, [this] { state_.restore_hot_pixels(); });
+        auto *view = combo({"Off", "Overlay", "Dark-rate heatmap"});
+        connect(view, &QComboBox::currentIndexChanged, this, [this](int selected) {
+            state_.hot_pixel_view = selected;
+        });
+        hot_count_ = label();
+        hot_status_ = label();
+        form->addRow(hot_calibrate_, hot_cancel_);
+        form->addRow(hot_status_);
+        form->addRow(hot_count_);
+        form->addRow(hot_load_, hot_save_);
+        form->addRow(hot_clear_, hot_restore_);
+        form->addRow("Mask display", view);
+        form->addRow(label("Pink: ON · Blue: OFF · Yellow: both. Click a pixel to inspect."));
     }
 
     void setup_performance() {
@@ -679,6 +793,8 @@ private:
     BiasDiagnostics *pid_{};
     QLabel *connection_{}, *health_{}, *directory_{}, *raw_status_{}, *hdf5_status_{}, *capture_stats_{};
     QLabel *profile_status_{}, *settings_status_{}, *bias_status_{};
+    QLabel *hot_count_{}, *hot_status_{};
+    QPushButton *hot_calibrate_{}, *hot_cancel_{}, *hot_load_{}, *hot_save_{}, *hot_clear_{}, *hot_restore_{};
     QPushButton *preview_button_{}, *raw_button_{}, *hdf5_button_{};
     QComboBox *hdf5_mode_{}, *bias_mode_{};
     std::array<QSpinBox *, 5> bias_fields_{};

@@ -88,6 +88,8 @@ public:
     LunarFlashConfirmer(const LunarFlashConfirmer &) = delete;
     LunarFlashConfirmer &operator=(const LunarFlashConfirmer &) = delete;
 
+    void set_hot_pixels(std::shared_ptr<const HotPixelMask> mask) { hot_pixels_ = std::move(mask); }
+
     // The live coordinator ingests first, submits all seeds emitted from this
     // block, then settles. That keeps confirmation independent of SDK chunks.
     void consume(const acquisition::EventBlockRef &block, bool defer = false) {
@@ -237,6 +239,7 @@ public:
         pending.seed_y = candidate.centroid_y;
         pending.profile_id = candidate.profile_id;
         pending.profile_revision = candidate.profile_revision;
+        pending.hot_pixels = hot_pixels_;
         pending.coverage_truncated = candidate.segment_edge_truncated;
         pending.deadline_us_exclusive = checked_add(
             pending.trigger_us, checked_add(configuration_.off_support_us, 1));
@@ -294,6 +297,7 @@ private:
         std::vector<std::size_t> on_counts_by_window;
         std::string profile_id;
         std::uint64_t profile_revision{0};
+        std::shared_ptr<const HotPixelMask> hot_pixels;
         bool coverage_truncated{false};
     };
 
@@ -375,7 +379,10 @@ private:
                 auto at = std::lower_bound(tile.begin(), tile.end(), begin,
                     [](const HistoricalEvent &item, auto time) { return item.event->camera_us < time; });
                 for (; at != tile.end() && at->event->camera_us < end; ++at) {
-                    if (spatial_match(*at, pending.seed_x, pending.seed_y)) visitor(*at);
+                    const auto &event = *at->event;
+                    if (spatial_match(*at, pending.seed_x, pending.seed_y) &&
+                        (!pending.hot_pixels || !pending.hot_pixels->contains(event.x, event.y, event.polarity)))
+                        visitor(*at);
                 }
             }
         }
@@ -516,6 +523,7 @@ private:
     }
 
     LunarConfirmationConfig configuration_;
+    std::shared_ptr<const HotPixelMask> hot_pixels_;
     Sink sink_;
     // A tile borrows events from the referenced immutable blocks. Each
     // tile entry is removed before its owning block can be released.
