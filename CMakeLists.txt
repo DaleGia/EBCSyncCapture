@@ -176,9 +176,18 @@ if(EBC_BUILD_CAMERA_TOOLS)
 endif()
 
 if(EBC_BUILD_APP)
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git/logs/HEAD")
-        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-            "${CMAKE_CURRENT_SOURCE_DIR}/.git/logs/HEAD")
+    execute_process(
+        COMMAND git rev-parse --git-path logs/HEAD
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        OUTPUT_VARIABLE EBC_GIT_HEAD_LOG
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET)
+    if(EBC_GIT_HEAD_LOG)
+        get_filename_component(EBC_GIT_HEAD_LOG "${EBC_GIT_HEAD_LOG}" ABSOLUTE
+            BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+        if(EXISTS "${EBC_GIT_HEAD_LOG}")
+            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${EBC_GIT_HEAD_LOG}")
+        endif()
     endif()
     execute_process(
         COMMAND git rev-parse --verify HEAD

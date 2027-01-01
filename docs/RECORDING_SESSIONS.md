@@ -170,8 +170,25 @@ Reconnect the camera while the application is open. After the same serial
 reappears, start another recording and verify it finalizes in a new timing
 segment. The GUI validation fixture injects a transport error and exercises
 this path with the physical SDK camera.
-A host USB reset was attempted on this camera and left the stream running, so
-the cable-interruption check remains pending.
+
+A physical USB cable interruption on the covered IDS IMX636 (serial
+4108867923, EVT3) exercised simultaneous RAW and continuous HDF5 with the Qt
+preview disabled. The SDK reported `LIBUSB_ERROR_NO_DEVICE`. Capture showed
+both recordings as incomplete, both paths retained their `.partial` suffix,
+and the RAW manifest recorded the device error. The interrupted HDF5
+retained 14,937,211 events. No finalized RAW verification record was issued
+for the interrupted session.
+
+The same process reacquired the camera after the cable was reinserted.
+Starting both writers from Capture created new files in timing segment 1.
+Both finalized. Independent decoding of 7,369,399 RAW events verified every
+one of the 6,546,283 source-indexed HDF5 event tuples, including clock mapping
+checks at the first and last HDF5 blocks. Hardware bias readback matched
+before and after. GNSS UTC was unavailable throughout.
+
+For this camera, the IDS HAL exposes firmware as
+`UE-39B0XCP Release Version` when the SDK firmware field is empty. The
+application uses that HAL readback in RAW and HDF5 metadata.
 
 Validation on 2026-12-29: all 21 Release tests passed, including integer reader
 reconstruction, reset segments, duplicate camera timestamps, host-step rejection,

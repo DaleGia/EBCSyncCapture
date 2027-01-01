@@ -76,6 +76,23 @@ void write_status_line(const std::string &line) {
     std::cerr << (line + '\n');
 }
 
+std::string camera_firmware(Metavision::Camera &camera) {
+    const auto &sdk_version = camera.get_camera_configuration().firmware_version;
+    if (!sdk_version.empty()) return sdk_version;
+    const auto *identification = camera.get_device().get_facility<Metavision::I_HW_Identification>();
+    if (!identification) return {};
+    try {
+        if (identification->get_integrator() != "IDS Imaging Development Systems GmbH") return {};
+        // The IDS plugin reports its device firmware in HAL system information.
+        const auto info = identification->get_system_info();
+        const auto version = info.find("UE-39B0XCP Release Version");
+        return version == info.end() ? std::string{} : version->second;
+    } catch (const std::exception &error) {
+        std::cerr << "Camera firmware readback unavailable: " << error.what() << '\n';
+        return {};
+    }
+}
+
 struct ApplicationOptions {
     std::chrono::milliseconds auto_exit{0};
     bool start_preview{false};
@@ -1880,7 +1897,7 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
             const auto &configuration = camera.get_camera_configuration();
             metadata.camera_configuration_json =
                 nlohmann::json{{"serial_number", configuration.serial_number},
-                               {"firmware_version", configuration.firmware_version},
+                               {"firmware_version", camera_firmware(camera)},
                                {"event_encoding", configuration.data_encoding_format},
                                {"sensor_width", camera.geometry().width()},
                                {"sensor_height", camera.geometry().height()}}
@@ -3090,7 +3107,7 @@ bool EBCSyncCapture::createRecordingDirectory()
             metadata.detection_configuration_json = this->rawInitialDetectionConfiguration;
         }
         metadata.camera_serial = configuration.serial_number;
-        metadata.camera_firmware = configuration.firmware_version;
+        metadata.camera_firmware = camera_firmware(this->camera);
         metadata.event_encoding = configuration.data_encoding_format;
         if (this->camera.geometry().width() <= 0 || this->camera.geometry().height() <= 0 ||
             this->camera.geometry().width() > std::numeric_limits<std::uint16_t>::max() ||

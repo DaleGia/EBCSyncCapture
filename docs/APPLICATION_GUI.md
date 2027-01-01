@@ -95,5 +95,9 @@ Realtime mode against simultaneous RAW, including explicit detection gaps.
 A separate 900 ms stall at a higher input rate exhausted the science queue,
 reported 289,806 software-dropped events, and left the affected HDF5 partial.
 
-Physical USB cable interruption and PPS accuracy remain tracked separately.
+The Qt Release build also passed a physical USB cable interruption. Capture
+showed both writers as incomplete, reacquired the same camera, and allowed
+both writers to rearm and complete in timing segment 1. See the
+[recording validation](RECORDING_SESSIONS.md) for independent RAW readback.
+Physical PPS accuracy remains open.
 Calibrated automatic bias operation requires scene and sensor validation.

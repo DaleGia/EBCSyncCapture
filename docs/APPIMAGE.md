@@ -139,9 +139,9 @@ exercised four populated captures at each UI delay. These settings are for
 storage verification on the covered scene.
 
 The final device reopen returned the same six bias values, encoding and
-trigger-input state as the initial readback. Physical cable interruption,
-standalone target-host validation, and public distribution remain open in
-[#5](https://github.com/DaleGia/EBCSyncCapture/issues/5) and
+trigger-input state as the initial readback. The local Qt Release build
+passed a [physical cable interruption](RECORDING_SESSIONS.md). Standalone
+target-host validation and public distribution remain open in
 [#21](https://github.com/DaleGia/EBCSyncCapture/issues/21).
 
 ## Release preparation
