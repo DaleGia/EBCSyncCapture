@@ -76,6 +76,7 @@ struct ObservationControls {
     std::string settings_status;
     std::string profile_status;
     std::string hot_pixel_status;
+    std::string hot_pixel_inspection;
     std::shared_ptr<const ebc::detection::HotPixelCalibration> hot_pixels;
     bool dark_running{false};
     bool hot_pixels_enabled{false};

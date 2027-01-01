@@ -86,6 +86,7 @@ public:
     void refresh(ObservationControls &state) {
         state_ = &state;
         if (mask_ != state.hot_pixels || mask_view_ != state.hot_pixel_view) {
+            state.hot_pixel_inspection.clear();
             mask_ = state.hot_pixels;
             mask_view_ = state.hot_pixel_view;
             heatmap_ = {};
@@ -142,15 +143,28 @@ private:
         const auto target = display_rect({mask_->width, mask_->height});
         const auto pos = event->position().toPoint();
         if (!target.contains(pos)) return;
-        const auto x = (pos.x() - target.x()) * mask_->width / target.width();
-        const auto y = (pos.y() - target.y()) * mask_->height / target.height();
-        const auto index = y * mask_->width + x;
+        const auto sx = static_cast<double>(target.width()) / mask_->width;
+        const auto sy = static_cast<double>(target.height()) / mask_->height;
+        auto x = static_cast<int>((pos.x() - target.x()) / sx);
+        auto y = static_cast<int>((pos.y() - target.y()) / sy);
         const auto &pixels = mask_->pixels;
-        const auto pixel = std::lower_bound(pixels.begin(), pixels.end(), index, [this](const auto &p, int i) {
-            return p.y * mask_->width + p.x < i;
-        });
+        const detection::HotPixelCalibration::Pixel *pixel = nullptr;
+        double closest = 16;
+        for (const auto &candidate : pixels) {
+            const auto dx = target.x() + (candidate.x + 0.5) * sx - pos.x();
+            const auto dy = target.y() + (candidate.y + 0.5) * sy - pos.y();
+            const auto distance = dx * dx + dy * dy;
+            if (distance <= closest) {
+                closest = distance;
+                pixel = &candidate;
+            }
+        }
+        if (pixel) {
+            x = pixel->x;
+            y = pixel->y;
+        }
         auto description = QString("Pixel (%1, %2)").arg(x).arg(y);
-        if (pixel != pixels.end() && pixel->x == x && pixel->y == y) {
+        if (pixel) {
             const auto scale = 1e6 / mask_->window_us;
             description += QString("\nMasked %1\nMinimum per-window rates: ON %2, OFF %3 events/s")
                 .arg(pixel->polarities == 3 ? "ON and OFF" : pixel->polarities == 2 ? "ON" : "OFF")
@@ -159,6 +173,7 @@ private:
         } else {
             description += "\nUnmasked";
         }
+        state_->hot_pixel_inspection = description.toStdString();
         QToolTip::showText(event->globalPosition().toPoint(), description, this);
     }
 
@@ -179,8 +194,10 @@ private:
             for (const auto &p : mask_->pixels) {
                 const auto color = p.polarities == 3 ? QColor(255, 210, 74) :
                                    p.polarities == 2 ? QColor(255, 112, 136) : QColor(89, 218, 255);
-                painter.fillRect(QRectF(target.x() + p.x * sx, target.y() + p.y * sy,
-                                       std::max(2.0, sx), std::max(2.0, sy)), color);
+                const auto width = std::max(3.0, sx), height = std::max(3.0, sy);
+                painter.fillRect(QRectF(target.x() + (p.x + 0.5) * sx - width / 2,
+                                       target.y() + (p.y + 0.5) * sy - height / 2,
+                                       width, height), color);
             }
         }
         if (new_image_ && mask_view_ != 2) {
@@ -559,6 +576,7 @@ public:
         }
         profile_status_->setText(text(state_.profile_status));
         hot_status_->setText(text(state_.hot_pixel_status));
+        hot_inspection_->setText(text(state_.hot_pixel_inspection));
         if (state_.hot_pixels) {
             const auto days = std::max<qint64>(0, QDateTime::currentMSecsSinceEpoch() -
                 state_.hot_pixels->created_utc_ns / 1'000'000) / 86'400'000;
@@ -702,6 +720,7 @@ private:
         });
         hot_count_ = label();
         hot_status_ = label();
+        hot_inspection_ = label();
         form->addRow(hot_calibrate_, hot_cancel_);
         form->addRow(hot_status_);
         form->addRow(hot_count_);
@@ -709,6 +728,7 @@ private:
         form->addRow(hot_clear_, hot_restore_);
         form->addRow("Mask display", view);
         form->addRow(label("Pink: ON · Blue: OFF · Yellow: both. Click a pixel to inspect."));
+        form->addRow(hot_inspection_);
     }
 
     void setup_performance() {
@@ -793,7 +813,7 @@ private:
     BiasDiagnostics *pid_{};
     QLabel *connection_{}, *health_{}, *directory_{}, *raw_status_{}, *hdf5_status_{}, *capture_stats_{};
     QLabel *profile_status_{}, *settings_status_{}, *bias_status_{};
-    QLabel *hot_count_{}, *hot_status_{};
+    QLabel *hot_count_{}, *hot_status_{}, *hot_inspection_{};
     QPushButton *hot_calibrate_{}, *hot_cancel_{}, *hot_load_{}, *hot_save_{}, *hot_clear_{}, *hot_restore_{};
     QPushButton *preview_button_{}, *raw_button_{}, *hdf5_button_{};
     QComboBox *hdf5_mode_{}, *bias_mode_{};
