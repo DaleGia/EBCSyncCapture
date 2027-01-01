@@ -3500,6 +3500,9 @@ void validate_replay(const ApplicationOptions &options) {
                 fault_injected.store(true);
                 return;
             }
+            // Operational liveness uses wall-clock receipts even though the
+            // recorded timing anchors in this fixture must be deterministic.
+            science.stream_heartbeat();
             science.submit_with_receipt(begin, end, 1'000'000'000 + elapsed_us * 1000,
                 1'700'000'000'000'000'000LL + elapsed_us * 1000);
             for (auto event = begin; event != end; ++event) {
@@ -3563,7 +3566,11 @@ void validate_replay(const ApplicationOptions &options) {
                 display.frames.publish(frame);
             });
             preview_enabled.store(display.preview);
-            display.tick = [&, next = std::chrono::steady_clock::now(), tab = 0]() mutable {
+            display.tick = [&, next = std::chrono::steady_clock::now(), tab = 0, started = false]() mutable {
+                if (!started) {
+                    start_replay.set_value();
+                    started = true;
+                }
                 const auto now = std::chrono::steady_clock::now();
                 if (now < next) return;
                 next = now + std::chrono::milliseconds(200);
@@ -3579,7 +3586,6 @@ void validate_replay(const ApplicationOptions &options) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(options.validation_ui_delay_ms));
             };
             try {
-                start_replay.set_value();
                 ebc::desktop::run_qt(display, options.auto_exit);
                 if (display.preview && display.preview_frames_presented == 0)
                     throw std::runtime_error("Qt replay presented no preview frames");
@@ -3587,6 +3593,7 @@ void validate_replay(const ApplicationOptions &options) {
                 replay.get();
                 science.stop();
             } catch (...) {
+                try { start_replay.set_exception(std::current_exception()); } catch (const std::future_error &) {}
                 if (replay.valid()) replay.wait();
                 science.stop();
                 throw;
