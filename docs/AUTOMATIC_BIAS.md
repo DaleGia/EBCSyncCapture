@@ -60,7 +60,8 @@ is recorded separately from the observer's requested target. The override
 requires `allow_overload_target` in the controller configuration and Auto
 Track mode. It can lower the effective target to the supplied rate. The
 app routes sustained science backlog to the bias worker after preview
-shedding. Calibrated Auto Track operation remains to be verified on the camera.
+shedding. See the [live calibration](#live-calibration-with-the-105-mm-lens)
+for the camera test and measured operating ranges.
 
 Writes are bounded to the recommended ranges. Both values are read before a
 paired update and every write is immediately read back. If either write or
@@ -149,11 +150,9 @@ restored until it is reachable again. The controller path does not write the
 bandwidth, high-pass or refractory settings.
 
 The covered-camera Manual verification compared all six hardware values
-before and after acquisition. The calibrated Auto Track loop, stable-scene
-settling, and live adaptive overload response remain physical acceptance
-items. The simulated nonlinear sensor covers reachable and unreachable
-targets, bursts, zero rate, disconnection, gain changes, rejected writes
-and restoration.
+before and after acquisition. The simulated nonlinear sensor covers
+reachable and unreachable targets, bursts, zero rate, disconnection, gain
+changes, rejected writes and restoration.
 
 ## Diagnostics and deterministic readback
 
@@ -219,6 +218,12 @@ readback, both polarity rates, settling bins and spatial concentration. The
 baseline mode issues no bias writes. A sweep restores changed settings and
 checks readback for the full bias map.
 
+Use `--center REGISTER` to bracket a different absolute operating point
+while preserving the original settings at exit. With `--center 2 --offset 2`,
+the requested settings are 0, 2 and 4, subject to the camera's recommended
+range. A shifted sweep can qualify for live acceptance when both orders use
+the same center and limits and the measured range includes the startup bias.
+
 On IDS IMX636 serial 4108867923, four covered-sensor sweeps used this warmup
 and measurement schedule for ON and OFF. The SDK reported 34–35 °C and zero
 lux. The SDK's recommended bounds were −85 to +140 for ON and −35 to +190
@@ -264,3 +269,43 @@ rejected inconsistent directions and failed restoration. The four earlier
 covered-camera sweeps failed the screening, including sign changes,
 unstable settling and concentrated OFF activity. No camera bias writes
 were used for the rehearsal.
+
+## Live calibration with the 105 mm lens
+
+The connected IDS IMX636 (serial 4108867923) was tested with a defocused
+105 mm lens in one indoor scene. The SDK illumination readback was 2 lux.
+The passive baseline measured 1.65 MEv/s averaged over six seconds. The
+bracketed sweeps used 12 seconds of warmup, 2.5 seconds of settling in
+0.5-second bins and 2.2 seconds of measurement at each setting. Both step
+orders were run for each polarity.
+
+| Register settings | Response relative to the adjacent center samples |
+| --- | --- |
+| ON −2 and +2 around 0 | ON rate rose 14.6–17.8% at −2 and fell 12.3–13.0% at +2. Both orders passed. |
+| OFF −2 and +2 around 0 | At −2, total rate reached 9.87–9.89 MEv/s and one of the 144 grid cells held 81.5–81.9% of events. Both orders failed spatial screening. |
+| OFF 0 and +4 around +2 | OFF rate rose 14.2–18.5% at 0 and fell 15.5–19.0% at +4. The busiest grid cell held at most 0.8% of events. Both orders passed. |
+
+The qualified slope was negative for both contrast biases. The bounded
+live test calibration used ON [−2, +2] and OFF [0, +4]. The latest onset of
+stable late settling bins was 1.503 seconds under the screening rule, so
+the live fixture used 3.006 seconds before the next adjustment and stepped
+by at most one unit. Each sweep confirmed the requested values and restored
+all six original bias values. These bounds apply to this camera and
+measured scene. Optical sensitivity remains a separate field test.
+
+In the production app, Auto Tune targeted 1.27 MEv/s. It applied (+1, +1),
+entered Locked after five in-band updates and made no further bias writes.
+The median of its five in-band updates was 1.302 MEv/s. The Qt pointing
+control inhibited 42 live iterations with zero write attempts. An
+unreachable 0.46 MEv/s request reached the calibrated limit (+2, +4) near
+1.05 MEv/s and was flagged as unreachable. Fresh camera opens reproduced the
+original six readbacks after each test. Failed writes, rollback and
+software protection against transient bursts remain covered by deterministic
+tests. The test calibration was supplied explicitly to each test process.
+
+The live fixture used `Kp=6`, `Ki=0.5`, `Kd=0` and one-second controller
+updates. Under an injected science-worker stall, opt-in Auto Track stayed
+within the reduced and recovered bands on the last three eligible updates
+of each phase. See [performance validation](PERFORMANCE.md#live-adaptive-target)
+for the stall settings and rate measurements. The production
+`ebc_replay_bias_log` utility reproduced every logged controller decision.

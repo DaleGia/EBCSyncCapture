@@ -55,8 +55,10 @@ original and partial files during any recovery. See the
 | RAW replay and synthetic injection | Exact full-sensor event recovery and profile replay. Lunar injection and meteor tracking use known input truth. [Lunar](LUNAR_FLASH_DETECTION.md), [meteor](METEOR_TRACKING.md), [profiles](DETECTION_PROFILES.md) | Real lunar observation regression, optical sensitivity and pointing-motion false alarms |
 | Covered IDS IMX636, serial 4108867923 | 100 RAW writer cycles including EVT3 rollover, HDF5 rearming checked against simultaneous RAW, and SDK camera reopen after injected and physical USB interruptions. Physical reconnect left both interrupted files incomplete and recovered 6,546,283 exact HDF5 events in timing segment 1. A 30-second compressed HDF5 run wrote 32,933,943 events. [RAW](RECORDING_SESSIONS.md), [GUI](APPLICATION_GUI.md), [HDF5](SCIENTIFIC_HDF5.md) | Live throughput at the target 10 MEv/s sustained and 20 MEv/s burst rates in the integrated application |
 
-The connected camera has no lens and the sensor is covered. The receiver has
-no satellite view and supplies no PPS. The confirmed `LIFEBC_7.raw`
+The covered-camera tests used the sensor before the 105 mm lens was fitted.
+The lens-equipped indoor bias measurements are documented in the
+[bias calibration guide](AUTOMATIC_BIAS.md#live-calibration-with-the-105-mm-lens).
+The receiver has no satellite view and supplies no PPS. The confirmed `LIFEBC_7.raw`
 observation was unavailable in the searched project and observation locations.
 Track the field checks in [issue #18](https://github.com/DaleGia/EBCSyncCapture/issues/18).
 

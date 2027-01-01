@@ -71,8 +71,8 @@ policy and recovery hysteresis. It verifies Auto Tune entering Locked, the
 original target and zero bias writes in Manual and Locked, and opt-in Auto Track
 converging within its 10% deadband at both the reduced and recovered targets.
 Pointing inhibition, restoration and complete PID-log replay are also checked.
-Calibrated Auto Track under physical overload remains an acceptance check for
-issues #13 and #8.
+The [lens-equipped camera test](AUTOMATIC_BIAS.md#live-calibration-with-the-105-mm-lens)
+used the same production mechanism with a bounded, serial-matched calibration.
 
 On the covered IMX636, the 200 ms delayed-GUI fixture applied a 450 ms science
 stall in both recording policies. Preview shedding preceded the bias-pressure
@@ -86,6 +86,27 @@ runs. Hardware transport loss remained unknown.
 The slow-writer fixture recovered 3,039,648 contiguous events with preview
 disabled. The private 4 MiB full-disk run displayed a critical failure and
 retained incomplete HDF5. A fresh camera open verified all six bias readbacks.
+
+### Live adaptive target
+
+On the lens-equipped IDS IMX636, the 800 ms science-worker stall triggered
+preview shedding and then requested the opt-in Auto Track target. The observer
+target was 1.39 MEv/s and the overload target was 1.10 MEv/s. Both used the
+10% deadband. The median of the last three eligible updates was 1.172 MEv/s
+under the reduced target and 1.292 MEv/s after recovery. All six updates were
+within their respective bands. The hardware wrote new biases in each phase
+using the calibrated ON [−2, +2] and OFF [0, +4] limits.
+
+The pressure test used `--validation-science-stall-ms 800`, Preserve policy,
+lag thresholds of 50/150/300 ms, and 86 samples of recovery hysteresis to give
+the camera time to settle in each phase. A quiet detection profile kept the
+science worker active during the test. Control runs using the same stall
+without the opt-in kept the observer target. Locked mode also kept the
+observer target and made zero bias writes even with opt-in configured.
+The stall trials reported no pool, science queue or ring rejects and no
+skipped bins. Peak sampled processing lag was about 648 ms. Hardware
+transport loss remains unknown. Bias readback matched the original
+configuration after each run.
 
 Failed HDF5 outputs stay under their partial name. After a terminal write
 failure, the detector and acquisition workers can continue without feeding

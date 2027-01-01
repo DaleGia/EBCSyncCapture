@@ -35,6 +35,7 @@ void handle_signal(int) {
 
 struct Options {
     std::string bias;
+    std::optional<int> center;
     int offset{10};
     int settle_ms{500};
     int settle_bin_ms{100};
@@ -74,13 +75,14 @@ Options parse_options(int argc, char **argv) {
             std::cout
                 << "Usage: ebc_camera_bias_sweep --bias bias_diff_on|bias_diff_off "
                    "--confirm-writes [--offset N] [--settle-ms N] "
-                   "[--settle-bin-ms N] [--measure-ms N] [--warmup-ms N] [--upper-first]\n"
+                   "[--settle-bin-ms N] [--measure-ms N] [--warmup-ms N] [--upper-first] [--center N]\n"
                    "Use --baseline-only to measure the current settings without writes.\n"
                    "\n"
                    "Runs a conservative, continuously streamed contrast-bias sweep. Values are\n"
-                   "restricted to the camera-reported recommended range. Every original bias is\n"
-                   "restored and verified before a successful exit. Without --confirm-writes, no\n"
-                   "camera setting is changed.\n";
+                   "restricted to the camera-reported recommended range. --center selects an\n"
+                   "absolute working value instead of the original bias for bracket measurements.\n"
+                   "Every original bias is restored and verified before a successful exit.\n"
+                   "Without --confirm-writes, settings are read-only.\n";
             std::exit(0);
         }
         if (index + 1 >= argc) {
@@ -89,6 +91,11 @@ Options parse_options(int argc, char **argv) {
         const std::string value = argv[++index];
         if (argument == "--bias") {
             options.bias = value;
+        } else if (argument == "--center") {
+            std::size_t consumed = 0;
+            const int center = std::stoi(value, &consumed);
+            if (consumed != value.size()) throw std::invalid_argument("center must be an integer");
+            options.center = center;
         } else if (argument == "--offset") {
             options.offset = positive_integer(value, "offset");
         } else if (argument == "--settle-ms") {
@@ -108,6 +115,9 @@ Options parse_options(int argc, char **argv) {
     }
     if (options.settle_bin_ms > options.settle_ms) {
         throw std::invalid_argument("settle-bin-ms cannot exceed settle-ms");
+    }
+    if (options.baseline_only && options.center) {
+        throw std::invalid_argument("--center changes the bracket value and cannot be used with --baseline-only");
     }
     return options;
 }
@@ -316,21 +326,26 @@ int main(int argc, char **argv) {
         }
 
         const int original = original_it->second;
-        const auto lower_candidate = static_cast<std::int64_t>(original) - options.offset;
-        const auto upper_candidate = static_cast<std::int64_t>(original) + options.offset;
+        const int center = options.center.value_or(original);
+        if (!options.baseline_only && (center < recommended.first || center > recommended.second)) {
+            throw std::invalid_argument("sweep center is outside the camera-reported recommended range");
+        }
+        std::cout << "sweep.center=" << center << '\n';
+        const auto lower_candidate = static_cast<std::int64_t>(center) - options.offset;
+        const auto upper_candidate = static_cast<std::int64_t>(center) + options.offset;
         const int lower = static_cast<int>(
             std::max<std::int64_t>(recommended.first, lower_candidate));
         const int upper = static_cast<int>(
             std::min<std::int64_t>(recommended.second, upper_candidate));
-        if (!options.baseline_only && (lower == original || upper == original)) {
-            throw std::runtime_error("offset does not provide test points on both sides of the original value");
+        if (!options.baseline_only && (lower == center || upper == center)) {
+            throw std::runtime_error("offset does not provide test points on both sides of the sweep center");
         }
         // Bracket every changed measurement with a baseline and visit both directions.
         const auto first_step = options.upper_first ? upper : lower;
         const auto second_step = options.upper_first ? lower : upper;
         const auto sequence = options.baseline_only ? std::vector<int>{original} :
-            std::vector<int>{original, first_step, original, second_step, original,
-                             second_step, original, first_step, original};
+            std::vector<int>{center, first_step, center, second_step, center,
+                             second_step, center, first_step, center};
 
         std::optional<BiasRestoreGuard> restore;
         if (!options.baseline_only) restore.emplace(*biases, originals);

@@ -32,6 +32,7 @@ def assess_log(fields, tolerance, max_cell):
     polarity = POLARITIES[bias]
     serial = fields["sweep.serial"]
     original = int(fields["sweep.original"])
+    center = int(fields.get("sweep.center", original))
     originals = {key[9:]: int(value) for key, value in fields.items() if key.startswith("original.")}
     if not serial or fields["sweep.baseline_only"] != "0" or fields["sweep.performed"] != "1":
         raise ValueError("a completed write-verified sweep is required")
@@ -45,8 +46,8 @@ def assess_log(fields, tolerance, max_cell):
     requested = [int(fields[f"sample.{index}.requested"]) for index in indices]
     lower, upper = min(requested), max(requested)
     first, second = requested[1], requested[3]
-    if (requested != [original, first, original, second, original, second, original, first, original]
-            or {first, second} != {lower, upper} or not lower < original < upper or
+    if (requested != [center, first, center, second, center, second, center, first, center]
+            or {first, second} != {lower, upper} or not lower < center < upper or
             lower < int(fields["sweep.recommended_min"]) or upper > int(fields["sweep.recommended_max"])):
         raise ValueError("sweep does not bracket both supported directions")
     if any(int(fields[f"sample.{index}.readback"]) != value for index, value in enumerate(requested)):
@@ -56,6 +57,8 @@ def assess_log(fields, tolerance, max_cell):
     responses = []
     settling = []
     reasons = []
+    if not lower <= original <= upper:
+        reasons.append("the verified range excludes the startup bias")
     for index in (1, 3, 5, 7):
         prefix = f"sample.{index}"
         baseline = (rates[index - 1] + rates[index + 1]) / 2
@@ -63,7 +66,7 @@ def assess_log(fields, tolerance, max_cell):
         if drift > tolerance:
             reasons.append(f"sample {index} exceeded the baseline drift limit")
         response = (rates[index] - baseline) / baseline
-        slope = response * (1 if requested[index] > original else -1)
+        slope = response * (1 if requested[index] > center else -1)
         responses.append(slope)
         if abs(response) < tolerance:
             reasons.append(f"sample {index} response was below the repeatability threshold")
@@ -92,7 +95,7 @@ def assess_log(fields, tolerance, max_cell):
             settling.append(stable[0])
     if not (all(value > 0 for value in responses) or all(value < 0 for value in responses)):
         reasons.append("measured direction changed between visits")
-    return {"serial": serial, "bias": bias, "originals": originals, "limits": [lower, upper],
+    return {"serial": serial, "bias": bias, "originals": originals, "center": center, "limits": [lower, upper],
             "order": "lower-first" if first == lower else "upper-first",
             "relative_slopes": responses, "settling_bound_s": max(settling) if settling else None,
             "reasons": reasons}
@@ -116,6 +119,8 @@ def qualify(paths, tolerance, max_cell):
         pair = [run for run in valid if run["bias"] == bias]
         if {run["order"] for run in pair} != {"lower-first", "upper-first"}:
             reasons.append(f"{bias} needs passing sweeps in both orders")
+        if len({(run["center"], *run["limits"]) for run in pair}) > 1:
+            reasons.append(f"{bias} sweep centers or limits differed")
         slopes = [value for run in pair for value in run["relative_slopes"]]
         if slopes and min(slopes) < 0 < max(slopes):
             reasons.append(f"{bias} direction changed across sweeps")
