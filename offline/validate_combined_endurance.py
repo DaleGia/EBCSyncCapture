@@ -79,23 +79,24 @@ def verify_empty_trigger(file, proof, original):
     return int(first), int(end)
 
 
-def run(app, bench, results, trial, duration_ms):
+def run(app, bench, results, trial, duration_ms, profile_path=None):
     with tempfile.TemporaryDirectory(prefix="ebc-combined-endurance-") as temporary:
         root = Path(temporary)
         use_private_settings(root)
-        seed = root / "seed"
-        seed.mkdir()
-        launch(app, ["--auto-exit-ms", "900", "--raw-recording-root", seed],
-               results / f"trial-{trial}-seed.log", root)
-        _, _, base = check_raw(seed, bench)
-        profile = root / "fixture.json"
-        write_validation_profile(base, profile)
-        fixture = json.loads(profile.read_text())
-        # A permissive profile allows triggers on the covered scene with
-        # the original camera biases.
-        fixture["detection"].update(spatial_radius_px=4, cluster_radius_px=4,
-                                    temporal_radius_us=8000, bin_us=10_000, bin_origin_us=0)
-        profile.write_text(json.dumps(fixture))
+        profile = profile_path or root / "fixture.json"
+        if profile_path is None:
+            seed = root / "seed"
+            seed.mkdir()
+            launch(app, ["--auto-exit-ms", "900", "--raw-recording-root", seed],
+                   results / f"trial-{trial}-seed.log", root)
+            _, _, base = check_raw(seed, bench)
+            write_validation_profile(base, profile)
+            fixture = json.loads(profile.read_text())
+            # A permissive profile allows triggers on the covered scene with
+            # the original camera biases.
+            fixture["detection"].update(spatial_radius_px=4, cluster_radius_px=4,
+                                        temporal_radius_us=8000, bin_us=10_000, bin_origin_us=0)
+            profile.write_text(json.dumps(fixture))
 
         capture = root / "capture"
         capture.mkdir()
@@ -171,12 +172,14 @@ def main():
     parser.add_argument("results", type=Path)
     parser.add_argument("--trials", type=int, choices=(1, 2, 3), default=2)
     parser.add_argument("--duration-ms", type=int, default=24_500)
+    parser.add_argument("--profile", type=Path, help="use a supplied detection profile for the scene")
     args = parser.parse_args()
     if not 24_000 <= args.duration_ms <= 120_000:
         parser.error("--duration-ms must be between 24000 and 120000")
     args.results.mkdir()
     for trial in range(1, args.trials + 1):
-        run(args.app.resolve(strict=True), args.storage_bench.resolve(strict=True), args.results, trial, args.duration_ms)
+        run(args.app.resolve(strict=True), args.storage_bench.resolve(strict=True), args.results, trial,
+            args.duration_ms, args.profile.resolve(strict=True) if args.profile else None)
 
 
 if __name__ == "__main__":

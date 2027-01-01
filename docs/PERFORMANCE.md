@@ -440,6 +440,24 @@ A separate 4.5-second capture used a high trigger threshold to exercise
 finalization with zero selected windows. Its timing receipts covered all
 1,057,524 independently decoded RAW events in source order.
 
+With the 105 mm lens attached, the permissive covered-scene profile
+overloaded the science queue in a 32-second indoor trial. The input supplied
+59.49 million events, the application reported 29.44 million science-queue
+rejects and the interrupted HDF5 remained incomplete. The independent RAW
+writer verified its recording. That permissive profile deliberately creates
+many candidates and is unsuitable for this input rate and scene.
+
+A separate 32-second trial used the stock Lunar Night profile via
+`offline/validate_combined_endurance.py --profile PROFILE.json --duration-ms 32000`.
+The scene was quieter. All four HDF5 files reopened while native RAW was
+active. The two continuous files matched 662,388 exact event tuples and
+source indices from 3,035,631 independently decoded RAW events. Both
+triggered files finalized with zero selected events and timing receipts
+checked against RAW. The application reported zero software rejects and
+skipped bins. Peak capture storage was 30.0 MB and peak RSS was 701 MiB.
+These runs used different input rates and cannot isolate the performance
+effect of the profile alone. Live target-rate acceptance remains open.
+
 ### Confirmation history at the covered-camera burst rate
 
 Run the window-margin benchmark with
