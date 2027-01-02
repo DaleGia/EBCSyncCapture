@@ -134,11 +134,13 @@ uses the per-window 90th-percentile pixel count and a count-noise allowance.
 A profile's hot-pixel enable switch controls whether the calibrated map is
 used by the detector.
 
-Concentrated persistent activity is eligible for masking. Widespread
-illumination, an interrupted timeline, measured software losses, a timeout,
-or more than 1,024 selected pixels rejects the calibration. Cancelling or
-rejecting a survey keeps the current mask. The camera SDK does not report
-hardware transport loss, so dark calibration cannot certify it.
+Concentrated persistent activity is eligible for masking. The survey accepts
+steady broad dark noise and rejects widespread bursts, widespread activity
+above the configured pixel-rate floor, or positive illumination readback when
+the camera provides it. An interrupted timeline, measured software losses,
+a timeout, or more than 1,024 selected pixels also rejects the calibration.
+Cancelling or rejecting a survey keeps the current mask. The camera SDK
+does not report hardware transport loss, so dark calibration cannot certify it.
 
 Use **Mask display** for the preview overlay or the dark-rate heatmap.
 Pink indicates ON, blue indicates OFF and yellow indicates both. Click a
@@ -179,3 +181,12 @@ all three overlay colors, cleared and restored the mask and cancelled a
 dark survey without changing the restored map. Native RAW and HDF5 both
 retained the three resolved revisions. All 7,259,034 overlapping events
 matched exactly. The uncovered-scene survey was rejected.
+
+On the covered IDS IMX636 with the 105 mm lens, the camera reported 0 lux
+and a 1.57 MEv/s baseline. The operator-confirmed covered run completed all
+three windows at 50 events/s per polarity and found seven hot pixels, one
+OFF-only and six in both polarities. The app reported no software queue
+or pool rejections during calibration. A new capture reloaded the measured
+mask, saved it in RAW and HDF5, and matched all 4,107,461 overlapping event
+tuples and source indices against independently decoded RAW. All six bias
+readbacks were unchanged.

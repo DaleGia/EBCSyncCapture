@@ -112,6 +112,26 @@ void dark_pixel_calibration() {
     catch (const std::runtime_error &) { rejected = true; }
     require(rejected && live.active()->calibrated_mask == restored,
             "widespread illumination leaves the previous mask active");
+
+    detection::DarkPixelSurvey stable(configuration);
+    for (int window = 0; window < 3; ++window) {
+        std::vector<acquisition::Event> background;
+        for (int slice = 0; slice < 5; ++slice) {
+            const auto time = window * configuration.window_us + slice * 2'000'000;
+            for (std::uint16_t x = 0; x < 16; ++x)
+                for (std::uint16_t y = 0; y < 16; ++y)
+                    background.push_back({time, x, y, 0});
+            for (int i = 0; i < 120; ++i) background.push_back({time, 3, 4, 1});
+        }
+        require(!stable.consume(block(0, window, std::move(background))),
+                "widespread steady dark noise can be measured");
+    }
+    require(stable.consume(block(0, 3, {{30'000'000, 5, 5, 0}})), "stable survey completed");
+    const auto stable_mask = std::move(stable).take();
+    require(stable_mask.pixels.size() == 1 && stable_mask.pixels.front().x == 3 &&
+                stable_mask.pixels.front().y == 4 && stable_mask.pixels.front().polarities == 2,
+            "broad steady background does not prevent selecting a persistent hot pixel");
+
     live.stage_mask({});
     require(live.active()->calibrated_mask != nullptr, "clearing is staged as a revision");
     live.apply_at(0, 10'000, 140, 10'001, -1, [](const auto &) {});

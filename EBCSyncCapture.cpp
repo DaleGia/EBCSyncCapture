@@ -12,6 +12,7 @@
 #include <metavision/sdk/driver/biases.h>
 #include <metavision/sdk/core/algorithms/periodic_frame_generation_algorithm.h>
 #include <metavision/hal/facilities/i_ll_biases.h>
+#include <metavision/hal/facilities/i_monitoring.h>
 #include <metavision/hal/facilities/i_trigger_in.h>
 #include <metavision/hal/facilities/i_roi.h>
 #include <nlohmann/json.hpp>
@@ -2112,6 +2113,16 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
     std::optional<Mask> mask_before_survey;
     std::string mask_message;
     std::chrono::steady_clock::time_point dark_deadline;
+    std::chrono::steady_clock::time_point next_dark_light_check;
+    const auto dark_illumination = [this] {
+        try {
+            if (auto *monitor = camera.get_device().get_facility<Metavision::I_Monitoring>())
+                return monitor->get_illumination();
+        } catch (const std::exception &) {
+            // Readback is optional; the survey also checks event coverage and activity.
+        }
+        return -1;
+    };
     const auto require_fixed_biases = [this] {
         if (!controls.streaming || (controls.bias_mode != static_cast<int>(ebc::bias::Mode::Manual) &&
                                    controls.bias_mode != static_cast<int>(ebc::bias::Mode::Locked)))
@@ -2121,6 +2132,8 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
         try {
             require_fixed_biases();
             if (live_processing.dark_running()) return;
+            if (dark_illumination() > 0)
+                throw std::runtime_error("Camera reports light during dark calibration; cover the lens fully and retry");
             ebc::detection::HotPixelCalibration settings;
             settings.serial = mask_serial;
             settings.width = width;
@@ -2137,7 +2150,9 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
             live_processing.start_dark_survey(std::move(settings));
             mask_before_survey = controls.hot_pixels;
             mask_message.clear();
-            dark_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(45);
+            const auto now = std::chrono::steady_clock::now();
+            dark_deadline = now + std::chrono::seconds(45);
+            next_dark_light_check = now + std::chrono::seconds(2);
         } catch (const std::exception &error) { mask_message = error.what(); }
     };
     controls.cancel_hot_pixels = [&] {
@@ -2183,6 +2198,7 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
     controls.tick = [this, &live_processing, &profiles, controller = live_bias.get(),
                      validationHdf5Cycle, validationUiDelayMs, validationPps, &recover_camera,
                      &previous_mask, &mask_before_survey, &mask_message, &dark_deadline,
+                     &next_dark_light_check, &dark_illumination,
                      last_timing_quality = ebc::timing::Quality::Invalid,
                      last_gui_warning = ebc::performance::WarningLevel::Normal,
                      last_gui_integrity = ebc::performance::RecordingIntegrity::NotRecording,
@@ -2203,6 +2219,11 @@ void EBCSyncCapture::run(std::chrono::milliseconds autoExit, bool startPreview,
         if (live_processing.dark_running() && (!controls.streaming || now >= dark_deadline))
             live_processing.cancel_dark_survey(!controls.streaming ? "Camera disconnected during dark capture" :
                 "Dark capture timed out before three complete windows; check the camera stream");
+        if (live_processing.dark_running() && now >= next_dark_light_check) {
+            next_dark_light_check = now + std::chrono::seconds(2);
+            if (dark_illumination() > 0)
+                live_processing.cancel_dark_survey("Camera reports light during dark calibration; cover the lens fully and retry");
+        }
         controls.dark_running = live_processing.dark_running();
         const auto mask_profile = profiles.active().value_or(profiles.initial());
         const auto [survey_status, survey_success] = live_processing.dark_status();

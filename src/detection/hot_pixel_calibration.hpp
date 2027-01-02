@@ -123,6 +123,9 @@ public:
                 complete_window();
                 if (++window_ == 3) return true;
             }
+            const auto within_window = event.camera_us - origin_ - window_ * result_.window_us;
+            const auto slice = within_window * slice_counts_.size() / result_.window_us;
+            ++slice_counts_[slice];
             auto &count = counts_[static_cast<std::size_t>(event.y) * result_.width + event.x][event.polarity];
             if (count != UINT32_MAX) ++count;
         }
@@ -152,12 +155,21 @@ private:
         constexpr std::size_t buckets = 256;
         std::array<std::array<std::size_t, buckets>, 2> hist{};
         const auto activity_floor = std::max(3.0, result_.minimum_rate * result_.window_us * 0.01 / 1e6);
-        std::size_t active = 0;
+        const auto strong_floor = result_.minimum_rate * result_.window_us / 1e6;
+        std::size_t active = 0, strongly_active = 0;
         for (const auto &count : counts_) {
-            active += (static_cast<double>(count[0]) + count[1] >= activity_floor);
+            const auto total = static_cast<double>(count[0]) + count[1];
+            active += total >= activity_floor;
+            strongly_active += total >= strong_floor;
             for (int p = 0; p < 2; ++p) ++hist[p][std::min<std::size_t>(count[p], buckets - 1)];
         }
-        if (active > counts_.size() / 4)
+        auto ordered_slices = slice_counts_;
+        std::sort(ordered_slices.begin(), ordered_slices.end());
+        const auto typical_slice = ordered_slices[ordered_slices.size() / 2];
+        // A covered sensor can produce broad, steady background. Reject a
+        // widespread burst or activity large enough to crowd the mask limit.
+        if (strongly_active > counts_.size() / 4 ||
+            (active > counts_.size() / 4 && ordered_slices.back() > 3.0 * typical_slice))
             throw std::runtime_error("Widespread events in dark capture; cover the lens fully and retry");
         std::array<double, 2> threshold{};
         for (int p = 0; p < 2; ++p) {
@@ -180,11 +192,13 @@ private:
             }
             counts_[i] = {};
         }
+        slice_counts_.fill(0);
     }
 
     HotPixelCalibration result_;
     std::vector<std::array<std::uint32_t, 2>> counts_, minimum_;
     std::vector<std::uint8_t> survivors_;
+    std::array<std::uint64_t, 5> slice_counts_{};
     bool started_{false};
     int window_{0};
     std::int64_t origin_{0}, last_us_{0};
