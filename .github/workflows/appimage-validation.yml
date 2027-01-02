@@ -1,0 +1,330 @@
+name: AppImage and acquisition benchmarks
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/appimage-validation.yml'
+      - '.gitmodules'
+      - 'openeb'
+      - 'CMakeLists.txt'
+      - 'EBCSyncCapture.*'
+      - 'src/**'
+      - 'scripts/build_openeb.sh'
+      - 'scripts/build_appimage_runtime.sh'
+      - 'scripts/collect_appimage_sources.py'
+      - 'scripts/package_appimage.sh'
+      - 'scripts/setup_ubuntu.sh'
+      - 'packaging/appimage/**'
+      - 'offline/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  package:
+    name: Build x86-64 AppImage on Ubuntu 22.04
+    runs-on: ubuntu-22.04
+    container: ubuntu:22.04
+    timeout-minutes: 35
+    env:
+      EBC_BUILD_JOBS: 2
+    steps:
+      - name: Bootstrap a clean Ubuntu package archive environment
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get upgrade --yes
+          apt-get install --yes --no-install-recommends ca-certificates git sudo
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          submodules: true
+      - name: Trust the checked-out paths inside the build container
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE/openeb"
+      - name: Install build and packaging dependencies
+        run: |
+          ./scripts/setup_ubuntu.sh --yes
+          sudo apt-get install --yes --no-install-recommends file squashfs-tools \
+            gcc binutils make libc6-dev patch meson autoconf automake libtool pkg-config \
+            libzstd-dev zlib1g-dev xz-utils
+      - name: Build on the oldest target
+        run: |
+          EBC_OPENEB_HDF5_DISABLED=ON ./scripts/build_openeb.sh
+          cmake -S . -B build/app -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DEBC_BUILD_OFFLINE=OFF -DEBC_BUILD_CAMERA_TOOLS=OFF -DBUILD_TESTING=OFF \
+            -DCMAKE_PREFIX_PATH="$PWD/.local/metavision-4.6.2"
+          cmake --build build/app --parallel 2 --target EBCSyncCapture
+      - name: Build and audit the pinned AppImage runtime
+        run: ./scripts/build_appimage_runtime.sh build/appimage-artifact/runtime
+      - name: Download and verify the pinned packaging tool
+        run: |
+          mkdir -p build/packaging
+          cd build/packaging
+          curl --fail --location --retry 3 --output appimagetool-x86_64.AppImage \
+            https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+          sha256sum --check <<'SUMS'
+          ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  appimagetool-x86_64.AppImage
+          SUMS
+          chmod +x appimagetool-x86_64.AppImage
+      - name: Build two independently staged images and verify reproducibility
+        run: |
+          metadata=build/appimage-artifact
+          mkdir -p "$metadata"
+          inputs=(build/app/EBCSyncCapture "$PWD/.local/metavision-4.6.2"
+                  "$(qmake6 -query QT_INSTALL_PLUGINS)" build/packaging/appimagetool-x86_64.AppImage
+                  "$metadata/runtime/runtime-x86_64")
+          image="$metadata/EBCSyncCapture-x86_64.AppImage"
+          repeat_image=build/packaging/repeat.AppImage
+          ./scripts/package_appimage.sh "${inputs[@]}" "$image"
+          ./scripts/package_appimage.sh "${inputs[@]}" "$repeat_image"
+          sha256sum "$image" "$repeat_image" | tee "$metadata/reproducibility.txt"
+          cmp "$image" "$repeat_image"
+          (
+            cd "$metadata"
+            sha256sum EBCSyncCapture-x86_64.AppImage > SHA256SUMS
+            ./EBCSyncCapture-x86_64.AppImage --appimage-extract 'usr/share/ebcsynccapture/*'
+            mv squashfs-root/usr/share/ebcsynccapture/{licenses,runtime-inventory.txt,source-provenance.tsv} .
+            dpkg-query -W -f='${binary:Package}\t${Version}\t${source:Package}\t${source:Version}\n' \
+              > build-packages.tsv
+          )
+          git rev-parse HEAD > "$metadata/source-revision.txt"
+          git -C openeb rev-parse HEAD > "$metadata/openeb-revision.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: appimage-validation-build
+          path: |
+            build/appimage-artifact/*.AppImage
+            build/appimage-artifact/SHA256SUMS
+            build/appimage-artifact/*-revision.txt
+            build/appimage-artifact/runtime-inventory.txt
+            build/appimage-artifact/source-provenance.tsv
+            build/appimage-artifact/reproducibility.txt
+            build/appimage-artifact/build-packages.tsv
+            build/appimage-artifact/licenses
+            build/appimage-artifact/runtime
+          if-no-files-found: error
+          retention-days: 7
+
+  release-source:
+    name: Assemble AppImage release source and notices
+    needs: package
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          submodules: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: appimage-validation-build
+          path: appimage-input
+      - name: Assemble application, SDK and pinned runtime source
+        run: |
+          mkdir release-preparation
+          cp -r appimage-input/{licenses,SHA256SUMS,*-revision.txt,source-provenance.tsv,build-packages.tsv,reproducibility.txt,runtime-inventory.txt} \
+            release-preparation/
+          cp docs/APPIMAGE.md release-preparation/
+          git archive --prefix=EBCSyncCapture/ HEAD | gzip -n > release-preparation/EBCSyncCapture-source.tar.gz
+          git -C openeb archive --prefix=OpenEB/ HEAD | gzip -n > release-preparation/OpenEB-source.tar.gz
+          cp -r appimage-input/runtime release-preparation/
+          cd release-preparation
+          sha256sum --check <(sed 's@  runtime-x86_64$@  runtime/runtime-x86_64@' runtime/runtime-SHA256SUMS)
+          printf '%s\n' 'The runtime link map identifies the embedded static libraries.' \
+            'The IDS vendor plugin is a separate host install.' > release-review.txt
+      - name: Collect exact third-party Ubuntu sources through signed APT indexes
+        run: |
+          list="$RUNNER_TEMP/ebc-ubuntu-sources.list"
+          cat > "$list" <<'SOURCES'
+          deb-src https://archive.ubuntu.com/ubuntu jammy main restricted universe multiverse
+          deb-src https://archive.ubuntu.com/ubuntu jammy-updates main restricted universe multiverse
+          deb-src https://security.ubuntu.com/ubuntu jammy-security main restricted universe multiverse
+          SOURCES
+          sudo apt-get -o "Dir::Etc::sourcelist=$list" -o Dir::Etc::sourceparts=- update
+          python3 scripts/collect_appimage_sources.py release-preparation/source-provenance.tsv \
+            "$list" release-preparation/ubuntu-sources \
+            --additional-manifest release-preparation/runtime/runtime-source-provenance.tsv \
+            | tee release-preparation/source-collection.log
+          (
+            cd release-preparation
+            find . -type f ! -name SOURCE-SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SOURCE-SHA256SUMS
+          )
+          test ! -s release-preparation/ubuntu-sources/source-gaps.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: appimage-release-preparation
+          path: release-preparation
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+  desktop-smoke:
+    name: Packaged XCB replay on ${{ matrix.os }}
+    needs: package
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    env:
+      OPENBLAS_NUM_THREADS: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: appimage-validation-build
+          path: appimage-test
+      - name: Install minimal runtime and virtual display dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            libstdc++6 libgl1 libegl1 libglx0 libopengl0 libgbm1 libdrm2 fontconfig \
+            fonts-dejavu-core xvfb xauth xkb-data python3-numpy python3-h5py
+      - name: Verify checksum and replay through XCB
+        run: |
+          (cd appimage-test && sha256sum --check SHA256SUMS)
+          chmod +x appimage-test/EBCSyncCapture-x86_64.AppImage
+          xvfb-run -a /usr/bin/python3 offline/validate_appimage.py appimage-test/EBCSyncCapture-x86_64.AppImage
+
+  throughput:
+    name: Paced synthetic production pipeline
+    runs-on: ubuntu-22.04
+    timeout-minutes: 35
+    env:
+      EBC_BUILD_JOBS: 2
+      OPENBLAS_NUM_THREADS: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          submodules: true
+      - name: Build the headless application and paired reference
+        run: |
+          ./scripts/setup_ubuntu.sh --yes
+          EBC_OPENEB_HDF5_DISABLED=ON ./scripts/build_openeb.sh
+          python3 -m venv --system-site-packages .venv
+          sudo apt-get install --yes --no-install-recommends python3-numpy python3-h5py
+          .venv/bin/python -m pip install pybind11
+          cmake -S . -B build/app -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DEBC_BUILD_DESKTOP=OFF -DEBC_BUILD_CAMERA_TOOLS=OFF -DBUILD_TESTING=OFF \
+            -DPython_EXECUTABLE="$PWD/.venv/bin/python" \
+            -DCMAKE_PREFIX_PATH="$PWD/.local/metavision-4.6.2"
+          targets=(EBCSyncCapture ebc_scientific_async_writer_demo)
+          cmake --build build/app --parallel 2 --target "${targets[@]}"
+          mkdir -p build/optimized
+          cp build/app/EBCSyncCapture build/app/offline/native/ebc_scientific_async_writer_demo build/optimized
+
+          # Isolate the writer change from the detector change.
+          writer_baseline=d99ad649699d218ce2d111f3152387b30dd846e9
+          git fetch --no-tags --depth=1 origin "$writer_baseline"
+          writers=(src/recording/scientific_writer.hpp src/recording/scientific_async_writer.hpp)
+          trap 'git restore -- "${writers[@]}"' EXIT
+          for writer in "${writers[@]}"; do
+            git show "$writer_baseline:$writer" > "$writer"
+          done
+          cmake --build build/app --parallel 2 --target EBCSyncCapture
+          mkdir -p build/writer-baseline
+          cp build/app/EBCSyncCapture build/writer-baseline/
+          git restore -- "${writers[@]}"
+
+          # Build the complete pre-mask reference in a separate worktree.
+          # Overlaying individual old headers loses their matching interfaces.
+          baseline=011e9c63f59cb27fcb3ec9ed32aef3999f2ba92d
+          git fetch --no-tags --depth=1 origin "$baseline"
+          git worktree add --detach build/reference-source "$baseline"
+          cmake -S build/reference-source -B build/reference -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DEBC_BUILD_DESKTOP=OFF -DEBC_BUILD_CAMERA_TOOLS=OFF -DBUILD_TESTING=OFF \
+            -DPython_EXECUTABLE="$PWD/.venv/bin/python" \
+            -DEBC_OPENEB_JSON_DIR="$PWD/openeb/utils/cpp/3rdparty/json" \
+            -DCMAKE_PREFIX_PATH="$PWD/.local/metavision-4.6.2"
+          cmake --build build/reference --parallel 2 --target "${targets[@]}"
+      - name: Compare detection decisions and saved source rows
+        run: |
+          mkdir benchmark-results
+          .venv/bin/python offline/native/compare_science_replay.py \
+            build/reference/offline/native/ebc_scientific_async_writer_demo \
+            build/optimized/ebc_scientific_async_writer_demo | tee benchmark-results/parity.txt
+      - name: Measure paced input, processing and overload
+        run: |
+          lscpu > benchmark-results/runner-cpu.txt
+          for build in reference optimized; do
+            for scenario in sustained burst; do
+              /usr/bin/time -v "build/$build/EBCSyncCapture" --benchmark-throughput "$scenario" \
+                2>&1 | tee "benchmark-results/$build-$scenario.txt"
+            done
+          done
+          {
+            echo '### Paired synthetic production pipeline'
+            echo
+            echo '```text'
+            grep -HE 'Throughput benchmark:|Live processing summary:|Science stage timings:' benchmark-results/*.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Record paced acquisition and verify complete or missing source ranges
+        run: |
+          for variant in writer-baseline optimized; do
+            .venv/bin/python offline/benchmark_combined_capture.py \
+              "build/$variant/EBCSyncCapture" "benchmark-results/combined-$variant" \
+              | tee "benchmark-results/combined-$variant.md"
+          done
+          {
+            echo '### Combined acquisition, detection and HDF5'
+            echo
+            for variant in writer-baseline optimized; do
+              printf '\n#### %s\n\n' "$variant"
+              cat "benchmark-results/combined-$variant.md"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: paced-throughput-results
+          path: benchmark-results
+          retention-days: 7
+
+  scientific-storage:
+    name: Scientific HDF5 throughput and exact readback
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    env:
+      OPENBLAS_NUM_THREADS: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build the production writer benchmark
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends libhdf5-dev python3-numpy python3-h5py
+          cmake -S offline/native -B build/storage -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/storage --parallel 2 --target ebc_scientific_writer_bench
+      - name: Benchmark and check each stored source index and tuple
+        run: |
+          mkdir storage-results
+          lscpu > storage-results/runner-cpu.txt
+          /usr/bin/python3 offline/native/bench_scientific.py build/storage/ebc_scientific_writer_bench \
+            --async-verify --events 10000000 --trials 1 --compression -1 1 6 \
+            | tee storage-results/throughput.csv
+          {
+            echo '### Verified scientific HDF5 storage'
+            echo
+            echo '```csv'
+            cat storage-results/throughput.csv
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: scientific-storage-results
+          path: storage-results
+          retention-days: 7

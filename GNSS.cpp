@@ -1,153 +1,148 @@
-/**
- * @file GNSS.cpp
- * Copyright (c) 2023 Dale Giancono All rights reserved.
- *
- * @brief
- * TODO add me
- */
-/*****************************************************************************/
-/*INLCUDES                                                                   */
-/*****************************************************************************/
 #include "GNSS.hpp"
-#include <thread> // .. for gps_*()
-#include <math.h> // for isfinite()
-#include <iostream>
+#include "timing/clock_model.hpp"
 
-/*****************************************************************************/
-/*MACROS                                                             */
-/*****************************************************************************/
-#define MODE_STR_NUM 4
+#include <gps.h>
 
-/*****************************************************************************/
-/* CLASS DECLARATION                                                                      */
-/*****************************************************************************/
-GNSS::GNSS()
-{
-    this->GNSSStopFlag = false;
+#include <chrono>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
+
+namespace {
+
+std::int64_t monotonic_now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
 }
 
-GNSS::~GNSS()
-{
-    this->GNSSStopFlag = true;
-    if (true == thread.joinable())
-    {
-        thread.join();
+} // namespace
+
+GNSS::~GNSS() {
+    stop();
+}
+
+void GNSS::start(Callback callback) {
+    std::lock_guard<std::mutex> guard(mutex_);
+    if (thread_.joinable()) {
+        throw std::logic_error("GNSS reader already started");
+    }
+    callback_ = std::move(callback);
+    stopRequested_.store(false);
+    thread_ = std::thread(&GNSS::loop, this);
+}
+
+void GNSS::stop() {
+    stopRequested_.store(true);
+    if (thread_.joinable()) {
+        thread_.join();
     }
 }
 
-void GNSS::GNSS_loop(void *arg)
-{
-    GNSS *self = (GNSS *)arg;
-    int ret;
+GNSSSnapshot GNSS::snapshot() const {
+    std::lock_guard<std::mutex> guard(mutex_);
+    return snapshot_;
+}
 
-    if (0 != gps_open("localhost", "2947", &self->gpsData))
-    {
-        std::cout << "GNSS Open error.  Bye, bye" << std::endl;
-        return;
+void GNSS::publish(GNSSSnapshot snapshot) {
+    // Disconnection/open-failure reports have no receiver time, but still
+    // need a host receipt timestamp for offline dropout reconstruction.
+    if (snapshot.receiptMonotonicNanoseconds == 0) {
+        snapshot.receiptMonotonicNanoseconds = monotonic_now_ns();
     }
-    else
+    Callback callback;
     {
-        std::cout << "GNSS Opened. " << std::endl;
+        std::lock_guard<std::mutex> guard(mutex_);
+        snapshot_ = snapshot;
+        callback = callback_;
     }
+    if (callback) {
+        callback(snapshot);
+    }
+}
 
-    (void)gps_stream(&self->gpsData, WATCH_ENABLE | WATCH_JSON, NULL);
-
-    while (false == self->GNSSStopFlag)
-    {
-        gps_waiting(&self->gpsData, 2000000);
-        ret = gps_read(&self->gpsData, NULL, 0);
-        bool allgood = true;
-        if (-1 == ret)
-        {
-            std::cout << "GNSS Read Error... " << ret << std::endl;
+void GNSS::loop() {
+    constexpr std::int64_t stale_ns = 3 * ebc::timing::kNsPerSecond;
+    while (!stopRequested_.load()) {
+        gps_data_t gpsData{};
+        if (gps_open("localhost", DEFAULT_GPSD_PORT, &gpsData) != 0) {
+            publish(GNSSSnapshot{});
+            for (int attempt = 0; attempt < 10 && !stopRequested_.load(); ++attempt) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
             continue;
         }
 
-        /* See if the mode is set */
-        if (MODE_SET != (MODE_SET & self->gpsData.set))
-        {
-            // did not even get mode, nothing to see here
+        GNSSSnapshot state;
+        state.connected = true;
+        state.receiptMonotonicNanoseconds = monotonic_now_ns();
+        publish(state);
+        if (gps_stream(&gpsData, WATCH_ENABLE | WATCH_JSON, nullptr) != 0) {
+            gps_close(&gpsData);
+            publish(GNSSSnapshot{});
             continue;
         }
 
-        /* Set the time if the time is set */
-        if (TIME_SET == (TIME_SET & self->gpsData.set))
-        {
-            self->timeSeconds = self->gpsData.fix.time.tv_sec;
-            self->timeNanoSeconds = self->gpsData.fix.time.tv_nsec;
-        }
-        else
-        {
-            std::cout << "Time not set" << std::endl;
-            allgood = false;
+        auto last_fix_receipt = state.receiptMonotonicNanoseconds;
+        while (!stopRequested_.load()) {
+            const bool available = gps_waiting(&gpsData, 250'000);
+            if (available) {
+                gpsData.set = 0;
+                if (gps_read(&gpsData, nullptr, 0) <= 0) break;
+            }
+            const auto receipt = monotonic_now_ns();
+            // SKY, device reports and timeouts do not refresh a fix. Publish
+            // a loss transition once when the last usable TPV becomes stale.
+            if (!available || (gpsData.set & (MODE_SET | TIME_SET)) == 0) {
+                if (receipt - last_fix_receipt >= stale_ns &&
+                    (state.timeValid || state.positionValid || state.altitudeValid)) {
+                    state = {};
+                    state.connected = true;
+                    state.receiptMonotonicNanoseconds = receipt;
+                    publish(state);
+                }
+                continue;
+            }
+            last_fix_receipt = receipt;
+            GNSSSnapshot next;
+            next.connected = true;
+            next.receiptMonotonicNanoseconds = receipt;
+            if ((gpsData.set & MODE_SET) != 0) {
+                next.mode = gpsData.fix.mode;
+            }
+            if ((gpsData.set & TIME_SET) != 0) {
+                try {
+                    next.utcNanoseconds = ebc::timing::utc_ns(
+                        gpsData.fix.time.tv_sec, gpsData.fix.time.tv_nsec);
+                    next.timeValid = true;
+                } catch (const std::invalid_argument &) {
+                    // A malformed or unrepresentable receiver epoch is an
+                    // invalid sample, never signed-integer overflow.
+                }
+            }
+            if (next.timeValid) {
+                if ((gpsData.set & TIMERR_SET) != 0 && std::isfinite(gpsData.fix.ept) &&
+                    gpsData.fix.ept >= 0.0 && gpsData.fix.ept <= 1'000'000.0) {
+                    next.timeUncertaintyNanoseconds =
+                        static_cast<std::int64_t>(std::ceil(gpsData.fix.ept * 1'000'000'000.0));
+                }
+            }
+            if (next.mode >= MODE_2D && std::isfinite(gpsData.fix.latitude) &&
+                std::isfinite(gpsData.fix.longitude)) {
+                next.positionValid = true;
+                next.latitude = gpsData.fix.latitude;
+                next.longitude = gpsData.fix.longitude;
+            }
+            if (next.mode >= MODE_3D && std::isfinite(gpsData.fix.altMSL)) {
+                next.altitudeValid = true;
+                next.altitudeMSL = gpsData.fix.altMSL;
+            }
+            state = next;
+            publish(state);
         }
 
-        /* Set the lat, lon, if it is valid*/
-
-        if (isfinite(self->gpsData.fix.latitude) && isfinite(self->gpsData.fix.longitude))
-        {
-            self->latitude = self->gpsData.fix.latitude;
-            self->longitude = self->gpsData.fix.longitude;
-        }
-        else
-        {
-            allgood = false;
-        }
-
-        if (isfinite(self->gpsData.fix.altMSL))
-        {
-            self->altitudeMSL = self->gpsData.fix.altMSL;
-        }
-        else
-        {
-            allgood = false;
-        }
-
-        if (true == allgood && nullptr != self->callback)
-        {
-            self->callback(
-                self->latitude,
-                self->longitude,
-                self->altitudeMSL,
-                self->timeSeconds,
-                self->timeNanoSeconds,
-                self);
-        }
+        gps_stream(&gpsData, WATCH_DISABLE, nullptr);
+        gps_close(&gpsData);
+        publish(GNSSSnapshot{});
     }
-
-    // When you are done...
-    (void)gps_stream(&self->gpsData, WATCH_DISABLE, NULL);
-    (void)gps_close(&self->gpsData);
-    std::cout << "GNSS Closed... " << std::endl;
-}
-
-void GNSS::start()
-{
-    thread = std::thread(GNSS::GNSS_loop, this);
-}
-
-void GNSS::start(
-    std::function<void(
-        double,
-        double,
-        double,
-        double,
-        double,
-        void *)>
-        callback)
-{
-    this->callback = callback;
-    thread = std::thread(GNSS::GNSS_loop, this);
-}
-
-void GNSS::get(
-    double &latitude,
-    double &longitude,
-    double &altitudeMSL,
-    int64_t &time)
-{
-    latitude = this->latitude;
-    longitude = this->longitude;
-    altitudeMSL = this->altitudeMSL;
-    time = (int64_t)this->timeSeconds * 1000000000 + (int64_t)this->timeNanoSeconds;
 }

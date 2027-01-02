@@ -1,37 +1,58 @@
-#ifndef PPSSYNC_H_
-#define PPSSYNC_H_
+#pragma once
 
-#include "GNSS.hpp"
+#include "timing/clock_model.hpp"
+
+#include <cstdint>
 #include <mutex>
-#include <functional>
+#include <optional>
+#include <deque>
 
-class PPSSync
-{
+struct PPSSnapshot {
+    std::uint64_t segment{0};
+    bool edgeAccepted{false};
+    bool duplicateEdge{false};
+    std::optional<std::int64_t> cameraTimestampUs;
+    std::optional<std::int64_t> intervalUs;
+    std::optional<std::int64_t> jitterUs;
+    std::uint64_t missedPulses{0};
+    ebc::timing::Estimate time;
+};
+
+struct PPSAssociation {
+    ebc::timing::AssociationStatus status{
+        ebc::timing::AssociationStatus::InvalidMessage};
+    std::optional<ebc::timing::Anchor> anchor;
+    std::optional<std::int64_t> intervalUs;
+    std::optional<std::int64_t> jitterUs;
+    ebc::timing::Quality quality{ebc::timing::Quality::NoSignal};
+};
+
+class PPSSync {
 public:
     PPSSync();
 
-    ~PPSSync();
-
-    void get(
-        int64_t &GNSSTimestampAtLastPPS,
-        int64_t &PPSTimestampAtLastPPS,
-        int64_t &PPSJitterAtLastPPS);
-
-    void set(int64_t ppsTimestamp);
+    void startSegment(std::uint64_t segment);
+    PPSSnapshot observeRisingEdge(std::int64_t cameraTimestampUs,
+                                  std::int64_t receiptMonotonicNanoseconds);
+    PPSAssociation associateEpochDetailed(
+        const ebc::timing::PpsEpochMessage &message);
+    ebc::timing::AssociationStatus associateEpoch(const ebc::timing::PpsEpochMessage &message);
+    PPSSnapshot latest() const;
+    PPSSnapshot statusAtMonotonic(std::int64_t nowNs) const;
+    PPSSnapshot snapshot(std::int64_t cameraTimestampUs) const;
 
 private:
-    GNSS gnss;
-    /* Some variables used to GNSS synchonisation */
-    time_t GNSSTimestamp = 0;
-    int64_t ppsTimestampLatchedToGNSS = 0;
-    int64_t ppsTimestampInWaiting = 0;
-    int64_t previousPPSTimestamp = 0;
-
-    int64_t PPSJitterAtLastPPSInMicroseconds = 0;
-
-    std::mutex mutex;
-
-    std::function<void(int64_t gnssTimestamp, int64_t ppsTimestamp, int64_t ppsJitter)> callback;
+    mutable std::mutex mutex_;
+    ebc::timing::PpsClockModel clock_;
+    ebc::timing::PpsAssociator associator_;
+    PPSSnapshot latest_;
+    struct EdgeDetails {
+        std::int64_t cameraUs{0};
+        std::optional<std::int64_t> intervalUs;
+        std::optional<std::int64_t> jitterUs;
+    };
+    std::deque<EdgeDetails> edgeDetails_;
+    std::uint64_t segment_{0};
+    std::optional<std::int64_t> lastAcceptedReceiptNs_;
+    std::optional<std::int64_t> lastAcceptedCameraUs_;
 };
-
-#endif // PPSSYNC_H_

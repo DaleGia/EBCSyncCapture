@@ -1,0 +1,44 @@
+name: Ubuntu offline builds
+
+on:
+  pull_request:
+  push:
+    branches: [main, codex/offline-acquisition-core]
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    name: ${{ matrix.os }} / ${{ matrix.configuration }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+        configuration: [Debug, Release]
+    env:
+      OPENBLAS_NUM_THREADS: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          submodules: false
+      - name: Install compiler, HDF5 and Python
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends g++ ninja-build libhdf5-dev hdf5-tools nlohmann-json3-dev python3-dev python3-venv
+          python3 -m venv .venv
+          .venv/bin/python -m pip install -r offline/requirements.txt
+      - name: Configure and build
+        env:
+          BUILD_CONFIGURATION: ${{ matrix.configuration }}
+        run: |
+          .venv/bin/cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE="$BUILD_CONFIGURATION" \
+            -DEBC_BUILD_APP=OFF -DEBC_BUILD_CAMERA_TOOLS=OFF \
+            -DPython_EXECUTABLE="$PWD/.venv/bin/python"
+          .venv/bin/cmake --build build --parallel 2
+      - name: Test
+        run: .venv/bin/ctest --test-dir build --output-on-failure

@@ -1,2 +1,7 @@
-build
+build/
+build-*/
+.local/
+.venv/
+__pycache__/
+*.pyc
 openeb
