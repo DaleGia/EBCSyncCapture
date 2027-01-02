@@ -6,11 +6,15 @@ The pinned IDS uEye EVS plugin 4.6.2.2 uses the Metavision 4 ABI. The OpenEB
 submodule is therefore pinned to tag 4.6.2. Do not update OpenEB independently of
 the IDS plugin: a mismatched major ABI prevents camera discovery.
 
-- Ubuntu 22.04 is the vendor target for the pinned IDS plugin.
-- Ubuntu 24.04 passes clean Debug and Release builds. Camera streaming on this
-  distro remains unverified with the pinned IDS plugin.
-- The current development host is Ubuntu 26.04.1 with GCC 15.2. This combination
-  is outside the vendor-tested target and remains a compatibility experiment.
+- Ubuntu 22.04 is the vendor target for the pinned IDS plugin and the current
+  AppImage CI build environment.
+- Ubuntu 24.04 passes Debug and Release builds and packaged replay. The
+  isolated 24.04 userspace exercised the IDS camera on the development host
+  kernel.
+- The native Ubuntu 26.04.1 development desktop with GCC 15.2 has passed live
+  IDS acquisition, recording and camera reopen. Use the available camera
+  desktop for release qualification and record its configuration. See the
+  [AppImage verification results](APPIMAGE.md#packaged-physical-camera-verification).
 
 Run `scripts/setup_ubuntu.sh` explicitly to install build dependencies. The
 default installs the GPSD client library headers for linking. Pass
@@ -220,7 +224,6 @@ The two ENOSPC tests skipped in these isolated environments because nested
 mount namespaces were unavailable. They ran on the development host.
 
 The IDS 4.6.2.2 plugin's shared dependencies resolved in both build
-environments. Vendor support for this package targets Ubuntu 22.04.
-USB acquisition on these two isolated platforms remains unverified.
-The covered-camera acquisition results on the Ubuntu 26.04 development host
-are recorded in the [hardware audit](HARDWARE_AUDIT_2026-12-27.md).
+environments. Those builds predate the [isolated userspace USB checks](APPIMAGE.md#packaged-physical-camera-verification).
+The native Ubuntu 26.04 camera configuration is recorded in the
+[hardware audit](HARDWARE_AUDIT_2026-12-27.md).

@@ -1,10 +1,12 @@
 # Linux AppImage prototype
 
-Build on Ubuntu 22.04 x86-64. This is the oldest intended runtime and the
-vendor target for the IDS 4.6.2.2 plugin. Ubuntu 24.04 x86-64 is also a target
-for the desktop and replay. Use the same baseline toolchain and pinned OpenEB
-4.6.2 source to rebuild the Release binary. Building on a newer distribution
-can introduce libc or C++ runtime requirements unavailable on 22.04.
+The reproducible CI build currently uses Ubuntu 22.04 x86-64 and pinned
+OpenEB 4.6.2. Use the same toolchain to reproduce the packaged binary.
+Physical-camera qualification for a release uses the available observation
+desktop. Record its exact OS release, architecture, camera, plugin version,
+and execution mode. The IDS 4.6.2.2 vendor target is Ubuntu 22.04. CI replay,
+isolated userspaces, and native camera tests each establish compatibility
+for their tested configuration.
 
 ## Build and package
 
@@ -140,8 +142,9 @@ storage verification on the covered scene.
 
 The final device reopen returned the same six bias values, encoding and
 trigger-input state as the initial readback. The local Qt Release build
-passed a [physical cable interruption](RECORDING_SESSIONS.md). Standalone
-target-host validation and public distribution remain open in
+passed a [physical cable interruption](RECORDING_SESSIONS.md). AppImage
+release-candidate validation on the available camera desktop and public
+distribution are tracked in
 [#21](https://github.com/DaleGia/EBCSyncCapture/issues/21).
 
 ## Release preparation
@@ -165,8 +168,10 @@ check fails if any exact source version is missing and the diagnostic
 artifact records the gaps. [Ubuntu APT exact source retrieval](https://manpages.ubuntu.com/manpages/jammy/man8/apt-get.8.html)
 
 The packaged replay tests exercise the XCB desktop through extraction.
-Use the versioned release candidate for standalone physical Ubuntu camera
-validation. Issue #21 tracks public distribution and the host acceptance checks.
+Qualify the versioned release candidate on the available physical camera
+desktop with the separately installed IDS plugin. Exercise preview,
+repeated recording, shutdown, reopen and recovery. Keep the results with
+the checksum and source bundle for [issue #21](https://github.com/DaleGia/EBCSyncCapture/issues/21).
 
 ## Distribution review
 
